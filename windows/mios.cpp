@@ -5,6 +5,7 @@
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <uxtheme.h>
+#include <TraceLoggingProvider.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.ViewManagement.h>
@@ -13,6 +14,7 @@
 #include <set>
 
 using winrt::Windows::Data::Json::JsonObject;
+TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton };
 enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
@@ -167,6 +169,13 @@ struct App {
     std::atomic<bool> disconnect{false};
     bool running = false;
 
+    ~App() {
+        SetEvent(cancel.get());
+        if (worker.joinable()) worker.join();
+        if (IsWindow(window)) DestroyWindow(window);
+        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(background);
+    }
+
     HWND field(int id) { return GetDlgItem(settings, id); }
     void post(const std::wstring &text) {
         auto message = std::make_unique<std::wstring>(text);
@@ -203,6 +212,9 @@ void App::stream(Preferences prefs) {
         std::mutex errorMutex;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
+            if (TraceLoggingProviderEnabled(trace, 5, 0)) {
+                TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
+            }
             if (!text.empty() && text.rfind("MIOS_", 0) != 0) lastError = text;
         };
         std::unique_ptr<USB> usb;
@@ -283,9 +295,14 @@ void App::stream(Preferences prefs) {
                 } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
             });
             uint64_t received = 0, decoded = 0, previousDecoded = 0, transform = 7, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
+            MIOSWireFrame pending[2]{};
             auto consume = [&](uint64_t orientation) {
                 uint64_t begin = clockNS();
                 while (video.present(orientation)) {
+                    const auto &source = pending[decoded % 2];
+                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
+                        TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
                     ++decoded;
                 }
@@ -293,6 +310,7 @@ void App::stream(Preferences prefs) {
             };
             MIOSWireFrame frame;
             while (ssh.read(&frame, sizeof frame, true)) {
+                uint64_t headerRead = clockNS();
                 validate(frame, received);
                 if (frame.magic == MIOS_BOUNDARY_MAGIC) {
                     video.drain(); consume(transform);
@@ -306,6 +324,11 @@ void App::stream(Preferences prefs) {
                 check(buffer->Lock(&bytes, nullptr, nullptr), "Map coded input");
                 try { ssh.read(bytes, frame.bytes); } catch (...) { buffer->Unlock(); throw; }
                 check(buffer->Unlock(), "Unmap coded input"); check(buffer->SetCurrentLength(frame.bytes), "Set coded input size");
+                if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
+                pending[received % 2] = frame;
+                TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(clockNS(), "payload_ns"),
+                    TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"));
                 video.submit(buffer.Get(), frame); consume(frame.transform_flags);
                 ++received; ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                 if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
@@ -634,6 +657,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             auto [bytes, size] = resource(103); DWORD written;
             return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes, size, &written, nullptr) && written == size ? 0 : 1;
         }
+        Handle instanceLock(CreateMutexW(nullptr, FALSE, L"Local\\mios"));
+        if (!instanceLock.get()) throw std::runtime_error("Create application instance lock failed");
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"mios", nullptr);
+            if (existing) { ShowWindow(existing, SW_RESTORE); SetForegroundWindow(existing); }
+            return 0;
+        }
+        ULONG tracing = TraceLoggingRegister(trace);
+        if (tracing != ERROR_SUCCESS) throw std::runtime_error("Register native application events failed");
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         WSADATA network; if (WSAStartup(MAKEWORD(2, 2), &network)) throw std::runtime_error("Initialize USB network I/O failed");
         INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES};
@@ -666,8 +698,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             TranslateMessage(&message); DispatchMessageW(&message);
         }
         if (app.worker.joinable()) { SetEvent(app.cancel.get()); app.worker.join(); }
-        if (app.settings) DestroyWindow(app.settings);
-        DeleteObject(app.font); DeleteObject(app.settingsFont); DeleteObject(app.background);
+        TraceLoggingUnregister(trace);
         WSACleanup(); winrt::uninit_apartment();
         if (result < 0) throw std::runtime_error("Process application messages failed");
         return 0;
