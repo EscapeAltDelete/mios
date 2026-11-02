@@ -26,6 +26,7 @@ python scripts/run_probe.py <build_id> --inspect-encoder
 python scripts/run_probe.py <build_id> --encode-test 120
 python scripts/run_probe.py <build_id> --encode-test 120 --copy-input
 python scripts/run_probe.py <build_id> --encode-test 120 --inflight 2 --low-latency
+python scripts/run_probe.py <build_id> --encode-test 120 --inflight 2 --capture-format nv12
 python scripts/run_probe.py <build_id> --encode-test 120 --codec hevc --output-height 1080 --fps 30 --bitrate 20000000
 python scripts/run_probe.py <build_id> --trace-status
 python scripts/run_probe.py <build_id> --trace-fences
@@ -54,6 +55,10 @@ The consumer's Metal library is compiled only in Actions, hash-verified on the h
 Writeback results also export the delivered color attachments to host-only `color-metadata.json`. Missing attachments remain absent; unsupported serialization types fail explicitly instead of silently inventing a color space.
 
 `--encode-test` submits native IOSurface-backed frames directly to a hardware-required VideoToolbox session. `--copy-input` explicitly measures an owned IOSurface input produced with one Metal texture blit and requires one inflight frame. There is no automatic capture-path substitution. Direct input supports a bounded one- or two-frame encode/export limit (`--inflight`), skips arrivals when that limit is occupied, disables frame reordering, and preserves access-unit order even if output callbacks arrive out of order. It applies the actual source color tags to the encoder before its first submission. `--low-latency` explicitly measures the native rate-control mode; it is not assumed to improve throughput or quality. An encoder retaining a buffer alone does not establish producer synchronization; direct-input correctness remains subject to hardware validation.
+
+The NV12 encoder experiment requests native-resolution video-range NV12 directly from the same native writeback producer, then submits that IOSurface to VideoToolbox. It tests whether capture can produce the encoder's required chroma layout without a separate RGB intermediate and subsequent conversion. It does not replace the verified full-fidelity BGRA snapshot component. Composition, color fidelity, synchronization and hidden processing costs require independent hardware comparison before selecting a streaming default.
+
+The low-latency encoder can reject the optional hardware-status query even after hardware-required session creation succeeds. The experiment reports that exact status and a null reported value; it does not substitute a software encoder or claim that an unsupported query returned true.
 
 `--trace-status` inspects the installed tracing facility. `--trace-fences` records three seconds of IOSurface fence events using the installed native trace utility and exports raw and decoded records to the host. A foreground tracing session prevents this experiment from starting. The temporary tracing executable alone receives the persona-management entitlement during local signing; capture does not require it. Temporary device trace files are removed with the probe.
 

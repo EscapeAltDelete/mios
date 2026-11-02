@@ -92,6 +92,7 @@ class Video {
     }
 
 public:
+    uint64_t presentationCalls = 0;
     Video(HWND target, HANDLE cancellation, const MIOSWireFrame &frame):width(frame.width),height(frame.height),window(target),stop(cancellation) {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -223,6 +224,7 @@ public:
         check(videoContext->VideoProcessorBlt(processor.Get(), destination.Get(), 0, 1, &stream), "Present native decoded pixels through the GPU");
         check(fenceContext->Signal(fence.Get(), ++fenceValue), "Signal decoded texture consumption");
         check(swap->Present(0, 0), "Present completed frame");
+        ++presentationCalls;
         check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
         HANDLE waits[] = {completed.Get(), stop};
         if (WaitForMultipleObjects(2, waits, FALSE, 5000) != WAIT_OBJECT_0) throw std::runtime_error("GPU completion cancelled or timed out");
@@ -270,7 +272,7 @@ static DWORD WINAPI runViewer(void *argument) {
         if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) throw std::runtime_error("Encoded stream is empty");
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
-        uint64_t received = 0, displayed = 0;
+        uint64_t received = 0, decoded = 0, presentations = 0;
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
         {
@@ -290,7 +292,7 @@ static DWORD WINAPI runViewer(void *argument) {
                 QueryPerformanceCounter(&begin);
                 video.submit(buffer.Get(), header);
                 QueryPerformanceCounter(&submitted);
-                while (video.present(header.transform_flags)) ++displayed;
+                while (video.present(header.transform_flags)) ++decoded;
                 QueryPerformanceCounter(&rendered);
                 decode.push_back(static_cast<uint64_t>((submitted.QuadPart - begin.QuadPart) * 1000000000 / frequency.QuadPart));
                 present.push_back(static_cast<uint64_t>((rendered.QuadPart - submitted.QuadPart) * 1000000000 / frequency.QuadPart));
@@ -299,15 +301,16 @@ static DWORD WINAPI runViewer(void *argument) {
                 if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) break;
             }
             video.drain();
-            while (video.present(transform)) ++displayed;
+            while (video.present(transform)) ++decoded;
+            presentations = video.presentationCalls;
         }
         FILE *report = nullptr;
         if (_wfopen_s(&report, viewer.report, L"wb") || !report) throw std::runtime_error("Create hardware decoder report failed");
-        std::fprintf(report, "{\"received\":%llu,\"displayed\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(displayed));
+        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations));
         for (size_t i = 0; i < decode.size(); ++i) std::fprintf(report, "%s{\"submit_ns\":%llu,\"receive_and_present_ns\":%llu}", i ? "," : "", static_cast<unsigned long long>(decode[i]), static_cast<unsigned long long>(present[i]));
         std::fprintf(report, "]}\n");
         std::fclose(report);
-        if (received != displayed) throw std::runtime_error("Native decoder did not present every access unit");
+        if (received != decoded) throw std::runtime_error("Native decoder did not return every access unit");
         viewer.result = 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "%s\n", error.what());

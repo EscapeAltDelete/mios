@@ -95,6 +95,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     NSDictionary *formatAttachments;
     unsigned target, submitted, completed, skipped, outputWidth, outputHeight, inFlight, limit;
     CMVideoCodecType codec;
+    OSType sourceFormat;
     bool submitting;
     int32_t error;
 }
@@ -136,8 +137,9 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
         if (!surface || !CMSampleBufferDataIsReady(sample) || !CMTIME_IS_NUMERIC(pts) || pts.epoch ||
             CVPixelBufferGetWidth(image) != 1620 || CVPixelBufferGetHeight(image) != 2160 ||
-            CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA || IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA) {
+            CVPixelBufferGetPixelFormatType(image) != sourceFormat || IOSurfaceGetPixelFormat(surface) != sourceFormat) {
             error = kCMSampleBufferError_InvalidMediaFormat;
+            fprintf(stderr, "Unexpected encoder source: cv=0x%08x surface=0x%08x\n", image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0);
             [condition signal]; [condition unlock]; return;
         }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;
@@ -250,13 +252,14 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)screenCaptureControllerWasPreempted:(id)controller { [self screenCaptureController:controller didFailWithStatus:kCMSampleBufferError_DataCanceled]; }
 @end
 
-int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned height, unsigned fps, unsigned bitrate, unsigned limit, bool lowLatency) {
+int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned height, unsigned fps, unsigned bitrate, unsigned limit, bool lowLatency, bool nv12) {
     MIOSVideoEncoder *receiver = [MIOSVideoEncoder new];
     receiver->target = count;
     receiver->limit = limit;
     receiver->outputWidth = height * 3 / 4;
     receiver->outputHeight = height;
     receiver->codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+    receiver->sourceFormat = nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
     receiver->frames = calloc(count, sizeof(MIOSEncodeFrame));
     if (!receiver->frames) { fprintf(stderr, "Encoder measurement allocation failed\n"); return 1; }
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
@@ -268,7 +271,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
         if (!lowLatencyKey) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
         specification[(__bridge NSString *)*lowLatencyKey] = @YES;
     }
-    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(receiver->sourceFormat),
         (__bridge NSString *)kCVPixelBufferWidthKey:@1620, (__bridge NSString *)kCVPixelBufferHeightKey:@2160,
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)height,
@@ -287,7 +290,9 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     status = VTSessionCopyProperty(receiver->session, *usingHardware, kCFAllocatorDefault, &hardware);
     bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
     if (hardware) CFRelease(hardware);
-    if (!accelerated) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
+    OSStatus hardwarePropertyStatus = status;
+    if ((!status && !accelerated) || (status && !lowLatency)) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
+    if (hardwarePropertyStatus) fprintf(stderr, "Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", hardwarePropertyStatus);
     if (copyInput) {
         status = CVPixelBufferCreate(kCFAllocatorDefault, 1620, 2160, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attributes, &receiver->owned);
         receiver->device = MTLCreateSystemDefaultDevice();
@@ -300,7 +305,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
         if (status || !receiver->queue || !receiver->destination) { fprintf(stderr, "Owned encoder input initialization failed: %d\n", status); return 1; }
     }
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
-    configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+    configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = receiver->sourceFormat;
     configuration.imagePoolSize = 2; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
     FigScreenCaptureController *controller = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
@@ -319,8 +324,9 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     dispatch_sync(receiver->outputQueue, ^{});
     uint64_t stopped = nowNS();
     if (status || receiver->error) { fprintf(stderr, "Encoder run failed: %d completed=%u submitted=%u\n", status ? status : receiver->error, receiver->completed, receiver->submitted); return 1; }
-    fprintf(stderr, "MIOS_ENCODE {\"frames\":%u,\"capture_skipped_busy\":%u,\"elapsed_ns\":%llu,\"copy_input\":%s,\"hardware\":true,\"width\":%u,\"height\":%u,\"fps_requested\":%u,\"bitrate_requested\":%u,\"inflight_limit\":%u,\"low_latency_rate_control\":%s}\n",
-        receiver->completed, receiver->skipped, (unsigned long long)(stopped - start), copyInput ? "true" : "false", receiver->outputWidth, height, fps, bitrate, limit, lowLatency ? "true" : "false");
+    fprintf(stderr, "MIOS_ENCODE {\"frames\":%u,\"capture_skipped_busy\":%u,\"elapsed_ns\":%llu,\"copy_input\":%s,\"hardware_required\":true,\"hardware_reported\":%s,\"hardware_property_status\":%d,\"width\":%u,\"height\":%u,\"fps_requested\":%u,\"bitrate_requested\":%u,\"inflight_limit\":%u,\"low_latency_rate_control\":%s,\"capture_format\":%u}\n",
+        receiver->completed, receiver->skipped, (unsigned long long)(stopped - start), copyInput ? "true" : "false", hardwarePropertyStatus ? "null" : "true", hardwarePropertyStatus,
+        receiver->outputWidth, height, fps, bitrate, limit, lowLatency ? "true" : "false", receiver->sourceFormat);
     fprintf(stderr, "Encoder format attachments: %s\n", receiver->formatAttachments.description.UTF8String);
     for (unsigned i = 0; i < count; ++i) {
         MIOSEncodeFrame *frame = &receiver->frames[i];
