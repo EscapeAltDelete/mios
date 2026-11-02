@@ -109,6 +109,16 @@ static std::pair<const void *, DWORD> resource(unsigned id) {
     return {data, bytes};
 }
 
+static HFONT windowFont(HWND window) {
+    NONCLIENTMETRICSW metrics{sizeof metrics};
+    if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0, GetDpiForWindow(window)))
+        throw std::runtime_error("Read native UI font failed");
+    HFONT font = CreateFontIndirectW(&metrics.lfMessageFont);
+    if (!font) throw std::runtime_error("Create native UI font failed");
+    EnumChildWindows(window, [](HWND child, LPARAM value) -> BOOL { SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(value), TRUE); return TRUE; }, reinterpret_cast<LPARAM>(font));
+    return font;
+}
+
 static std::string line(SSH &ssh, size_t limit = 1048576) {
     std::string value;
     char c;
@@ -142,7 +152,7 @@ static std::wstring startupCommand() {
 
 struct App {
     HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
-    HFONT font = nullptr;
+    HFONT font = nullptr, settingsFont = nullptr;
     HBRUSH background = nullptr;
     bool dark = false, fullscreen = false, closing = false, reconnect = false;
     WINDOWPLACEMENT placement{sizeof placement};
@@ -164,6 +174,7 @@ struct App {
     }
     void theme();
     void layout();
+    void layoutSettings();
     void showSettings();
     void fillModes();
     void apply();
@@ -476,6 +487,12 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
     if (!app) return DefWindowProcW(window, message, w, l);
     try {
+        if (message == WM_DPICHANGED) {
+            RECT *rect = reinterpret_cast<RECT *>(l);
+            SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            HFONT old = app->settingsFont; app->settingsFont = windowFont(window); DeleteObject(old);
+            app->layoutSettings(); return 0;
+        }
         if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
         if (message == WM_COMMAND) {
             if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
@@ -498,27 +515,36 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
     return DefWindowProcW(window, message, w, l);
 }
 
+void App::layoutSettings() {
+    int dpi = static_cast<int>(GetDpiForWindow(settings)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
+    for (int i = 0; i < 11; ++i) {
+        MoveWindow(GetDlgItem(settings, 400 + i), scale(20), scale(24 + 44 * i), scale(140), scale(24), TRUE);
+        bool edit = i >= 1 && i <= 4;
+        MoveWindow(field(TransportField + i), scale(166), scale(20 + 44 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
+    }
+    MoveWindow(field(KeyBrowse), scale(546), scale(152), scale(70), scale(28), TRUE);
+    MoveWindow(field(TrustBrowse), scale(546), scale(196), scale(70), scale(28), TRUE);
+    MoveWindow(field(ApplyButton), scale(506), scale(530), scale(110), scale(32), TRUE);
+}
+
 void App::showSettings() {
     if (!settings) {
         int dpi = static_cast<int>(GetDpiForWindow(window)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
         settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"mios settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(650), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!settings) throw std::runtime_error("Create settings window failed");
+        settingsFont = windowFont(settings);
         const wchar_t *labels[] = {L"Connection", L"Device address", L"SSH account", L"Private key", L"Trusted hosts", L"Codec", L"Stream resolution", L"Frame rate", L"Bitrate", L"Display rotation", L"Scaling"};
         for (int i = 0; i < 11; ++i) {
-            HWND label = control(settings, 400 + i, L"STATIC", labels[i], 0, font);
-            MoveWindow(label, scale(20), scale(24 + 44 * i), scale(140), scale(24), TRUE);
+            control(settings, 400 + i, L"STATIC", labels[i], 0, settingsFont);
             bool edit = i >= 1 && i <= 4;
-            HWND item = control(settings, TransportField + i, edit ? L"EDIT" : L"COMBOBOX", L"",
-                WS_TABSTOP | (edit ? WS_BORDER | ES_AUTOHSCROLL : CBS_DROPDOWNLIST | WS_VSCROLL), font);
-            MoveWindow(item, scale(166), scale(20 + 44 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
+            control(settings, TransportField + i, edit ? L"EDIT" : L"COMBOBOX", L"",
+                WS_TABSTOP | (edit ? WS_BORDER | ES_AUTOHSCROLL : CBS_DROPDOWNLIST | WS_VSCROLL), settingsFont);
         }
         for (int id : {KeyBrowse, TrustBrowse}) {
-            HWND browse = control(settings, id, L"BUTTON", L"Browse…", WS_TABSTOP, font);
-            MoveWindow(browse, scale(546), scale(id == KeyBrowse ? 152 : 196), scale(70), scale(28), TRUE);
+            control(settings, id, L"BUTTON", L"Browse…", WS_TABSTOP, settingsFont);
         }
-        HWND applyButton = control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, font);
-        MoveWindow(applyButton, scale(506), scale(530), scale(110), scale(32), TRUE);
+        control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);
         addChoice(field(TransportField), L"USB", 0); addChoice(field(TransportField), L"Local network", 1);
         selectChoice(field(TransportField), preferences.usb ? 0 : 1);
         SetWindowTextW(field(HostField), preferences.connection.host.c_str()); SetWindowTextW(field(UserField), preferences.connection.user.c_str());
@@ -527,7 +553,7 @@ void App::showSettings() {
         selectChoice(field(RotationField), preferences.rotation);
         addChoice(field(AspectField), L"Fit — preserve aspect ratio", 0); addChoice(field(AspectField), L"Fill — stretch to window", 1);
         selectChoice(field(AspectField), preferences.stretch ? 1 : 0);
-        fillModes(); theme();
+        fillModes(); layoutSettings(); theme();
     }
     ShowWindow(settings, SW_SHOW); SetForegroundWindow(settings);
 }
@@ -550,6 +576,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case WM_DPICHANGED: {
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            HFONT old = app->font; app->font = windowFont(window); DeleteObject(old);
             return 0;
         }
         case WM_SETTINGCHANGE: app->theme(); return 0;
@@ -583,8 +610,12 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
     return DefWindowProcW(window, message, w, l);
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
     try {
+        if (std::wcscmp(arguments, L"--version") == 0) {
+            auto [bytes, size] = resource(103); DWORD written;
+            return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes, size, &written, nullptr) && written == size ? 0 : 1;
+        }
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         WSADATA network; if (WSAStartup(MAKEWORD(2, 2), &network)) throw std::runtime_error("Initialize USB network I/O failed");
         INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES};
@@ -601,9 +632,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", L"mios", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
         if (!app.window) throw std::runtime_error("Create application window failed");
-        app.font = CreateFontW(-MulDiv(10, static_cast<int>(GetDpiForWindow(app.window)), 72), 0, 0, 0, FW_NORMAL,
-            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        if (!app.font) throw std::runtime_error("Create native UI font failed");
+        app.font = windowFont(app.window);
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect"};
         for (int i = 0; i < 4; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
@@ -620,7 +649,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         if (app.worker.joinable()) { SetEvent(app.cancel.get()); app.worker.join(); }
         if (app.settings) DestroyWindow(app.settings);
-        DeleteObject(app.font); DeleteObject(app.background);
+        DeleteObject(app.font); DeleteObject(app.settingsFont); DeleteObject(app.background);
         WSACleanup(); winrt::uninit_apartment();
         if (result < 0) throw std::runtime_error("Process application messages failed");
         return 0;
