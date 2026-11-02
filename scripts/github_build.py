@@ -73,10 +73,12 @@ try:
     windows_archive=api(repo+'actions/artifacts/'+str(windows_artifact['id'])+'/zip',binary=True)
     with zipfile.ZipFile(io.BytesIO(windows_archive)) as package:
         windows=package.read('mios-hardware.exe')
+        viewer=package.read('mios-viewer.exe')
     (output/'mios-hardware.exe').write_bytes(windows)
+    (output/'mios-viewer.exe').write_bytes(viewer)
     (output/'build.json').write_text(json.dumps({'commit':sha,'run_id':run_id,
         'sha256':hashlib.sha256(executable).hexdigest(),'consumer_sha256':hashlib.sha256(consumer).hexdigest(),
-        'windows_sha256':hashlib.sha256(windows).hexdigest(),'conclusion':run['conclusion']},indent=2))
+        'windows_sha256':hashlib.sha256(windows).hexdigest(),'viewer_sha256':hashlib.sha256(viewer).hexdigest(),'conclusion':run['conclusion']},indent=2))
     print('CI-built probe saved on host:',run_id,flush=True)
 finally:
     if run['status']!='completed':
