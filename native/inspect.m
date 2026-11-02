@@ -2,6 +2,11 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 
+extern CFMutableDictionaryRef IOServiceMatching(const char *);
+extern mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
+extern CFTypeRef IORegistryEntryCreateCFProperty(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
+extern kern_return_t IOObjectRelease(mach_port_t);
+
 int inspectAPIs(void) {
     NSArray *paths = @[
         @"/System/Library/Frameworks/IOSurface.framework/IOSurface",
@@ -13,6 +18,7 @@ int inspectAPIs(void) {
         @"IOSurfaceAcceleratorConditionalTransferSurfaceWithSwap",
         @"IOSurfaceAcceleratorTransformSurface", @"IOSurfaceLock", @"IOSurfaceUnlock",
         @"IOMobileFramebufferGetMainDisplay", @"IOMobileFramebufferCopyLayerDisplayedSurface",
+        @"IOMobileFramebufferGetTypeID",
         @"IOMobileFramebufferSwapWait", @"IOMobileFramebufferSwapBegin",
         @"IOMobileFramebufferSwapEnd"
     ];
@@ -37,14 +43,17 @@ int inspectAPIs(void) {
         if ([path containsString:@"IOMobileFramebuffer.framework"]) {
             kern_return_t (*getMain)(void **) = dlsym(handle, "IOMobileFramebufferGetMainDisplay");
             kern_return_t (*copyLayer)(void *, uint32_t, CFTypeRef *) = dlsym(handle, "IOMobileFramebufferCopyLayerDisplayedSurface");
-            kern_return_t (*closeDisplay)(void *) = dlsym(handle, "IOMobileFramebufferClose");
-            if (!getMain || !copyLayer || !closeDisplay) {
+            CFTypeID (*displayType)(void) = dlsym(handle, "IOMobileFramebufferGetTypeID");
+            if (!getMain || !copyLayer || !displayType) {
                 fprintf(stderr, "Display inspection entry point missing\n"); dlclose(handle); return 1;
             }
             void *display = NULL;
             kern_return_t error = getMain(&display);
             library[@"open_result"] = @(error);
             if (!error) {
+                if (CFGetTypeID(display) != displayType()) {
+                    fprintf(stderr, "Unexpected framebuffer object type\n"); dlclose(handle); return 1;
+                }
                 NSMutableArray *layers = [NSMutableArray array];
                 for (uint32_t layer = 0; layer < 4; ++layer) {
                     CFTypeRef surface = NULL;
@@ -53,14 +62,24 @@ int inspectAPIs(void) {
                     if (surface) CFRelease(surface);
                 }
                 library[@"layers"] = layers;
-                library[@"close_result"] = @(closeDisplay(display));
+                CFRelease(display);
             }
         }
         [libraries addObject:library];
         dlclose(handle);
     }
     NSError *error = nil;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"libraries":libraries} options:0 error:&error];
+    NSMutableDictionary *report = [@{@"libraries":libraries} mutableCopy];
+    mach_port_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleCLCD"));
+    if (service) {
+        CFTypeRef power = IORegistryEntryCreateCFProperty(service, CFSTR("IOPowerManagement"), kCFAllocatorDefault, 0);
+        if (power) {
+            report[@"display_power"] = (__bridge id)power;
+            CFRelease(power);
+        }
+        IOObjectRelease(service);
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:report options:0 error:&error];
     if (!json) { fprintf(stderr, "API report: %s\n", error.description.UTF8String); return 1; }
     if (fwrite(json.bytes, 1, json.length, stdout) != json.length || fflush(stdout)) {
         fprintf(stderr, "API report export failed\n"); return 1;
