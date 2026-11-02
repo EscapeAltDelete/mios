@@ -5,6 +5,7 @@
 #define MIOS_MAX_ACCESS_UNIT (64u * 1024u * 1024u)
 #define MIOS_CONSUMER_STOP UINT64_MAX
 #define MIOS_CONSUMER_RESOURCES (UINT64_MAX - UINT64_C(1))
+#define MIOS_CONSUMER_BITRATE (UINT64_MAX - UINT64_C(2))
 
 // Version 1 wire fields are little-endian. Payload is one Annex B access unit.
 #pragma pack(push, 1)
