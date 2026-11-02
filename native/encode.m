@@ -374,7 +374,11 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     status = VTCompressionSessionCompleteFrames(receiver->session, kCMTimeInvalid);
     dispatch_sync(receiver->outputQueue, ^{});
     uint64_t stopped = nowNS();
-    if (status || receiver->error) { fprintf(stderr, "Encoder run failed: %d completed=%u submitted=%u\n", status ? status : receiver->error, receiver->completed, receiver->submitted); return 1; }
+    if (status || receiver->error) {
+        fprintf(stderr, "Encoder run failed: %d completed=%u submitted=%u acknowledged=%u inflight=%u skipped=%u\n",
+            status ? status : receiver->error, receiver->completed, receiver->submitted, receiver->acknowledged, receiver->inFlight, receiver->skipped);
+        return 1;
+    }
     fprintf(stderr, "MIOS_ENCODE {\"frames\":%u,\"capture_skipped_busy\":%u,\"elapsed_ns\":%llu,\"copy_input\":%s,\"hardware_required\":true,\"hardware_reported\":%s,\"hardware_property_status\":%d,\"width\":%u,\"height\":%u,\"fps_requested\":%u,\"bitrate_requested\":%u,\"inflight_limit\":%u,\"low_latency_rate_control\":%s,\"capture_format\":%u,\"consumer_acks\":%s,\"acknowledged\":%u,\"peak_inflight\":%u}\n",
         receiver->completed, receiver->skipped, (unsigned long long)(stopped - start), copyInput ? "true" : "false", hardwarePropertyStatus ? "null" : "true", hardwarePropertyStatus,
         receiver->outputWidth, height, fps, bitrate, limit, lowLatency ? "true" : "false", receiver->sourceFormat, consumerACKs ? "true" : "false", receiver->acknowledged, receiver->peakInFlight);
