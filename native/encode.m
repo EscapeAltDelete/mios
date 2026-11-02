@@ -311,7 +311,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     }
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = receiver->sourceFormat;
-    configuration.imagePoolSize = 2; configuration.includePrivateContent = YES;
+    configuration.imagePoolSize = 3; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
     FigScreenCaptureController *controller = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
     if (!configuration || !controller) { fprintf(stderr, "Native display capture initialization failed\n"); return 1; }
