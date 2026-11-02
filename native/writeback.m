@@ -3,14 +3,12 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <mach/mach_time.h>
+#import <unistd.h>
 
 extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
-extern void IOSurfaceIncrementUseCount(IOSurfaceRef);
-extern void IOSurfaceDecrementUseCount(IOSurfaceRef);
-extern int32_t IOSurfaceGetUseCount(IOSurfaceRef);
-extern Boolean IOSurfaceIsInUse(IOSurfaceRef);
 
 static void hashPixels(const void *bytes, size_t width, size_t height, size_t rowBytes,
                        unsigned char digest[CC_SHA256_DIGEST_LENGTH]) {
@@ -21,7 +19,7 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
     CC_SHA256_Final(digest, &context);
 }
 
-// Signatures inspected on the target, including CMTime passed by value.
+// Signatures inspected on the target. No encoder or movie writer is created.
 @interface FigScreenCaptureConfiguration : NSObject
 @property(nonatomic) CGSize size;
 @property(nonatomic) uint32_t pixelFormat;
@@ -38,12 +36,14 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
 @interface MIOSFrameReceiver : NSObject {
 @public
     NSCondition *condition;
-    CMSampleBufferRef sample;
+    void *pixels;
+    size_t width, height, rowBytes;
+    uint32_t surfaceID, lastID;
+    uint64_t transformFlags, copyTicks;
     int32_t error;
     bool finished, verify;
-    uint32_t heldID, lastID;
-    uint64_t transformFlags;
     unsigned turnovers;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
 }
 @end
 
@@ -56,12 +56,7 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
     }
     return self;
 }
-- (void)dealloc {
-    if (sample) {
-        IOSurfaceDecrementUseCount(CVPixelBufferGetIOSurface(CMSampleBufferGetImageBuffer(sample)));
-        CFRelease(sample);
-    }
-}
+- (void)dealloc { free(pixels); }
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)frame transformFlags:(uint64_t)flags {
     (void)controller;
     [condition lock];
@@ -69,17 +64,55 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
         CVPixelBufferRef image = frame ? CMSampleBufferGetImageBuffer(frame) : NULL;
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
         if (!surface || !CMSampleBufferDataIsReady(frame)) {
-            error = -1;
+            error = kCMSampleBufferError_DataFailed;
             fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
-        } else if (!finished) {
-            sample = (CMSampleBufferRef)CFRetain(frame);
-            IOSurfaceIncrementUseCount(surface);
-            heldID = lastID = IOSurfaceGetID(surface);
-            transformFlags = flags;
-        } else {
+        } else if (finished) {
             uint32_t current = IOSurfaceGetID(surface);
             if (current != lastID) ++turnovers;
             lastID = current;
+        } else {
+            width = CVPixelBufferGetWidth(image);
+            height = CVPixelBufferGetHeight(image);
+            rowBytes = CVPixelBufferGetBytesPerRow(image);
+            uint32_t format = CVPixelBufferGetPixelFormatType(image);
+            size_t length = rowBytes * height;
+            if (width != 1620 || height != 2160 || format != kCVPixelFormatType_32BGRA ||
+                IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA || CVPixelBufferIsPlanar(image) ||
+                rowBytes < width * 4 || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length) {
+                error = kCMSampleBufferError_InvalidMediaFormat;
+                fprintf(stderr, "Unexpected writeback layout: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
+            } else {
+                error = CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+                if (!error) {
+                    const void *source = CVPixelBufferGetBaseAddress(image);
+                    pixels = source ? malloc(length) : NULL;
+                    if (!pixels) {
+                        error = kCMSampleBufferError_AllocationFailed;
+                    } else {
+                        if (verify) {
+                            hashPixels(source, width, height, rowBytes, digest);
+                            // Deliberately stall this callback only in the ownership experiment.
+                            if (usleep(100000)) error = kCMSampleBufferError_DataCanceled;
+                        }
+                        uint64_t begin = mach_absolute_time();
+                        memcpy(pixels, source, length);
+                        copyTicks = mach_absolute_time() - begin;
+                        surfaceID = lastID = IOSurfaceGetID(surface);
+                        transformFlags = flags;
+                        if (verify && !error) {
+                            unsigned char after[CC_SHA256_DIGEST_LENGTH], copied[CC_SHA256_DIGEST_LENGTH];
+                            hashPixels(source, width, height, rowBytes, after);
+                            hashPixels(pixels, width, height, rowBytes, copied);
+                            bool stable = !memcmp(digest, after, sizeof after) && !memcmp(digest, copied, sizeof copied);
+                            fprintf(stderr, "Writeback callback pixels_stable=%d copy_matches=%d\n",
+                                !memcmp(digest, after, sizeof after), !memcmp(digest, copied, sizeof copied));
+                            if (!stable) error = kCMSampleBufferError_DataFailed;
+                        }
+                    }
+                    CVReturn unlockError = CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+                    if (unlockError) error = unlockError;
+                }
+            }
         }
         finished = true;
         [condition signal];
@@ -89,7 +122,7 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
 - (void)screenCaptureController:(id)controller didFailWithStatus:(int32_t)status {
     (void)controller;
     [condition lock];
-    error = status ? status : -1;
+    error = status ? status : kCMSampleBufferError_DataFailed;
     finished = true;
     [condition signal];
     [condition unlock];
@@ -105,7 +138,8 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
 }
 @end
 
-int captureWriteback(bool verifyLease) {
+int captureWriteback(bool verifyCopy) {
+    uint64_t begin = mach_absolute_time();
     Class configurationClass = NSClassFromString(@"FigScreenCaptureConfiguration");
     Class controllerClass = NSClassFromString(@"FigScreenCaptureController");
     if (!configurationClass || !controllerClass) {
@@ -120,78 +154,49 @@ int captureWriteback(bool verifyLease) {
     if (!configuration || !receiver || !controller) {
         fprintf(stderr, "Native writeback allocation failed\n"); return 1;
     }
-    receiver->verify = verifyLease;
+    receiver->verify = verifyCopy;
     controller.delegate = receiver;
     [controller startCapture];
-    int status = 1;
-    CVPixelBufferRef image = NULL;
-    bool locked = false;
-    do {
-        [receiver->condition lock];
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
-        while (!receiver->finished && [receiver->condition waitUntilDate:deadline]) {}
-        receiver->finished = true;
-        int32_t sourceError = receiver->error;
-        [receiver->condition unlock];
-        if (sourceError || !receiver->sample) {
-            fprintf(stderr, "Native writeback failed or timed out: %d\n", sourceError); break;
-        }
-        image = CMSampleBufferGetImageBuffer(receiver->sample);
-        size_t width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image);
-        size_t rowBytes = CVPixelBufferGetBytesPerRow(image), length = rowBytes * height;
-        IOSurfaceRef surface = CVPixelBufferGetIOSurface(image);
-        uint32_t format = CVPixelBufferGetPixelFormatType(image);
-        if (width != 1620 || height != 2160 || format != kCVPixelFormatType_32BGRA ||
-            IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA ||
-            CVPixelBufferIsPlanar(image) || rowBytes < width * 4 || CVPixelBufferGetDataSize(image) < length) {
-            fprintf(stderr, "Unexpected writeback layout: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes); break;
-        }
-        CVReturn result = CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-        if (result) { fprintf(stderr, "Writeback read lock: %d\n", result); break; }
-        locked = true;
-        const void *bytes = CVPixelBufferGetBaseAddress(image);
-        if (!bytes) { fprintf(stderr, "Writeback CPU mapping absent\n"); break; }
-        if (verifyLease) {
-            unsigned char before[CC_SHA256_DIGEST_LENGTH], after[CC_SHA256_DIGEST_LENGTH];
-            hashPixels(bytes, width, height, rowBytes, before);
-            [receiver->condition lock];
-            deadline = [NSDate dateWithTimeIntervalSinceNow:5];
-            while (receiver->turnovers < 3 && !receiver->error && [receiver->condition waitUntilDate:deadline]) {}
-            unsigned turnovers = receiver->turnovers;
-            sourceError = receiver->error;
-            [receiver->condition unlock];
-            if (sourceError || turnovers < 3) {
-                fprintf(stderr, "Writeback ownership test inconclusive: error=%d turnovers=%u\n", sourceError, turnovers); break;
-            }
-            bytes = CVPixelBufferGetBaseAddress(image);
-            hashPixels(bytes, width, height, rowBytes, after);
-            bool unchanged = memcmp(before, after, sizeof before) == 0;
-            fprintf(stderr, "Writeback read-locked surface=%u turnovers=%u pixels_unchanged=%d local_uses=%d in_use=%d\n",
-                receiver->heldID, turnovers, unchanged, IOSurfaceGetUseCount(surface), IOSurfaceIsInUse(surface));
-            if (!unchanged) break;
-        }
-        controller.delegate = nil;
-        [controller stopCapture];
-        char header[512];
-        int count = snprintf(header, sizeof header,
-            "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
-            "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
-            "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu}\n",
-            width, height, IOSurfaceGetPixelFormat(surface), IOSurfaceGetID(surface),
-            (unsigned long long)receiver->transformFlags, length, rowBytes);
-        if (count < 0 || (size_t)count >= sizeof header) {
-            fprintf(stderr, "Writeback header serialization failed\n"); break;
-        }
-        int exportError = writeAll(header, (size_t)count);
-        if (!exportError) exportError = writeAll(bytes, length);
-        if (exportError) { fprintf(stderr, "Writeback export: %s\n", strerror(exportError)); break; }
-        status = 0;
-    } while (0);
+    [receiver->condition lock];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (!receiver->finished && [receiver->condition waitUntilDate:deadline]) {}
+    receiver->finished = true;
+    uint64_t acquired = mach_absolute_time();
+    if (verifyCopy && receiver->pixels && !receiver->error) {
+        while (receiver->turnovers < 3 && !receiver->error && [receiver->condition waitUntilDate:deadline]) {}
+        if (receiver->turnovers < 3) receiver->error = kCMSampleBufferError_DataFailed;
+    }
+    int32_t error = receiver->error;
+    [receiver->condition unlock];
     controller.delegate = nil;
     [controller stopCapture];
-    if (locked) {
-        CVReturn result = CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-        if (result) { fprintf(stderr, "Writeback read unlock: %d\n", result); status = 1; }
+    if (error || !receiver->pixels) {
+        fprintf(stderr, "Native writeback failed or timed out: %d\n", error); return 1;
     }
-    return status;
+    if (verifyCopy) {
+        unsigned char after[CC_SHA256_DIGEST_LENGTH];
+        hashPixels(receiver->pixels, receiver->width, receiver->height, receiver->rowBytes, after);
+        bool unchanged = memcmp(receiver->digest, after, sizeof after) == 0;
+        fprintf(stderr, "Writeback snapshot turnovers=%u pixels_unchanged=%d\n", receiver->turnovers, unchanged);
+        if (!unchanged) return 1;
+    }
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    size_t length = receiver->rowBytes * receiver->height;
+    char header[512];
+    int count = snprintf(header, sizeof header,
+        "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
+        "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
+        "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu,\"acquire_ns\":%llu,\"copy_ns\":%llu}\n",
+        receiver->width, receiver->height, kCVPixelFormatType_32BGRA, receiver->surfaceID,
+        (unsigned long long)receiver->transformFlags, length, receiver->rowBytes,
+        (unsigned long long)((acquired - begin) * timebase.numer / timebase.denom),
+        (unsigned long long)(receiver->copyTicks * timebase.numer / timebase.denom));
+    if (count < 0 || (size_t)count >= sizeof header) {
+        fprintf(stderr, "Writeback header serialization failed\n"); return 1;
+    }
+    int exportError = writeAll(header, (size_t)count);
+    if (!exportError) exportError = writeAll(receiver->pixels, length);
+    if (exportError) { fprintf(stderr, "Writeback export: %s\n", strerror(exportError)); return 1; }
+    return 0;
 }
