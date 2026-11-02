@@ -1,8 +1,20 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dlfcn.h>
+#import <UIKit/UIScreen.h>
 
 int inspectEncoderCompatibility(void) {
+    NSError *loadError = nil;
+    NSBundle *ui = [NSBundle bundleWithPath:@"/System/Library/Frameworks/UIKit.framework"];
+    if (![ui loadAndReturnError:&loadError]) {
+        fprintf(stderr, "Display capability framework: %s\n", loadError.description.UTF8String); return 1;
+    }
+    UIScreen *screen = [NSClassFromString(@"UIScreen") mainScreen];
+    CGRect bounds = screen.nativeBounds;
+    NSInteger maximumFPS = screen.maximumFramesPerSecond;
+    if (!screen || bounds.size.width <= 0 || bounds.size.height <= 0 || maximumFPS <= 0) {
+        fprintf(stderr, "Native display capabilities unavailable to this process\n"); return 1;
+    }
     NSMutableArray *encoders = [NSMutableArray array];
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
@@ -31,7 +43,8 @@ int inspectEncoderCompatibility(void) {
         [encoders addObject:entry];
     }
     NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"encoded_frames":@0, @"hardware_requirement_exported":@(requireHardware != NULL),
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"display":@{@"native_width":@(bounds.size.width), @"native_height":@(bounds.size.height), @"maximum_fps":@(maximumFPS)},
+        @"encoded_frames":@0, @"hardware_requirement_exported":@(requireHardware != NULL),
         @"hardware_status_exported":@(usingHardware != NULL), @"encoders":encoders} options:0 error:&error];
     if (!data) { fprintf(stderr, "Encoder capability serialization failed: %s\n", error.description.UTF8String); return 1; }
     extern int writeAll(const void *, size_t);

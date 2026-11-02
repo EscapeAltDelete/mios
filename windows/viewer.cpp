@@ -229,7 +229,13 @@ public:
         ++presentationCalls;
         check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
         HANDLE waits[] = {completed.Get(), stop};
-        if (WaitForMultipleObjects(2, waits, FALSE, 5000) != WAIT_OBJECT_0) throw std::runtime_error("GPU completion cancelled or timed out");
+        DWORD waited = WaitForMultipleObjects(2, waits, FALSE, 5000);
+        if (waited == WAIT_OBJECT_0 + 1) {
+            // Cancellation still has to preserve the decoded surface's GPU lifetime.
+            if (WaitForSingleObject(completed.Get(), 5000) != WAIT_OBJECT_0) throw std::runtime_error("GPU completion timed out during cancellation");
+            throw std::runtime_error("GPU presentation cancelled");
+        }
+        if (waited != WAIT_OBJECT_0) throw std::runtime_error("GPU completion failed or timed out");
         return true;
     }
     void drain() {

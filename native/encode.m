@@ -351,6 +351,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
         input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)descriptor, 0, inputQueue);
         inputClosed = dispatch_group_create();
         dispatch_group_enter(inputClosed);
+        __weak dispatch_source_t weakInput = input;
         __block uint64_t sequence = 0;
         __block size_t used = 0;
         dispatch_source_set_event_handler(input, ^{
@@ -364,7 +365,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
                     if (incomplete) receiver->error = bytes < 0 ? errno : used ? EPROTO : EPIPE;
                     [receiver->condition signal]; [receiver->condition unlock];
                     if (incomplete) cancelOutput();
-                    dispatch_source_cancel(input); return;
+                    dispatch_source_cancel(weakInput); return;
                 }
                 used += (size_t)bytes;
                 if (used == sizeof sequence) {
