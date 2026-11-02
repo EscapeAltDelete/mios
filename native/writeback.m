@@ -9,7 +9,7 @@ extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 extern CFDictionaryRef IOSurfaceCopyAllValues(IOSurfaceRef);
-extern id<MTLCommandBuffer> readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t);
+extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t, uint64_t *);
 
 // Signatures inspected on the target. No encoder or movie writer is created.
 @interface FigScreenCaptureConfiguration : NSObject
@@ -107,10 +107,8 @@ extern id<MTLCommandBuffer> readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<M
                         error = kCMSampleBufferError_AllocationFailed;
                     } else {
                         uint64_t begin = mach_absolute_time();
-                        id<MTLCommandBuffer> command = readPixels(queue, texture, pixels, comparison, width, height);
-                        if (!command) error = kCMSampleBufferError_DataFailed;
+                        if (!readPixels(queue, texture, pixels, comparison, width, height, &gpuNanoseconds)) error = kCMSampleBufferError_DataFailed;
                         copyTicks = mach_absolute_time() - begin;
-                        if (command) gpuNanoseconds = (uint64_t)((command.GPUEndTime - command.GPUStartTime) * 1e9);
                         surfaceID = lastID = IOSurfaceGetID(surface);
                         transformFlags = flags;
                         presentationTime = lastTime = CMSampleBufferGetPresentationTimeStamp(frame);
