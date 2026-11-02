@@ -2,6 +2,7 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 extern size_t IOSurfaceGetWidth(IOSurfaceRef);
 extern size_t IOSurfaceGetHeight(IOSurfaceRef);
@@ -13,11 +14,24 @@ extern mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
 extern CFTypeRef IORegistryEntryCreateCFProperty(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
 extern kern_return_t IOObjectRelease(mach_port_t);
 
+static NSMutableDictionary *inspectCode(NSString *name, const void *address) {
+    NSMutableData *code = [NSMutableData dataWithLength:4096];
+    vm_size_t length = 0;
+    kern_return_t error = vm_read_overwrite(mach_task_self(),
+        (vm_address_t)address, code.length, (vm_address_t)code.mutableBytes, &length);
+    if (error) { fprintf(stderr, "Read %s: %d\n", name.UTF8String, error); return nil; }
+    code.length = length;
+    return [@{@"name":name, @"address":@((uintptr_t)address),
+              @"code_base64":[code base64EncodedStringWithOptions:0]} mutableCopy];
+}
+
 int inspectAPIs(void) {
     NSArray *paths = @[
         @"/System/Library/Frameworks/IOSurface.framework/IOSurface",
         @"/System/Library/PrivateFrameworks/IOSurfaceAccelerator.framework/IOSurfaceAccelerator",
-        @"/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer"
+        @"/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer",
+        @"/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+        @"/System/Library/Frameworks/MediaToolbox.framework/MediaToolbox"
     ];
     NSArray *symbols = @[
         @"IOSurfaceAcceleratorCaptureSurface", @"IOSurfaceAcceleratorTransferSurfaceWithSwap",
@@ -26,7 +40,9 @@ int inspectAPIs(void) {
         @"IOMobileFramebufferGetMainDisplay", @"IOMobileFramebufferCopyLayerDisplayedSurface",
         @"IOMobileFramebufferGetTypeID",
         @"IOMobileFramebufferSwapWait", @"IOMobileFramebufferSwapBegin",
-        @"IOMobileFramebufferSwapEnd"
+        @"IOMobileFramebufferSwapEnd", @"CARenderServerCaptureDisplay",
+        @"CARenderServerRenderDisplay", @"FigVirtualDisplaySessionCreateWithConfiguration",
+        @"FigVirtualDisplaySessionRemoteFrameReceiverCreate"
     ];
     NSMutableArray *libraries = [NSMutableArray array];
     for (NSString *path in paths) {
@@ -36,16 +52,30 @@ int inspectAPIs(void) {
         for (NSString *name in symbols) {
             void *address = dlsym(handle, name.UTF8String);
             if (!address) continue;
-            NSMutableData *code = [NSMutableData dataWithLength:4096];
-            vm_size_t length = 0;
-            kern_return_t error = vm_read_overwrite(mach_task_self(),
-                (vm_address_t)address, code.length, (vm_address_t)code.mutableBytes, &length);
-            if (error) { fprintf(stderr, "Read %s: %d\n", name.UTF8String, error); dlclose(handle); return 1; }
-            code.length = length;
-            [entries addObject:@{@"name":name, @"address":@((uintptr_t)address),
-                                 @"code_base64":[code base64EncodedStringWithOptions:0]}];
+            NSDictionary *entry = inspectCode(name, address);
+            if (!entry) { dlclose(handle); return 1; }
+            [entries addObject:entry];
         }
         NSMutableDictionary *library = [@{@"path":path, @"symbols":entries} mutableCopy];
+        if ([path containsString:@"MediaToolbox.framework"]) {
+            for (NSString *name in @[@"FigScreenCaptureConfiguration", @"FigScreenCaptureController"]) {
+                Class cls = NSClassFromString(name);
+                if (!cls) { fprintf(stderr, "Class absent: %s\n", name.UTF8String); dlclose(handle); return 1; }
+                for (unsigned meta = 0; meta < 2; ++meta) {
+                    unsigned count = 0;
+                    Method *methods = class_copyMethodList(meta ? object_getClass(cls) : cls, &count);
+                    for (unsigned i = 0; i < count; ++i) {
+                        NSString *label = [NSString stringWithFormat:@"%c[%@ %s]", meta ? '+' : '-',
+                            name, sel_getName(method_getName(methods[i]))];
+                        NSMutableDictionary *entry = inspectCode(label, (const void *)method_getImplementation(methods[i]));
+                        if (!entry) { free(methods); dlclose(handle); return 1; }
+                        entry[@"encoding"] = @(method_getTypeEncoding(methods[i]));
+                        [entries addObject:entry];
+                    }
+                    free(methods);
+                }
+            }
+        }
         if ([path containsString:@"IOMobileFramebuffer.framework"]) {
             kern_return_t (*getMain)(void **) = dlsym(handle, "IOMobileFramebufferGetMainDisplay");
             kern_return_t (*copyLayer)(void *, uint32_t, IOSurfaceRef *) = dlsym(handle, "IOMobileFramebufferCopyLayerDisplayedSurface");

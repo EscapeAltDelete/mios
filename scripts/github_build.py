@@ -34,7 +34,10 @@ if api('user')['login'].casefold() != 'escapealtdelete':
     raise SystemExit('Stored credential does not belong to EscapeAltDelete.')
 repo = 'repos/EscapeAltDelete/mios/'
 sha = subprocess.check_output(['git','-C',str(base/'repo'),'rev-parse','HEAD'],text=True).strip()
-api(repo+'actions/workflows/native-probe.yml/dispatches',{'ref':'main'})
+branch = subprocess.check_output(['git','-C',str(base/'repo'),'symbolic-ref','--short','HEAD'],text=True).strip()
+if api(repo+'commits/'+urllib.parse.quote(branch, safe=''))['sha'] != sha:
+    raise SystemExit('Push the current commit before building.')
+api(repo+'actions/workflows/native-probe.yml/dispatches',{'ref':branch})
 run = None
 deadline = time.monotonic()+360
 while time.monotonic()<deadline:
