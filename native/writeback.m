@@ -8,6 +8,7 @@
 extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
+extern CFDictionaryRef IOSurfaceCopyAllValues(IOSurfaceRef);
 extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t);
 
 // Signatures inspected on the target. No encoder or movie writer is created.
@@ -65,6 +66,15 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
             if (current != lastID) ++turnovers;
             lastID = current;
         } else {
+            if (verify) {
+                CFDictionaryRef properties = IOSurfaceCopyAllValues(surface);
+                CFDictionaryRef attachments = CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate);
+                fprintf(stderr, "Writeback surface properties: %s\nWriteback color attachments: %s\n",
+                    properties ? [(__bridge NSDictionary *)properties description].UTF8String : "none",
+                    attachments ? [(__bridge NSDictionary *)attachments description].UTF8String : "none");
+                if (properties) CFRelease(properties);
+                if (attachments) CFRelease(attachments);
+            }
             width = CVPixelBufferGetWidth(image);
             height = CVPixelBufferGetHeight(image);
             rowBytes = width * 4;
