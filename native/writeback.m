@@ -29,6 +29,7 @@ extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
     int32_t error;
     bool finished, verify;
     uint32_t heldID, lastID;
+    uint64_t transformFlags;
     unsigned turnovers;
 }
 @end
@@ -48,12 +49,13 @@ extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
     if (!finished || verify) {
         CVPixelBufferRef image = frame ? CMSampleBufferGetImageBuffer(frame) : NULL;
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
-        if (!surface || !CMSampleBufferDataIsReady(frame) || flags) {
+        if (!surface || !CMSampleBufferDataIsReady(frame)) {
             error = -1;
-            fprintf(stderr, "Writeback sample is not a ready untransformed IOSurface (flags=%llu)\n", (unsigned long long)flags);
+            fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
         } else if (!finished) {
             sample = (CMSampleBufferRef)CFRetain(frame);
             heldID = lastID = IOSurfaceGetID(surface);
+            transformFlags = flags;
         } else {
             uint32_t current = IOSurfaceGetID(surface);
             if (current != lastID) ++turnovers;
@@ -149,8 +151,10 @@ int captureWriteback(bool verifyLease) {
         char header[512];
         int count = snprintf(header, sizeof header,
             "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
-            "\"source_pixel_format\":%u,\"surface_id\":%u,\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu}\n",
-            width, height, IOSurfaceGetPixelFormat(surface), IOSurfaceGetID(surface), length, rowBytes);
+            "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
+            "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu}\n",
+            width, height, IOSurfaceGetPixelFormat(surface), IOSurfaceGetID(surface),
+            (unsigned long long)receiver->transformFlags, length, rowBytes);
         if (count < 0 || (size_t)count >= sizeof header) {
             fprintf(stderr, "Writeback header serialization failed\n"); break;
         }
