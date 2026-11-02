@@ -6,7 +6,6 @@
 #import <mach-o/dyld.h>
 #import <unistd.h>
 
-extern char **environ;
 extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, uint32_t);
 extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t *, uid_t);
 extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t *, gid_t);
@@ -34,7 +33,7 @@ int inspectFenceTrace(const char *tool, bool rootChild) {
     char *rootArguments[] = {executable, "--trace-status-root", path, NULL};
     pid_t child = 0;
     if (!error) error = posix_spawn(&child, rootChild ? path : executable, NULL, &attributes,
-        rootChild ? arguments : rootArguments, environ);
+        rootChild ? arguments : rootArguments, NULL);
     posix_spawnattr_destroy(&attributes);
     if (error) { fprintf(stderr, "Native trace spawn: %s\n", strerror(error)); return 1; }
     int status = 0;
