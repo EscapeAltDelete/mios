@@ -21,6 +21,6 @@ Each result directory contains native layout metadata, BGRA bytes, a SHA-256 dig
 
 `--verify-lease` reads pixels before and after display-buffer turnover while retaining the original surface right. It fails on changed held pixels or inconclusive turnover. Use an ordinary app transition during that test. A returned surface ID or a successful still-frame export alone is insufficient evidence of safe producer reuse or complete multi-plane display output.
 
-`--inspect-api` exports bounded code bytes from the process's loaded graphics entry points and queries displayed layers through the native framebuffer API. It does not invoke unverified accelerator operations. Inspection output remains on the host alongside the device diagnostics.
+`--inspect-api` exports bounded code bytes from the process's loaded graphics entry points, display power state and displayed-layer metadata through the native framebuffer API. It does not invoke unverified accelerator operations. Inspection output remains on the host alongside the device diagnostics. Capture accepts `--layer 0`, `1`, `2` or `3` for explicit investigation of a display plane; it defaults to layer 0. It does not automatically select or combine planes, or establish that a particular plane contains the complete display.
 
 Technical references and source-use notes are in [docs/references.md](docs/references.md). Scope and implementation rules are in [AGENTS.md](AGENTS.md).

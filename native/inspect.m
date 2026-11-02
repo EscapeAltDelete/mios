@@ -1,6 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
+#import <Metal/Metal.h>
+
+extern size_t IOSurfaceGetWidth(IOSurfaceRef);
+extern size_t IOSurfaceGetHeight(IOSurfaceRef);
+extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
+extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 
 extern CFMutableDictionaryRef IOServiceMatching(const char *);
 extern mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
@@ -42,7 +48,7 @@ int inspectAPIs(void) {
         NSMutableDictionary *library = [@{@"path":path, @"symbols":entries} mutableCopy];
         if ([path containsString:@"IOMobileFramebuffer.framework"]) {
             kern_return_t (*getMain)(void **) = dlsym(handle, "IOMobileFramebufferGetMainDisplay");
-            kern_return_t (*copyLayer)(void *, uint32_t, CFTypeRef *) = dlsym(handle, "IOMobileFramebufferCopyLayerDisplayedSurface");
+            kern_return_t (*copyLayer)(void *, uint32_t, IOSurfaceRef *) = dlsym(handle, "IOMobileFramebufferCopyLayerDisplayedSurface");
             CFTypeID (*displayType)(void) = dlsym(handle, "IOMobileFramebufferGetTypeID");
             if (!getMain || !copyLayer || !displayType) {
                 fprintf(stderr, "Display inspection entry point missing\n"); dlclose(handle); return 1;
@@ -56,10 +62,18 @@ int inspectAPIs(void) {
                 }
                 NSMutableArray *layers = [NSMutableArray array];
                 for (uint32_t layer = 0; layer < 4; ++layer) {
-                    CFTypeRef surface = NULL;
+                    IOSurfaceRef surface = NULL;
                     error = copyLayer(display, layer, &surface);
-                    [layers addObject:@{@"layer":@(layer), @"result":@(error), @"surface_returned":@(surface != NULL)}];
-                    if (surface) CFRelease(surface);
+                    NSMutableDictionary *entry = [@{@"layer":@(layer), @"result":@(error),
+                                                    @"surface_returned":@(surface != NULL)} mutableCopy];
+                    if (surface) {
+                        entry[@"width"] = @(IOSurfaceGetWidth(surface));
+                        entry[@"height"] = @(IOSurfaceGetHeight(surface));
+                        entry[@"pixel_format"] = @(IOSurfaceGetPixelFormat(surface));
+                        entry[@"surface_id"] = @(IOSurfaceGetID(surface));
+                        CFRelease(surface);
+                    }
+                    [layers addObject:entry];
                 }
                 library[@"layers"] = layers;
                 CFRelease(display);
