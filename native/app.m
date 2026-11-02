@@ -1,12 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <signal.h>
+#import "capture.h"
 
 #ifndef MIOS_COMMIT
 #error The capture program must identify its source commit.
 #endif
 
 extern int inspectEncoderCompatibility(void);
-extern int captureEncodedFrames(unsigned, bool, bool, unsigned, unsigned, unsigned, unsigned, bool, bool, bool);
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -35,6 +35,14 @@ int main(int argc, char **argv) {
                 if (!valid) { fprintf(stderr, "Invalid capture setting: %s\n", option); return 2; }
             }
         }
-        return captureEncodedFrames(0, false, hevc, height, fps, bitrate, 2, !hevc, true, true);
+        MIOSCaptureSettings settings = {.height=height, .fps=fps, .bitrate=bitrate, .hevc=hevc};
+        for (;;) {
+            int result;
+            @autoreleasepool {
+                settings.reconfigure = false;
+                result = captureEncodedFrames(0, false, settings.hevc, settings.height, settings.fps, settings.bitrate, 2, !settings.hevc, true, true, &settings);
+            }
+            if (result || !settings.reconfigure) return result;
+        }
     }
 }

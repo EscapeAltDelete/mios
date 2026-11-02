@@ -66,6 +66,10 @@ Actions also builds `mios-capture`, the runtime component, separately from the i
 
 The control stream can update bitrate without restarting capture: send `MIOS_CONSUMER_BITRATE` followed by the requested bitrate, both little-endian 64-bit values. Property updates serialize with encode submission and report their actual API outcome on the diagnostic channel. Incomplete commands and rejected property updates fail explicitly.
 
+The runtime accepts `MIOS_CONSUMER_MODE` followed by `MIOSWireMode` for codec, output size or frame-rate changes. It stops the old producer, completes encoding and waits for consumption acknowledgements before replacing the session inside the same process. Frame sequence numbers continue across this boundary. A bitrate-only change uses the existing session. `MIOS_MODE` reports the newly prepared session and its first sequence number; receipt of actual frames remains the acceptance condition.
+
+`MIOS_CONSUMER_CLOCK` followed by a client monotonic timestamp returns native receive/send timestamps on the diagnostic channel. This also maintains connection liveness during an unchanged screen. The runtime has a 15-second control-inactivity deadline; the client must send clock requests during idle periods. This deadline detects a lost consumer and cancels blocked output. It does not pace, poll or generate display frames. Clock-offset estimates must retain round-trip uncertainty and must not be labeled physical screen latency.
+
 `--trace-status` inspects the installed tracing facility. `--trace-fences` records three seconds of IOSurface fence events using the installed native trace utility and exports raw and decoded records to the host. A foreground tracing session prevents this experiment from starting. The temporary tracing executable alone receives the persona-management entitlement during local signing; capture does not require it. Temporary device trace files are removed with the probe.
 
 Technical references and source-use notes are in [docs/references.md](docs/references.md). Scope and implementation rules are in [AGENTS.md](AGENTS.md).

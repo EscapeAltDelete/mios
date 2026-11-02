@@ -49,7 +49,9 @@ class Video {
     ComPtr<ID3D11VideoProcessor> processor;
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0;
-    UINT width, height, outputWidth = 0, outputHeight = 0;
+    UINT width = 0, height = 0, outputWidth = 0, outputHeight = 0;
+    uint32_t codec = 0;
+    bool draining = false;
     HWND window;
     HANDLE stop;
 
@@ -70,8 +72,10 @@ class Video {
 
     void resize(UINT w, UINT h) {
         processor.Reset(); enumerator.Reset();
-        check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "Resize GPU output");
-        outputWidth = w; outputHeight = h;
+        if (w != outputWidth || h != outputHeight) {
+            check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "Resize GPU output");
+            outputWidth = w; outputHeight = h;
+        }
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
         content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         content.InputFrameRate = {60, 1};
@@ -95,7 +99,7 @@ class Video {
 
 public:
     uint64_t presentationCalls = 0;
-    Video(HWND target, HANDLE cancellation, const MIOSWireFrame &frame):width(frame.width),height(frame.height),window(target),stop(cancellation) {
+    Video(HWND target, HANDLE cancellation, const MIOSWireFrame &frame):window(target),stop(cancellation) {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels, 2, D3D11_SDK_VERSION, &device, nullptr, &context), "Create hardware D3D11 device");
@@ -113,6 +117,40 @@ public:
         UINT token;
         check(MFCreateDXGIDeviceManager(&token, &manager), "Create decoder device manager");
         check(manager->ResetDevice(device.Get(), token), "Bind hardware decoder device");
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        check(device.As(&dxgi), "Get DXGI device");
+        check(dxgi->GetAdapter(&adapter), "Get GPU adapter");
+        check(adapter->GetParent(IID_PPV_ARGS(&factory)), "Get swap chain factory");
+        DXGI_SWAP_CHAIN_DESC1 description{};
+        description.Width = 1; description.Height = 1;
+        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        description.SampleDesc.Count = 1;
+        description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        description.BufferCount = 2;
+        description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        description.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        check(factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &swap), "Create GPU display swap chain");
+        check(factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "Set native window association");
+        ComPtr<IDXGISwapChain2> latency;
+        check(swap.As(&latency), "Get swap chain latency control");
+        check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
+        configure(frame);
+    }
+    void configure(const MIOSWireFrame &frame) {
+        if (decoder && frame.codec == codec && frame.width == width && frame.height == height) {
+            if (draining) {
+                check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Resume decoder stream");
+                draining = false;
+            }
+            return;
+        }
+        if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
+        if (decoder) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0), "Release old decoder stream");
+        decoder.Reset();
+        if (width != frame.width || height != frame.height) { processor.Reset(); enumerator.Reset(); }
+        width = frame.width; height = frame.height; codec = frame.codec;
         MFT_REGISTER_TYPE_INFO input = {MFMediaType_Video, frame.codec == 0x68766331 ? MFVideoFormat_HEVC : MFVideoFormat_H264};
         IMFActivate **activations = nullptr;
         UINT count = 0;
@@ -144,25 +182,7 @@ public:
         outputType();
         check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "Start decoder");
         check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Start coded stream");
-        ComPtr<IDXGIDevice> dxgi;
-        ComPtr<IDXGIAdapter> adapter;
-        ComPtr<IDXGIFactory2> factory;
-        check(device.As(&dxgi), "Get DXGI device");
-        check(dxgi->GetAdapter(&adapter), "Get GPU adapter");
-        check(adapter->GetParent(IID_PPV_ARGS(&factory)), "Get swap chain factory");
-        DXGI_SWAP_CHAIN_DESC1 description{};
-        description.Width = 1; description.Height = 1;
-        description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        description.SampleDesc.Count = 1;
-        description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        description.BufferCount = 2;
-        description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        description.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        check(factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &swap), "Create GPU display swap chain");
-        check(factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "Set native window association");
-        ComPtr<IDXGISwapChain2> latency;
-        check(swap.As(&latency), "Get swap chain latency control");
-        check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
+        draining = false;
     }
     void submit(IMFMediaBuffer *buffer, const MIOSWireFrame &frame) {
         ComPtr<IMFSample> sample;
@@ -201,7 +221,7 @@ public:
         if (!GetClientRect(window, &client)) throw std::runtime_error("Read output window dimensions failed");
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
         if (!w || !h) return true;
-        if (w != outputWidth || h != outputHeight) resize(w, h);
+        if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
         ComPtr<ID3D11VideoProcessorInputView> input;
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
         inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -239,8 +259,10 @@ public:
         return true;
     }
     void drain() {
+        if (draining) return;
         check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0), "End coded stream");
         check(decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0), "Drain native decoder");
+        draining = true;
     }
 };
 
@@ -261,8 +283,18 @@ static bool readAll(HANDLE input, void *data, DWORD size, bool allowEnd = false)
     return true;
 }
 
+static bool readHeader(HANDLE input, MIOSWireFrame &frame) {
+    if (!readAll(input, &frame, static_cast<DWORD>(sizeof frame), true)) return false;
+    if (frame.magic == MIOS_BOUNDARY_MAGIC) {
+        if (frame.bytes) throw std::runtime_error("Invalid stream boundary length");
+        return true;
+    }
+    if (frame.magic != MIOS_FRAME_MAGIC) throw std::runtime_error("Unknown stream message type");
+    return true;
+}
+
 static void validateFrame(const MIOSWireFrame &frame, uint64_t sequence) {
-    if (frame.magic != MIOS_FRAME_MAGIC || !frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT ||
+    if (!frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT ||
         !frame.width || !frame.height || frame.width > 2160 || frame.height > 2160 ||
         static_cast<uint64_t>(frame.width) * frame.height > 2160u * 1620u || frame.sequence != sequence ||
         (frame.codec != 0x68766331 && frame.codec != 0x61766331)) throw std::runtime_error("Invalid framed access unit");
@@ -289,7 +321,11 @@ static DWORD WINAPI runViewer(void *argument) {
         } else input = CreateFileW(viewer.input, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (input == INVALID_HANDLE_VALUE) throw std::runtime_error("Open encoded stream failed");
         MIOSWireFrame header;
-        if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) throw std::runtime_error("Encoded stream is empty");
+        for (;;) {
+            if (!readHeader(input, header)) throw std::runtime_error("Encoded stream is empty");
+            if (header.magic != MIOS_BOUNDARY_MAGIC) break;
+            if (header.sequence) throw std::runtime_error("Initial stream boundary has the wrong sequence");
+        }
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
         uint64_t received = 0, decoded = 0, presentations = 0;
@@ -299,7 +335,19 @@ static DWORD WINAPI runViewer(void *argument) {
             Video video(viewer.window, viewer.stop, header);
             uint64_t transform = header.transform_flags;
             for (;;) {
+                if (header.magic == MIOS_BOUNDARY_MAGIC) {
+                    if (header.sequence != received) throw std::runtime_error("Stream boundary does not follow the received frames");
+                    video.drain();
+                    while (video.present(transform)) {
+                        if (viewer.consumerACKs) acknowledge(decoded);
+                        ++decoded;
+                    }
+                    if (decoded != received) throw std::runtime_error("Decoder did not consume the complete old stream");
+                    if (!readHeader(input, header)) break;
+                    continue;
+                }
                 validateFrame(header, received);
+                video.configure(header);
                 ComPtr<IMFMediaBuffer> buffer;
                 check(MFCreateMemoryBuffer(header.bytes, &buffer), "Allocate compressed input buffer");
                 BYTE *bytes = nullptr;
@@ -321,7 +369,7 @@ static DWORD WINAPI runViewer(void *argument) {
                 present.push_back(static_cast<uint64_t>((rendered.QuadPart - submitted.QuadPart) * 1000000000 / frequency.QuadPart));
                 ++received;
                 transform = header.transform_flags;
-                if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) break;
+                if (!readHeader(input, header)) break;
             }
             video.drain();
             while (video.present(transform)) {

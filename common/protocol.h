@@ -2,12 +2,21 @@
 #include <stdint.h>
 
 #define MIOS_FRAME_MAGIC UINT32_C(0x3130494d)
+#define MIOS_BOUNDARY_MAGIC UINT32_C(0x424f494d)
 #define MIOS_MAX_ACCESS_UNIT (64u * 1024u * 1024u)
 #define MIOS_CONSUMER_STOP UINT64_MAX
 #define MIOS_CONSUMER_RESOURCES (UINT64_MAX - UINT64_C(1))
 #define MIOS_CONSUMER_BITRATE (UINT64_MAX - UINT64_C(2))
+#define MIOS_CONSUMER_MODE (UINT64_MAX - UINT64_C(3))
+#define MIOS_CONSUMER_CLOCK (UINT64_MAX - UINT64_C(4))
+#define MIOS_CONTROL_TIMEOUT_NS UINT64_C(15000000000)
 
-// Version 1 wire fields are little-endian. Payload is one Annex B access unit.
+typedef struct {
+    uint64_t codec, height, fps, bitrate;
+} MIOSWireMode;
+
+// Little-endian fixed headers: frame payload is one Annex B access unit.
+// A boundary uses only magic, zero bytes and the next frame sequence.
 #pragma pack(push, 1)
 typedef struct {
     uint32_t magic, bytes;
