@@ -1,9 +1,6 @@
 #import "display.h"
 #import "capture.h"
 #import <VideoToolbox/VideoToolbox.h>
-#ifdef MIOS_DIAGNOSTICS
-#import <Metal/Metal.h>
-#endif
 #import <mach/mach_time.h>
 #import <dlfcn.h>
 #import <errno.h>
@@ -15,16 +12,11 @@
 extern int writeAll(const void *, size_t);
 extern void cancelOutput(void);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
-extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 
 typedef struct {
     MIOSWireFrame wire;
     CMSampleBufferRef source;
     CMSampleBufferRef encoded;
-#ifdef MIOS_DIAGNOSTICS
-    uint64_t submit_ns, copy_ns, export_ns, acknowledge_ns;
-    uint32_t surfaceID;
-#endif
     bool finished;
 } MIOSEncodeFrame;
 
@@ -98,21 +90,13 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     NSCondition *condition;
     dispatch_queue_t outputQueue;
     VTCompressionSessionRef session;
-#ifdef MIOS_DIAGNOSTICS
-    CVPixelBufferRef owned;
-    id<MTLDevice> device;
-    id<MTLCommandQueue> queue;
-    id<MTLTexture> destination;
-    MTLTextureDescriptor *descriptor;
-#endif
     MIOSEncodeFrame *frames;
-    NSDictionary *formatAttachments;
-    unsigned target, capacity, outputWidth, outputHeight, inFlight, peakInFlight, limit, bitrate, expectedFPS;
+    unsigned capacity, outputWidth, outputHeight, inFlight, peakInFlight, limit, bitrate, expectedFPS;
     uint64_t submitted, completed, acknowledged, skipped, sequenceBase;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
     OSType sourceFormat;
-    bool submitting, consumerACKs, stopping;
+    bool submitting, stopping;
     int32_t error;
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame;
@@ -137,9 +121,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 }
 - (void)dealloc {
     if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
-#ifdef MIOS_DIAGNOSTICS
-    if (owned) CFRelease(owned);
-#endif
     if (frames) for (unsigned i = 0; i < capacity; ++i) {
         if (frames[i].source) CFRelease(frames[i].source);
         if (frames[i].encoded) CFRelease(frames[i].encoded);
@@ -151,7 +132,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     @autoreleasepool {
         uint64_t arrival = nowNS();
         [condition lock];
-        if (error || stopping || (target && submitted == target)) { [condition unlock]; return; }
+        if (error || stopping) { [condition unlock]; return; }
         CVPixelBufferRef image = sample ? CMSampleBufferGetImageBuffer(sample) : NULL;
         CMTime pts = sample ? CMSampleBufferGetPresentationTimeStamp(sample) : kCMTimeInvalid;
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
@@ -171,9 +152,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         MIOSEncodeFrame *frame = &frames[submitted++ % capacity];
         *frame = (MIOSEncodeFrame){0};
         frame->source = (CMSampleBufferRef)CFRetain(sample);
-#ifdef MIOS_DIAGNOSTICS
-        frame->surfaceID = IOSurfaceGetID(surface);
-#endif
         frame->wire = (MIOSWireFrame){.magic=MIOS_FRAME_MAGIC, .sequence=sequenceBase + submitted - 1, .presentation_ns=timestamp,
             .arrival_ns=arrival, .codec=codec, .width=(uint16_t)outputWidth, .height=(uint16_t)outputHeight, .transform_flags=flags};
         ++inFlight;
@@ -190,36 +168,10 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
                 else colorStatus = kCMSampleBufferError_InvalidMediaFormat;
             }
         }
-        bool copied = true;
-#ifdef MIOS_DIAGNOSTICS
-        if (owned) {
-            uint64_t begin = nowNS();
-            id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
-            id<MTLCommandBuffer> command = [queue commandBuffer];
-            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-            copied = texture && blit;
-            if (copied) {
-                [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(1620, 2160, 1) toTexture:destination destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding]; [command commit]; [command waitUntilCompleted];
-                copied = command.status == MTLCommandBufferStatusCompleted;
-                if (!copied) fprintf(stderr, "Encoder reference blit failed: %s\n", command.error.description.UTF8String);
-                CVBufferPropagateAttachments(image, owned);
-            }
-            frame->copy_ns = nowNS() - begin;
-            image = owned;
-        }
-#endif
         frame->wire.encode_start_ns = nowNS();
         VTEncodeInfoFlags information = 0;
-        OSStatus status = colorStatus ? colorStatus : copied ? VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, NULL, frame, &information) : kCMSampleBufferError_DataFailed;
-#ifdef MIOS_DIAGNOSTICS
-        uint64_t returned = nowNS();
-#endif
+        OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, NULL, frame, &information);
         [condition lock];
-#ifdef MIOS_DIAGNOSTICS
-        frame->submit_ns = returned - frame->wire.encode_start_ns;
-#endif
         submitting = false;
         if (status || (information & kVTEncodeInfo_FrameDropped)) {
             error = status ? status : kCMSampleBufferError_DataFailed;
@@ -257,14 +209,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         CMSampleBufferRef sample = frame->encoded;
         frame->encoded = NULL;
         [condition unlock];
-        if (frame->wire.sequence == sequenceBase) formatAttachments = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(CMSampleBufferGetFormatDescription(sample));
-#ifdef MIOS_DIAGNOSTICS
-        uint64_t begin = nowNS();
-#endif
         int exportError = exportAccessUnit(sample, &frame->wire);
-#ifdef MIOS_DIAGNOSTICS
-        frame->export_ns = nowNS() - begin;
-#endif
         CFRelease(sample);
         [condition lock];
         if (exportError) {
@@ -272,8 +217,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             fprintf(stderr, "Access-unit export failed: %d\n", exportError);
         } else ++completed;
         frame->finished = true;
-        if (consumerACKs) inFlight = submitted - MIN(completed, acknowledged);
-        else --inFlight;
+        inFlight = submitted - MIN(completed, acknowledged);
         [condition signal];
         [condition unlock];
         if (exportError) return;
@@ -345,22 +289,22 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)screenCaptureControllerWasPreempted:(id)controller { [self screenCaptureController:controller didFailWithStatus:kCMSampleBufferError_DataCanceled]; }
 @end
 
-int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned height, unsigned fps, unsigned bitrate, unsigned limit, bool lowLatency, bool nv12, bool consumerACKs, MIOSCaptureSettings *settings) {
+int captureSession(MIOSCaptureSettings *settings) {
+    unsigned height = settings->height, fps = settings->fps, bitrate = settings->bitrate;
+    bool hevc = settings->hevc, lowLatency = !hevc;
     MIOSVideoEncoder *receiver = [MIOSVideoEncoder new];
-    receiver->target = count;
-    receiver->capacity = count ? count : limit;
-    receiver->limit = limit;
+    receiver->capacity = 2;
+    receiver->limit = 2;
     receiver->bitrate = bitrate;
     receiver->expectedFPS = fps;
     receiver->settings = settings;
-    receiver->sequenceBase = settings ? settings->sequence : 0;
-    receiver->consumerACKs = consumerACKs;
+    receiver->sequenceBase = settings->sequence;
     receiver->outputWidth = height * 3 / 4;
     receiver->outputHeight = height;
     receiver->codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-    receiver->sourceFormat = nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
+    receiver->sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     receiver->frames = calloc(receiver->capacity, sizeof(MIOSEncodeFrame));
-    if (!receiver->frames) { fprintf(stderr, "Encoder measurement allocation failed\n"); return 1; }
+    if (!receiver->frames) { fprintf(stderr, "Encoder frame allocation failed\n"); return 1; }
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (!requireHardware || !usingHardware) { fprintf(stderr, "Required native hardware encoder controls absent\n"); return 1; }
@@ -392,19 +336,6 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     OSStatus hardwarePropertyStatus = status;
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
     if (hardwarePropertyStatus) fprintf(stderr, "Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", hardwarePropertyStatus);
-#ifdef MIOS_DIAGNOSTICS
-    if (copyInput) {
-        status = CVPixelBufferCreate(kCFAllocatorDefault, 1620, 2160, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attributes, &receiver->owned);
-        receiver->device = MTLCreateSystemDefaultDevice();
-        receiver->queue = [receiver->device newCommandQueue];
-        receiver->descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1620 height:2160 mipmapped:NO];
-        receiver->descriptor.storageMode = MTLStorageModeShared;
-        receiver->descriptor.usage = MTLTextureUsageShaderWrite;
-        if (!status && receiver->owned) receiver->destination = [receiver->device newTextureWithDescriptor:receiver->descriptor iosurface:CVPixelBufferGetIOSurface(receiver->owned) plane:0];
-        receiver->descriptor.usage = MTLTextureUsageShaderRead;
-        if (status || !receiver->queue || !receiver->destination) { fprintf(stderr, "Owned encoder input initialization failed: %d\n", status); return 1; }
-    }
-#endif
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = receiver->sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
@@ -416,7 +347,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     dispatch_source_t input = nil;
     dispatch_source_t inactivity = nil;
     dispatch_group_t inputClosed = nil;
-    if (consumerACKs) {
+    {
         int descriptor = dup(STDIN_FILENO);
         int flags = descriptor < 0 ? -1 : fcntl(descriptor, F_GETFL);
         if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)) {
@@ -442,8 +373,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
                 [receiver->condition lock];
                 if (bytes <= 0) {
                     bool partial = used || pending != MIOSReadCommand;
-                    bool incomplete = bytes < 0 || partial || (count ? receiver->acknowledged != count :
-                        !receiver->stopping || (settings && settings->reconfigure));
+                    bool incomplete = bytes < 0 || partial || (!receiver->stopping || settings->reconfigure);
                     if (incomplete) receiver->error = bytes < 0 ? errno : partial ? EPROTO : EPIPE;
                     [receiver->condition signal]; [receiver->condition unlock];
                     if (incomplete) cancelOutput();
@@ -473,7 +403,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
                     else if (sequence == MIOS_CONSUMER_BITRATE) pending = MIOSReadBitrate;
                     else if (sequence == MIOS_CONSUMER_MODE && settings) pending = MIOSReadMode;
                     else if (sequence == MIOS_CONSUMER_CLOCK) pending = MIOSReadClock;
-                    else if (sequence == MIOS_CONSUMER_STOP && !count) {
+                    else if (sequence == MIOS_CONSUMER_STOP) {
                         receiver->stopping = true;
                         if (settings) settings->reconfigure = false;
                     }
@@ -481,9 +411,6 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
                     else if (sequence < receiver->sequenceBase || sequence - receiver->sequenceBase != receiver->acknowledged ||
                              sequence - receiver->sequenceBase >= receiver->submitted) receiver->error = EPROTO;
                     else {
-#ifdef MIOS_DIAGNOSTICS
-                        receiver->frames[(sequence - receiver->sequenceBase) % receiver->capacity].acknowledge_ns = nowNS();
-#endif
                         ++receiver->acknowledged;
                         receiver->inFlight = receiver->submitted - MIN(receiver->completed, receiver->acknowledged);
                     }
@@ -518,16 +445,11 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
         }
         dispatch_resume(input);
     }
-    uint64_t start = nowNS();
     if (settings) fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
         (unsigned long long)receiver->sequenceBase, receiver->codec, receiver->outputWidth, height, fps, bitrate);
     [controller startCapture];
     [receiver->condition lock];
-    if (count) {
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5 + count / 10.0];
-        while ((receiver->submitting || (!receiver->error && (receiver->completed < count || (consumerACKs && receiver->acknowledged < count)))) && [receiver->condition waitUntilDate:deadline]) {}
-        if (!receiver->error && (receiver->completed < count || receiver->submitting || (consumerACKs && receiver->acknowledged < count))) receiver->error = kCMSampleBufferError_DataFailed;
-    } else while (receiver->submitting || (!receiver->error && !receiver->stopping)) [receiver->condition wait];
+    while (receiver->submitting || (!receiver->error && !receiver->stopping)) [receiver->condition wait];
     [receiver->condition unlock];
     if (receiver->error) cancelOutput();
     controller.delegate = nil;
@@ -558,25 +480,11 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
         dispatch_group_wait(inputClosed, DISPATCH_TIME_FOREVER);
     }
     if (settings) settings->sequence = receiver->sequenceBase + receiver->submitted;
-    uint64_t stopped = nowNS();
     if (status || receiver->error) {
         fprintf(stderr, "Encoder run failed: %d completed=%llu submitted=%llu acknowledged=%llu inflight=%u skipped=%llu\n",
             status ? status : receiver->error, (unsigned long long)receiver->completed, (unsigned long long)receiver->submitted,
             (unsigned long long)receiver->acknowledged, receiver->inFlight, (unsigned long long)receiver->skipped);
         return 1;
     }
-    fprintf(stderr, "MIOS_ENCODE {\"frames\":%llu,\"capture_skipped_busy\":%llu,\"elapsed_ns\":%llu,\"copy_input\":%s,\"hardware_required\":true,\"hardware_reported\":%s,\"hardware_property_status\":%d,\"width\":%u,\"height\":%u,\"fps_requested\":%u,\"bitrate_requested\":%u,\"inflight_limit\":%u,\"low_latency_rate_control\":%s,\"capture_format\":%u,\"consumer_acks\":%s,\"acknowledged\":%llu,\"peak_inflight\":%u}\n",
-        (unsigned long long)receiver->completed, (unsigned long long)receiver->skipped, (unsigned long long)(stopped - start), copyInput ? "true" : "false", hardwarePropertyStatus ? "null" : "true", hardwarePropertyStatus,
-        receiver->outputWidth, height, fps, bitrate, limit, lowLatency ? "true" : "false", receiver->sourceFormat, consumerACKs ? "true" : "false", (unsigned long long)receiver->acknowledged, receiver->peakInFlight);
-    fprintf(stderr, "Encoder format attachments: %s\n", receiver->formatAttachments.description.UTF8String);
-#ifdef MIOS_DIAGNOSTICS
-    for (unsigned i = 0; i < count; ++i) {
-        MIOSEncodeFrame *frame = &receiver->frames[i];
-        fprintf(stderr, "MIOS_ENCODE_FRAME {\"sequence\":%u,\"pts_ns\":%lld,\"arrival_ns\":%llu,\"encode_start_ns\":%llu,\"encode_end_ns\":%llu,\"submit_ns\":%llu,\"input_copy_ns\":%llu,\"export_ns\":%llu,\"bytes\":%u,\"keyframe\":%u,\"transform_flags\":%llu,\"source_id\":%u,\"acknowledge_ns\":%llu}\n", i,
-            (long long)frame->wire.presentation_ns, (unsigned long long)frame->wire.arrival_ns, (unsigned long long)frame->wire.encode_start_ns,
-            (unsigned long long)frame->wire.encode_end_ns, (unsigned long long)frame->submit_ns, (unsigned long long)frame->copy_ns,
-            (unsigned long long)frame->export_ns, frame->wire.bytes, frame->wire.keyframe, (unsigned long long)frame->wire.transform_flags, frame->surfaceID, (unsigned long long)frame->acknowledge_ns);
-    }
-#endif
     return 0;
 }

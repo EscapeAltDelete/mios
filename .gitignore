@@ -8,6 +8,14 @@ credentials/
 results/
 artifacts/
 research/
+diagnostics/
+benchmarks/
+logs/
+archive/
+*.mios
+*.exe
+*.obj
+settings.ini
 runner/
 build/
 INVESTIGATION.md

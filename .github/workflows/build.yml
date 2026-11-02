@@ -1,0 +1,69 @@
+name: Build mios
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 5
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build iPad runtime
+        run: |
+          mkdir -p "$HOME/Downloads/mios/build"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m -o "$HOME/Downloads/mios/build/mios-capture"
+          printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
+          cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
+          xcrun --sdk iphoneos lipo -verify_arch arm64 "$HOME/Downloads/mios/build/mios-capture"
+          xcrun --sdk iphoneos otool -L "$HOME/Downloads/mios/build/mios-capture"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ipad-runtime
+          path: |
+            ~/Downloads/mios/build/mios-capture
+            ~/Downloads/mios/build/capture.entitlements
+            ~/Downloads/mios/build/version.txt
+          retention-days: 1
+          if-no-files-found: error
+  windows:
+    needs: native
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ipad-runtime
+          path: native-runtime
+      - name: Build Windows application and decoder acceptance test
+        shell: pwsh
+        run: |
+          $env:MIOS_VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version '[18.11,18.12)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
+          if (-not $env:MIOS_VS) { throw 'Required Visual Studio 18.11 installation with MSVC 14.44 is absent' }
+          $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
+          New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
+          $runtimePath = (Resolve-Path native-runtime).Path.Replace('\', '/')
+          @"
+          101 RCDATA "$runtimePath/mios-capture"
+          102 RCDATA "$runtimePath/capture.entitlements"
+          103 RCDATA "$runtimePath/version.txt"
+          "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib mf.lib mfplat.lib mfuuid.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX tests\decoder.cpp /Fo"%MIOS_BUILD%\decoder.obj" /Fe"%MIOS_BUILD%\mios-decoder-test.exe" /link d3d11.lib dxgi.lib dxguid.lib mf.lib mfplat.lib mfuuid.lib ole32.lib user32.lib'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-app
+          path: |
+            ~/Downloads/mios/build/mios.exe
+            ~/Downloads/mios/build/mios-decoder-test.exe
+          retention-days: 1
+          if-no-files-found: error

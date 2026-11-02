@@ -1,0 +1,48 @@
+#pragma once
+#include <windows.h>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct Connection {
+    std::wstring host, user, key, knownHosts, hostKeyAlias;
+    unsigned short port = 22;
+};
+
+class Handle {
+    HANDLE value = nullptr;
+public:
+    Handle() = default;
+    explicit Handle(HANDLE h):value(h) {}
+    ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    Handle(const Handle &) = delete;
+    Handle &operator=(const Handle &) = delete;
+    HANDLE get() const { return value; }
+    void reset(HANDLE h = nullptr) { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = h; }
+};
+
+class SSH {
+    struct Pipe {
+        Handle parent, child, event;
+        void open(bool input);
+    } input, output, errors;
+    Handle process, job, errorStop;
+    HANDLE stop;
+    std::thread errorReader;
+    std::mutex control;
+    DWORD transfer(Pipe &, void *, DWORD, bool, HANDLE);
+public:
+    SSH(const Connection &, const std::wstring &command, HANDLE cancellation,
+        std::function<void(const std::string &)> errorLine);
+    ~SSH();
+    SSH(const SSH &) = delete;
+    SSH &operator=(const SSH &) = delete;
+    bool read(void *, DWORD, bool allowEnd = false);
+    void write(const void *, DWORD);
+    void finishInput();
+    DWORD wait();
+};
+
+std::wstring shellQuote(const std::wstring &);

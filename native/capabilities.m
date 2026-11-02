@@ -3,7 +3,7 @@
 #import <dlfcn.h>
 #import <UIKit/UIScreen.h>
 
-int inspectEncoderCompatibility(void) {
+int exportCapabilities(void) {
     NSError *loadError = nil;
     NSBundle *ui = [NSBundle bundleWithPath:@"/System/Library/Frameworks/UIKit.framework"];
     if (![ui loadAndReturnError:&loadError]) {
@@ -16,22 +16,17 @@ int inspectEncoderCompatibility(void) {
         fprintf(stderr, "Native display capabilities unavailable to this process\n"); return 1;
     }
     NSMutableArray *encoders = [NSMutableArray array];
-#ifdef MIOS_DIAGNOSTICS
-    OSType sourceFormat = kCVPixelFormatType_32BGRA;
-    NSArray *heights = @[@2160], *rates = @[@60], *bitrates = @[@40000000];
-#else
     if (bounds.size.width != 1620 || bounds.size.height != 2160 || maximumFPS != 60) {
         fprintf(stderr, "This capture component requires the target native display\n"); return 1;
     }
     OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSArray *heights = @[@2160, @1440, @960], *rates = @[@(maximumFPS), @(maximumFPS / 2)], *bitrates = @[@10000000, @20000000, @40000000];
-#endif
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (requireHardware && usingHardware) for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
     for (NSNumber *height in heights) for (NSNumber *fps in rates) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
         VTCompressionSessionRef session = NULL;
-        bool lowLatency = sourceFormat != kCVPixelFormatType_32BGRA && codec.unsignedIntValue == kCMVideoCodecType_H264;
+        bool lowLatency = codec.unsignedIntValue == kCMVideoCodecType_H264;
         NSMutableDictionary *specification = [@{(__bridge NSString *)*requireHardware:@YES} mutableCopy];
         if (lowLatency) {
             const CFStringRef *key = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
@@ -66,16 +61,13 @@ int inspectEncoderCompatibility(void) {
             entry[@"available"] = @(!status && (accelerated || (lowLatency && propertyStatus == kVTPropertyNotSupportedErr)));
             CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
             entry[@"source_pool_present"] = @(pool != NULL);
-#ifdef MIOS_DIAGNOSTICS
-            if (pool) entry[@"source_attributes"] = [(__bridge NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(pool) description];
-#endif
         }
         if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
         [encoders addObject:entry];
     } }
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"display":@{@"native_width":@(bounds.size.width), @"native_height":@(bounds.size.height), @"maximum_fps":@(maximumFPS)},
-        @"encoded_frames":@0, @"hardware_requirement_exported":@(requireHardware != NULL),
+        @"hardware_requirement_exported":@(requireHardware != NULL),
         @"hardware_status_exported":@(usingHardware != NULL), @"encoders":encoders} options:0 error:&error];
     if (!data) { fprintf(stderr, "Encoder capability serialization failed: %s\n", error.description.UTF8String); return 1; }
     extern int writeAll(const void *, size_t);

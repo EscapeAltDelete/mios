@@ -8,4 +8,4 @@ typedef struct {
     uint64_t sequence;
 } MIOSCaptureSettings;
 
-int captureEncodedFrames(unsigned, bool, bool, unsigned, unsigned, unsigned, unsigned, bool, bool, bool, MIOSCaptureSettings *);
+int captureSession(MIOSCaptureSettings *);

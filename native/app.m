@@ -6,13 +6,13 @@
 #error The capture program must identify its source commit.
 #endif
 
-extern int inspectEncoderCompatibility(void);
+extern int exportCapabilities(void);
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         if (argc == 2 && !strcmp(argv[1], "--version")) { puts(MIOS_COMMIT); return 0; }
-        if (argc == 2 && !strcmp(argv[1], "--capabilities")) return inspectEncoderCompatibility();
+        if (argc == 2 && !strcmp(argv[1], "--capabilities")) return exportCapabilities();
         if (argc < 2 || strcmp(argv[1], "--serve")) {
             fprintf(stderr, "Usage: mios-capture --version | --capabilities | --serve [--codec h264|hevc] [--output-height N] [--fps N] [--bitrate N]\n"); return 2;
         }
@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
             int result;
             @autoreleasepool {
                 settings.reconfigure = false;
-                result = captureEncodedFrames(0, false, settings.hevc, settings.height, settings.fps, settings.bitrate, 2, !settings.hevc, true, true, &settings);
+                result = captureSession(&settings);
             }
             if (result || !settings.reconfigure) return result;
         }

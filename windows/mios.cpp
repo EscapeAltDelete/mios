@@ -1,0 +1,608 @@
+#include "usb.h"
+#include "video.h"
+#include <commctrl.h>
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <uxtheme.h>
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.UI.ViewManagement.h>
+#include <filesystem>
+#include <memory>
+#include <set>
+
+using winrt::Windows::Data::Json::JsonObject;
+constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3;
+enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton };
+enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
+    FPSField, BitrateField, RotationField, AspectField, ApplyButton, KeyBrowse, TrustBrowse };
+
+struct Mode {
+    uint32_t codec;
+    unsigned height, fps, bitrate;
+    bool operator==(const Mode &) const = default;
+    MIOSWireMode wire() const { return {codec, height, fps, bitrate}; }
+};
+
+struct Preferences {
+    Connection connection;
+    bool usb = true;
+    Mode mode{0x61766331, 2160, 60, 40000000};
+    unsigned rotation = 0;
+    bool stretch = false;
+};
+
+static uint64_t clockNS() {
+    static const uint64_t frequency = [] { LARGE_INTEGER value; QueryPerformanceFrequency(&value); return static_cast<uint64_t>(value.QuadPart); }();
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    return static_cast<uint64_t>(now.QuadPart) / frequency * 1000000000 + static_cast<uint64_t>(now.QuadPart) % frequency * 1000000000 / frequency;
+}
+
+static std::wstring widen(const std::string &text) {
+    if (text.empty()) return {};
+    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (!size) throw std::runtime_error("Invalid UTF-8 device response");
+    std::wstring result(size, 0);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), result.data(), size);
+    return result;
+}
+
+static std::wstring content(HWND field) {
+    std::wstring text(static_cast<size_t>(GetWindowTextLengthW(field)) + 1, 0);
+    text.resize(GetWindowTextW(field, text.data(), static_cast<int>(text.size())));
+    return text;
+}
+
+static std::wstring configFile() {
+    PWSTR downloads = nullptr;
+    check(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads), "Locate local settings directory");
+    std::filesystem::path root(downloads); CoTaskMemFree(downloads);
+    root /= L"mios";
+    std::filesystem::create_directories(root);
+    return (root / L"settings.ini").wstring();
+}
+
+static std::wstring ini(const wchar_t *name, const wchar_t *value = L"") {
+    wchar_t text[32768];
+    GetPrivateProfileStringW(L"mios", name, value, text, static_cast<DWORD>(std::size(text)), configFile().c_str());
+    return text;
+}
+
+static Preferences load() {
+    Preferences prefs;
+    prefs.connection.host = ini(L"host"); prefs.connection.user = ini(L"user");
+    prefs.connection.key = ini(L"key"); prefs.connection.knownHosts = ini(L"known_hosts");
+    prefs.usb = ini(L"transport", L"usb") == L"usb";
+    auto number = [](const wchar_t *name, unsigned value) {
+        return GetPrivateProfileIntW(L"mios", name, static_cast<int>(value), configFile().c_str());
+    };
+    prefs.mode.codec = number(L"codec", prefs.mode.codec);
+    prefs.mode.height = number(L"height", prefs.mode.height);
+    prefs.mode.fps = number(L"fps", prefs.mode.fps);
+    prefs.mode.bitrate = number(L"bitrate", prefs.mode.bitrate);
+    prefs.rotation = number(L"rotation", 0) % 4;
+    prefs.stretch = number(L"stretch", 0) != 0;
+    return prefs;
+}
+
+static void save(const Preferences &prefs) {
+    std::wstring path = configFile();
+    auto put = [&](const wchar_t *name, const std::wstring &value) {
+        if (!WritePrivateProfileStringW(L"mios", name, value.c_str(), path.c_str())) throw std::runtime_error("Save application preferences failed");
+    };
+    put(L"host", prefs.connection.host); put(L"user", prefs.connection.user);
+    put(L"key", prefs.connection.key); put(L"known_hosts", prefs.connection.knownHosts);
+    put(L"transport", prefs.usb ? L"usb" : L"lan");
+    put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"height", std::to_wstring(prefs.mode.height));
+    put(L"fps", std::to_wstring(prefs.mode.fps)); put(L"bitrate", std::to_wstring(prefs.mode.bitrate));
+    put(L"rotation", std::to_wstring(prefs.rotation)); put(L"stretch", prefs.stretch ? L"1" : L"0");
+}
+
+static std::pair<const void *, DWORD> resource(unsigned id) {
+    HRSRC entry = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!entry) throw std::runtime_error("Required embedded capture component is missing");
+    HGLOBAL loaded = LoadResource(nullptr, entry);
+    const void *data = loaded ? LockResource(loaded) : nullptr;
+    DWORD bytes = SizeofResource(nullptr, entry);
+    if (!data || !bytes) throw std::runtime_error("Read embedded capture component failed");
+    return {data, bytes};
+}
+
+static std::string line(SSH &ssh, size_t limit = 1048576) {
+    std::string value;
+    char c;
+    while (ssh.read(&c, 1)) {
+        if (c == '\n') return value;
+        if (value.size() == limit) throw std::runtime_error("Oversized device response");
+        value += c;
+    }
+    throw std::runtime_error("Device response ended unexpectedly");
+}
+
+static std::wstring startupCommand() {
+    auto [versionData, versionSize] = resource(103);
+    std::string version(static_cast<const char *>(versionData), versionSize);
+    while (!version.empty() && (version.back() == '\n' || version.back() == '\r')) version.pop_back();
+    if (version.size() != 40 || version.find_first_not_of("0123456789abcdef") != std::string::npos) throw std::runtime_error("Invalid embedded runtime version");
+    auto [binary, binarySize] = resource(101); auto [entitlements, entitlementSize] = resource(102);
+    (void)binary; (void)entitlements;
+    return L"set -eu; runtime=\"$HOME/Library/mios/mios-capture\"; "
+        L"if [ ! -x \"$runtime\" ] || [ \"$(\"$runtime\" --version)\" != " + shellQuote(widen(version)) + L" ]; then "
+        L"tmp=$(mktemp -d /tmp/mios-runtime.XXXXXX); "
+        L"trap 'rm -f \"$tmp/component\" \"$tmp/entitlements.plist\"; rmdir \"$tmp\"' EXIT HUP INT TERM; "
+        L"printf 'INSTALL\\n'; head -c " + std::to_wstring(binarySize) + L" > \"$tmp/component\"; "
+        L"head -c " + std::to_wstring(entitlementSize) + L" > \"$tmp/entitlements.plist\"; chmod 700 \"$tmp/component\"; "
+        L"/basebin/ldid -S\"$(jbroot \"$tmp/entitlements.plist\")\" \"$(jbroot \"$tmp/component\")\" >&2; "
+        L"/basebin/fastPathSign \"$(jbroot \"$tmp/component\")\" >&2; "
+        L"mkdir -p \"$HOME/Library/mios\"; mv -f \"$tmp/component\" \"$runtime\"; "
+        L"rm -f \"$tmp/entitlements.plist\"; rmdir \"$tmp\"; trap - EXIT HUP INT TERM; fi; "
+        L"printf 'READY\\n'; \"$runtime\" --capabilities; printf '\\n'; exec \"$runtime\" --serve";
+}
+
+struct App {
+    HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
+    HFONT font = nullptr;
+    HBRUSH background = nullptr;
+    bool dark = false, fullscreen = false, closing = false, reconnect = false;
+    WINDOWPLACEMENT placement{sizeof placement};
+    Preferences preferences;
+    DisplaySettings display;
+    std::vector<Mode> modes;
+    Handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, command{CreateEventW(nullptr, FALSE, FALSE, nullptr)},
+        workerDone{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::thread worker;
+    std::mutex mutex;
+    std::vector<MIOSWireMode> changes;
+    std::atomic<bool> disconnect{false};
+    bool running = false;
+
+    HWND field(int id) { return GetDlgItem(settings, id); }
+    void post(const std::wstring &text) {
+        auto message = std::make_unique<std::wstring>(text);
+        if (PostMessageW(window, StatusMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
+    }
+    void theme();
+    void layout();
+    void showSettings();
+    void fillModes();
+    void apply();
+    void connect();
+    void stream(Preferences);
+    void stop() { if (running) { disconnect = true; SetEvent(command.get()); SetWindowTextW(status, L"Disconnecting…"); } }
+    void toggleFullscreen();
+};
+
+static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
+    if (frame.sequence != sequence || (frame.magic != MIOS_FRAME_MAGIC && frame.magic != MIOS_BOUNDARY_MAGIC))
+        throw std::runtime_error("Invalid frame sequence or stream message");
+    if (frame.magic == MIOS_BOUNDARY_MAGIC) { if (frame.bytes) throw std::runtime_error("Invalid stream boundary"); return; }
+    if (!frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT || !frame.width || !frame.height ||
+        frame.width > 2160 || frame.height > 2160 || static_cast<uint64_t>(frame.width) * frame.height > 2160u * 1620u ||
+        (frame.codec != 0x61766331 && frame.codec != 0x68766331)) throw std::runtime_error("Invalid encoded frame layout");
+}
+
+void App::stream(Preferences prefs) {
+    bool media = false, apartment = false;
+    std::thread controller;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
+        check(MFStartup(MF_VERSION), "Initialize Media Foundation"); media = true;
+        std::string lastError;
+        std::mutex errorMutex;
+        auto errorLine = [&](const std::string &text) {
+            std::lock_guard lock(errorMutex);
+            if (!text.empty() && text.rfind("MIOS_", 0) != 0) lastError = text;
+        };
+        std::unique_ptr<USB> usb;
+        Connection connection = prefs.connection;
+        if (prefs.usb) {
+            post(L"Discovering USB iPad…");
+            usb = std::make_unique<USB>(cancel.get(), errorLine);
+            connection.hostKeyAlias = connection.host;
+            connection.host = L"127.0.0.1"; connection.port = usb->port;
+        }
+        post(L"Connecting securely…");
+        SSH ssh(connection, startupCommand(), cancel.get(), errorLine);
+        try {
+            std::string response = line(ssh, 64);
+            if (response == "INSTALL") {
+                post(L"Installing the capture component…");
+                for (unsigned id : {101u, 102u}) { auto [bytes, size] = resource(id); ssh.write(bytes, size); }
+                response = line(ssh, 64);
+            }
+            if (response != "READY") throw std::runtime_error("Unexpected capture startup response");
+            auto capabilities = JsonObject::Parse(widen(line(ssh)));
+            std::vector<Mode> available;
+            for (auto entry : capabilities.GetNamedArray(L"encoders")) {
+                auto item = entry.GetObject();
+                if (!item.GetNamedBoolean(L"available")) continue;
+                Mode mode{static_cast<uint32_t>(item.GetNamedNumber(L"codec")), static_cast<unsigned>(item.GetNamedNumber(L"height")),
+                    static_cast<unsigned>(item.GetNamedNumber(L"fps")), static_cast<unsigned>(item.GetNamedNumber(L"bitrate"))};
+                if ((mode.codec != 0x61766331 && mode.codec != 0x68766331) ||
+                    (mode.height != 2160 && mode.height != 1440 && mode.height != 960) ||
+                    (mode.fps != 30 && mode.fps != 60) ||
+                    (mode.bitrate != 10000000 && mode.bitrate != 20000000 && mode.bitrate != 40000000))
+                    throw std::runtime_error("Device offered a mode outside the hardware-validated set");
+                available.push_back(mode);
+            }
+            MIOSWireFrame initial{};
+            initial.codec = 0x61766331; initial.width = 1620; initial.height = 2160;
+            Video video(videoWindow, cancel.get(), initial, &display);
+            std::set<std::pair<uint32_t, unsigned>> supported, rejected;
+            for (const auto &mode : available) {
+                auto pair = std::make_pair(mode.codec, mode.height);
+                if (supported.contains(pair) || rejected.contains(pair)) continue;
+                initial.codec = mode.codec; initial.height = static_cast<uint16_t>(mode.height); initial.width = static_cast<uint16_t>(mode.height * 3 / 4);
+                video.drain();
+                try { video.configure(initial); supported.insert(pair); }
+                catch (const std::exception &) { rejected.insert(pair); }
+            }
+            std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.height}); });
+            if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
+            video.drain();
+            if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
+                throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
+            auto offered = std::make_unique<std::vector<Mode>>(available);
+            if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
+            uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
+            ssh.write(modeMessage, sizeof modeMessage);
+            controller = std::thread([&, this] {
+                try {
+                    HANDLE waits[] = {workerDone.get(), command.get()};
+                    bool stopped = false;
+                    for (;;) {
+                        DWORD result = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                        if (result == WAIT_OBJECT_0) return;
+                        if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
+                        if (stopped) { SetEvent(cancel.get()); return; }
+                        if (disconnect.load()) {
+                            uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true;
+                            continue;
+                        }
+                        std::vector<MIOSWireMode> pending;
+                        { std::lock_guard lock(mutex); pending.swap(changes); }
+                        for (const auto &mode : pending) {
+                            uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
+                            ssh.write(packet, sizeof packet);
+                        }
+                        if (result == WAIT_TIMEOUT) { uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(heartbeat, sizeof heartbeat); }
+                    }
+                } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
+            });
+            uint64_t received = 0, decoded = 0, previousDecoded = 0, transform = 7, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
+            auto consume = [&](uint64_t orientation) {
+                uint64_t begin = clockNS();
+                while (video.present(orientation)) {
+                    if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
+                    ++decoded;
+                }
+                gpuNS += clockNS() - begin;
+            };
+            MIOSWireFrame frame;
+            while (ssh.read(&frame, sizeof frame, true)) {
+                validate(frame, received);
+                if (frame.magic == MIOS_BOUNDARY_MAGIC) {
+                    video.drain(); consume(transform);
+                    if (decoded != received) throw std::runtime_error("Decoder did not consume the complete stream boundary");
+                    continue;
+                }
+                video.configure(frame);
+                ComPtr<IMFMediaBuffer> buffer;
+                check(MFCreateMemoryBuffer(frame.bytes, &buffer), "Allocate coded input");
+                BYTE *bytes;
+                check(buffer->Lock(&bytes, nullptr, nullptr), "Map coded input");
+                try { ssh.read(bytes, frame.bytes); } catch (...) { buffer->Unlock(); throw; }
+                check(buffer->Unlock(), "Unmap coded input"); check(buffer->SetCurrentLength(frame.bytes), "Set coded input size");
+                video.submit(buffer.Get(), frame); consume(frame.transform_flags);
+                ++received; ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
+                if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
+                encodeNS += frame.encode_end_ns - frame.encode_start_ns;
+                transform = frame.transform_flags;
+                uint64_t now = clockNS(), elapsed = now - intervalStart;
+                if (elapsed >= 1000000000) {
+                    wchar_t stats[256];
+                    swprintf_s(stats, L"%s  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  GPU consumption %.1f ms",
+                        prefs.usb ? L"USB" : L"LAN", (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
+                        encodeNS / (frames * 1e6), gpuNS / (frames * 1e6));
+                    post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = gpuNS = 0;
+                }
+            }
+            video.drain(); consume(transform);
+            if (decoded != received) throw std::runtime_error("Decoder did not consume all delivered frames");
+            SetEvent(workerDone.get()); controller.join();
+            if (ssh.wait()) throw std::runtime_error("The native capture component exited with an error");
+            if (!disconnect.load()) throw std::runtime_error("The device ended the stream unexpectedly");
+        } catch (...) {
+            SetEvent(workerDone.get());
+            if (controller.joinable()) controller.join();
+            SetEvent(cancel.get());
+            std::lock_guard lock(errorMutex);
+            if (!lastError.empty()) post(widen(lastError));
+            throw;
+        }
+    } catch (const winrt::hresult_error &error) { post(L"Connection failed: " + std::wstring(error.message())); }
+      catch (const std::exception &error) { if (!disconnect.load()) post(L"Connection failed: " + widen(error.what())); }
+    SetEvent(workerDone.get());
+    if (controller.joinable()) controller.join();
+    if (media) MFShutdown();
+    if (apartment) winrt::uninit_apartment();
+    PostMessageW(window, FinishedMessage, 0, 0);
+}
+
+void App::connect() {
+    if (running) return;
+    if (preferences.connection.host.empty() || preferences.connection.user.empty() ||
+        !std::filesystem::is_regular_file(preferences.connection.key) || !std::filesystem::is_regular_file(preferences.connection.knownHosts)) {
+        showSettings(); SetWindowTextW(status, L"Choose the device address, account, SSH key and trusted host file in Settings."); return;
+    }
+    if (worker.joinable()) worker.join();
+    ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
+    { std::lock_guard lock(mutex); changes.clear(); }
+    disconnect = false; running = true; modes.clear(); fillModes();
+    SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
+    worker = std::thread([this, prefs = preferences] { stream(prefs); });
+}
+
+static void addChoice(HWND field, const std::wstring &label, LPARAM value) {
+    LRESULT index = SendMessageW(field, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+    if (index == CB_ERR || index == CB_ERRSPACE) throw std::runtime_error("Populate settings control failed");
+    SendMessageW(field, CB_SETITEMDATA, static_cast<WPARAM>(index), value);
+}
+
+static void selectChoice(HWND field, LPARAM value) {
+    LRESULT count = SendMessageW(field, CB_GETCOUNT, 0, 0);
+    for (LRESULT index = 0; index < count; ++index)
+        if (SendMessageW(field, CB_GETITEMDATA, static_cast<WPARAM>(index), 0) == value) { SendMessageW(field, CB_SETCURSEL, static_cast<WPARAM>(index), 0); return; }
+    SendMessageW(field, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+}
+
+static LPARAM selected(HWND field) {
+    LRESULT index = SendMessageW(field, CB_GETCURSEL, 0, 0);
+    if (index == CB_ERR) throw std::runtime_error("Choose an available stream setting");
+    return SendMessageW(field, CB_GETITEMDATA, static_cast<WPARAM>(index), 0);
+}
+
+void App::fillModes() {
+    if (!settings) return;
+    for (int id : {CodecField, SizeField, FPSField, BitrateField}) SendMessageW(field(id), CB_RESETCONTENT, 0, 0);
+    std::set<uint32_t> codecs; std::set<unsigned> sizes, rates, bitrates;
+    for (const auto &mode : modes) { codecs.insert(mode.codec); sizes.insert(mode.height); rates.insert(mode.fps); bitrates.insert(mode.bitrate); }
+    for (auto codec : codecs) addChoice(field(CodecField), codec == 0x61766331 ? L"H.264" : L"HEVC", codec);
+    for (auto height : sizes) addChoice(field(SizeField), std::to_wstring(height) + L" × " + std::to_wstring(height * 3 / 4) + (height == 2160 ? L" (native)" : L""), height);
+    for (auto fps : rates) addChoice(field(FPSField), std::to_wstring(fps) + L" fps", fps);
+    for (auto bitrate : bitrates) addChoice(field(BitrateField), std::to_wstring(bitrate / 1000000) + L" Mbps", bitrate);
+    selectChoice(field(CodecField), preferences.mode.codec); selectChoice(field(SizeField), preferences.mode.height);
+    selectChoice(field(FPSField), preferences.mode.fps); selectChoice(field(BitrateField), preferences.mode.bitrate);
+    for (int id : {CodecField, SizeField, FPSField, BitrateField}) EnableWindow(field(id), !modes.empty());
+}
+
+void App::apply() {
+    Preferences next = preferences;
+    next.connection.host = content(field(HostField)); next.connection.user = content(field(UserField));
+    next.connection.key = content(field(KeyField)); next.connection.knownHosts = content(field(TrustField));
+    next.usb = selected(field(TransportField)) == 0;
+    next.rotation = static_cast<unsigned>(selected(field(RotationField)));
+    next.stretch = selected(field(AspectField)) != 0;
+    if (!modes.empty()) {
+        next.mode = {static_cast<uint32_t>(selected(field(CodecField))), static_cast<unsigned>(selected(field(SizeField))),
+            static_cast<unsigned>(selected(field(FPSField))), static_cast<unsigned>(selected(field(BitrateField)))};
+        if (std::find(modes.begin(), modes.end(), next.mode) == modes.end()) throw std::runtime_error("This combination is not supported by both devices");
+    }
+    save(next);
+    if (running && next.mode != preferences.mode) {
+        { std::lock_guard lock(mutex); changes.push_back(next.mode.wire()); }
+        SetEvent(command.get());
+    }
+    display.rotation = next.rotation; display.stretch = next.stretch;
+    preferences = next;
+    SetWindowTextW(status, running ? L"Settings requested. Connection changes take effect on reconnect." : L"Settings saved. Ready to connect.");
+}
+
+void App::toggleFullscreen() {
+    if (!fullscreen) {
+        if (!GetWindowPlacement(window, &placement)) throw std::runtime_error("Read window placement failed");
+        MONITORINFO monitor{sizeof monitor};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) throw std::runtime_error("Read display dimensions failed");
+        SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN);
+        fullscreen = true;
+        SetWindowPos(window, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
+            monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top, SWP_FRAMECHANGED);
+    } else {
+        fullscreen = false;
+        SetWindowLongPtrW(window, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN);
+        SetWindowPlacement(window, &placement);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    }
+    layout();
+}
+
+void App::layout() {
+    RECT rect; GetClientRect(window, &rect);
+    int dpi = static_cast<int>(GetDpiForWindow(window));
+    auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    for (int i = 0; i < 4; ++i) {
+        HWND button = GetDlgItem(window, ConnectButton + i);
+        ShowWindow(button, fullscreen ? SW_HIDE : SW_SHOW);
+        MoveWindow(button, scale(12 + i * 116), scale(10), scale(106), scale(30), TRUE);
+    }
+    ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
+    MoveWindow(status, scale(12), rect.bottom - scale(28), (std::max)(1L, rect.right - scale(24)), scale(24), TRUE);
+    MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(50), rect.right,
+        (std::max)(1L, rect.bottom - (fullscreen ? 0 : scale(82))), TRUE);
+}
+
+void App::theme() {
+    winrt::Windows::UI::ViewManagement::UISettings colors;
+    auto foreground = colors.GetColorValue(winrt::Windows::UI::ViewManagement::UIColorType::Foreground);
+    dark = foreground.R + foreground.G + foreground.B > 384;
+    BOOL useDark = dark;
+    check(DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set window appearance");
+    if (settings) check(DwmSetWindowAttribute(settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set settings appearance");
+    if (background) DeleteObject(background);
+    background = CreateSolidBrush(dark ? RGB(32, 32, 32) : RGB(249, 249, 249));
+    if (!background) throw std::runtime_error("Create native window theme failed");
+    InvalidateRect(window, nullptr, TRUE);
+    if (settings) InvalidateRect(settings, nullptr, TRUE);
+}
+
+static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *label, DWORD style, HFONT font) {
+    HWND window = CreateWindowExW(0, type, label, WS_CHILD | WS_VISIBLE | style, 0, 0, 1, 1,
+        parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    if (!window) throw std::runtime_error("Create native application control failed");
+    SendMessageW(window, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    return window;
+}
+
+static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
+    if (!app) return DefWindowProcW(window, message, w, l);
+    try {
+        if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
+        if (message == WM_COMMAND) {
+            if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
+            if (LOWORD(w) == KeyBrowse || LOWORD(w) == TrustBrowse) {
+                wchar_t path[32768]{};
+                OPENFILENAMEW dialog{sizeof dialog}; dialog.hwndOwner = window; dialog.lpstrFile = path;
+                dialog.nMaxFile = static_cast<DWORD>(std::size(path)); dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+                dialog.lpstrTitle = LOWORD(w) == KeyBrowse ? L"Choose the enrolled private SSH key" : L"Choose the trusted SSH hosts file";
+                if (GetOpenFileNameW(&dialog)) SetWindowTextW(app->field(LOWORD(w) == KeyBrowse ? KeyField : TrustField), path);
+                else if (CommDlgExtendedError()) throw std::runtime_error("Open credential file picker failed");
+                return 0;
+            }
+        }
+        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
+            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(240,240,240) : RGB(20,20,20));
+            SetBkColor(dc, app->dark ? RGB(32,32,32) : RGB(249,249,249)); return reinterpret_cast<LRESULT>(app->background);
+        }
+        if (message == WM_ERASEBKGND) { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
+    } catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
+    return DefWindowProcW(window, message, w, l);
+}
+
+void App::showSettings() {
+    if (!settings) {
+        int dpi = static_cast<int>(GetDpiForWindow(window)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
+        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"mios settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(650), window, nullptr, GetModuleHandleW(nullptr), this);
+        if (!settings) throw std::runtime_error("Create settings window failed");
+        const wchar_t *labels[] = {L"Connection", L"Device address", L"SSH account", L"Private key", L"Trusted hosts", L"Codec", L"Stream resolution", L"Frame rate", L"Bitrate", L"Display rotation", L"Scaling"};
+        for (int i = 0; i < 11; ++i) {
+            HWND label = control(settings, 400 + i, L"STATIC", labels[i], 0, font);
+            MoveWindow(label, scale(20), scale(24 + 44 * i), scale(140), scale(24), TRUE);
+            bool edit = i >= 1 && i <= 4;
+            HWND item = control(settings, TransportField + i, edit ? L"EDIT" : L"COMBOBOX", L"",
+                WS_TABSTOP | (edit ? WS_BORDER | ES_AUTOHSCROLL : CBS_DROPDOWNLIST | WS_VSCROLL), font);
+            MoveWindow(item, scale(166), scale(20 + 44 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
+        }
+        for (int id : {KeyBrowse, TrustBrowse}) {
+            HWND browse = control(settings, id, L"BUTTON", L"Browse…", WS_TABSTOP, font);
+            MoveWindow(browse, scale(546), scale(id == KeyBrowse ? 152 : 196), scale(70), scale(28), TRUE);
+        }
+        HWND applyButton = control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, font);
+        MoveWindow(applyButton, scale(506), scale(530), scale(110), scale(32), TRUE);
+        addChoice(field(TransportField), L"USB", 0); addChoice(field(TransportField), L"Local network", 1);
+        selectChoice(field(TransportField), preferences.usb ? 0 : 1);
+        SetWindowTextW(field(HostField), preferences.connection.host.c_str()); SetWindowTextW(field(UserField), preferences.connection.user.c_str());
+        SetWindowTextW(field(KeyField), preferences.connection.key.c_str()); SetWindowTextW(field(TrustField), preferences.connection.knownHosts.c_str());
+        for (unsigned rotation = 0; rotation < 4; ++rotation) addChoice(field(RotationField), std::to_wstring(rotation * 90) + L"°", rotation);
+        selectChoice(field(RotationField), preferences.rotation);
+        addChoice(field(AspectField), L"Fit — preserve aspect ratio", 0); addChoice(field(AspectField), L"Fill — stretch to window", 1);
+        selectChoice(field(AspectField), preferences.stretch ? 1 : 0);
+        fillModes(); theme();
+    }
+    ShowWindow(settings, SW_SHOW); SetForegroundWindow(settings);
+}
+
+static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); app->window = window; }
+    if (!app) return DefWindowProcW(window, message, w, l);
+    try {
+        switch (message) {
+        case WM_COMMAND:
+            switch (LOWORD(w)) {
+            case ConnectButton: if (app->running) app->stop(); else app->connect(); break;
+            case SettingsButton: app->showSettings(); break;
+            case FullscreenButton: app->toggleFullscreen(); break;
+            case ReconnectButton: if (app->running) { app->reconnect = true; app->stop(); } else app->connect(); break;
+            }
+            return 0;
+        case WM_SIZE: if (app->videoWindow) app->layout(); return 0;
+        case WM_DPICHANGED: {
+            RECT *rect = reinterpret_cast<RECT *>(l);
+            SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_SETTINGCHANGE: app->theme(); return 0;
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(240,240,240) : RGB(20,20,20));
+            SetBkColor(dc, app->dark ? RGB(32,32,32) : RGB(249,249,249)); return reinterpret_cast<LRESULT>(app->background);
+        }
+        case WM_ERASEBKGND: { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
+        case StatusMessage: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); SetWindowTextW(app->status, text->c_str()); return 0;
+        }
+        case ModesMessage: {
+            std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes); app->fillModes(); return 0;
+        }
+        case FinishedMessage:
+            if (app->worker.joinable()) app->worker.join();
+            app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
+            if (app->disconnect.load()) SetWindowTextW(app->status, L"Disconnected");
+            if (app->closing) DestroyWindow(window);
+            else if (app->reconnect) { app->reconnect = false; app->connect(); }
+            return 0;
+        case WM_CLOSE:
+            if (app->running) { app->closing = true; app->stop(); SetEvent(app->cancel.get()); }
+            else DestroyWindow(window);
+            return 0;
+        case WM_DESTROY: PostQuitMessage(0); return 0;
+        }
+    } catch (const winrt::hresult_error &error) { MessageBoxW(window, error.message().c_str(), L"mios", MB_OK | MB_ICONERROR); }
+      catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
+    return DefWindowProcW(window, message, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    try {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        WSADATA network; if (WSAStartup(MAKEWORD(2, 2), &network)) throw std::runtime_error("Initialize USB network I/O failed");
+        INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES};
+        if (!InitCommonControlsEx(&controls)) throw std::runtime_error("Initialize Windows controls failed");
+        App app; app.preferences = load(); app.display.rotation = app.preferences.rotation; app.display.stretch = app.preferences.stretch;
+        if (!app.cancel.get() || !app.command.get() || !app.workerDone.get()) throw std::runtime_error("Create application completion events failed");
+        WNDCLASSW type{}; type.hInstance = instance; type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        type.lpfnWndProc = mainProc; type.lpszClassName = L"mios";
+        if (!RegisterClassW(&type)) throw std::runtime_error("Register application window failed");
+        type.lpfnWndProc = settingsProc; type.lpszClassName = L"mios.settings";
+        if (!RegisterClassW(&type)) throw std::runtime_error("Register settings window failed");
+        app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", L"mios", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
+        if (!app.window) throw std::runtime_error("Create application window failed");
+        app.font = CreateFontW(-MulDiv(10, static_cast<int>(GetDpiForWindow(app.window)), 72), 0, 0, 0, FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        if (!app.font) throw std::runtime_error("Create native UI font failed");
+        const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect"};
+        for (int i = 0; i < 4; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
+        app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
+        app.videoWindow = control(app.window, 0, L"STATIC", L"", SS_BLACKRECT, app.font);
+        app.theme(); app.layout(); ShowWindow(app.window, show);
+        MSG message; BOOL result;
+        while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+            if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
+            if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;
+            if (IsDialogMessageW(app.window, &message)) continue;
+            TranslateMessage(&message); DispatchMessageW(&message);
+        }
+        if (app.worker.joinable()) { SetEvent(app.cancel.get()); app.worker.join(); }
+        if (app.settings) DestroyWindow(app.settings);
+        DeleteObject(app.font); DeleteObject(app.background);
+        WSACleanup(); winrt::uninit_apartment();
+        if (result < 0) throw std::runtime_error("Process application messages failed");
+        return 0;
+    } catch (const winrt::hresult_error &error) { MessageBoxW(nullptr, error.message().c_str(), L"mios", MB_OK | MB_ICONERROR); }
+      catch (const std::exception &error) { MessageBoxW(nullptr, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
+    return 1;
+}
