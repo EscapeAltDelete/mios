@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <d3d10.h>
+#include <d3d10_1.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <mfapi.h>
@@ -267,7 +267,7 @@ static DWORD WINAPI runViewer(void *argument) {
         input = CreateFileW(viewer.input, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (input == INVALID_HANDLE_VALUE) throw std::runtime_error("Open encoded stream failed");
         MIOSWireFrame header;
-        if (!readAll(input, &header, sizeof header, true)) throw std::runtime_error("Encoded stream is empty");
+        if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) throw std::runtime_error("Encoded stream is empty");
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
         uint64_t received = 0, displayed = 0;
@@ -296,7 +296,7 @@ static DWORD WINAPI runViewer(void *argument) {
                 present.push_back(static_cast<uint64_t>((rendered.QuadPart - submitted.QuadPart) * 1000000000 / frequency.QuadPart));
                 ++received;
                 transform = header.transform_flags;
-                if (!readAll(input, &header, sizeof header, true)) break;
+                if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) break;
             }
             video.drain();
             while (video.present(transform)) ++displayed;
@@ -326,6 +326,9 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 
 int wmain(int argc, wchar_t **argv) {
     if (argc != 3) { std::fprintf(stderr, "Usage: mios-viewer encoded.mios report.json\n"); return 2; }
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        std::fprintf(stderr, "Enable native per-monitor pixel coordinates failed\n"); return 1;
+    }
     HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW cls{};
     cls.lpfnWndProc = windowProc; cls.hInstance = instance; cls.lpszClassName = L"mios.hardware.viewer";
