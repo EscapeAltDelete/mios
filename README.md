@@ -12,6 +12,7 @@ From the checkout at `~/Downloads/mios/repo`, run:
 python scripts/github_build.py
 python scripts/run_probe.py <build_id>
 python scripts/run_probe.py <build_id> --verify-lease
+python scripts/run_probe.py <build_id> --inspect-api
 ```
 
 The build command downloads the CI executable and provenance to the host, then deletes the GitHub run, logs and artifacts. The device command verifies the executable's hash, signs it using the installed RootHide tools, executes it over authenticated SSH, streams its pixels and diagnostics to the host, and removes its temporary device files. The host requires Python, Paramiko, a stored EscapeAltDelete Git credential, and the already-enrolled dedicated SSH identity. `credentials/device.json` supplies `host` and `username`; credentials and device information belong exclusively on the host.
@@ -19,5 +20,7 @@ The build command downloads the CI executable and provenance to the host, then d
 Each result directory contains native layout metadata, BGRA bytes, a SHA-256 digest, tested entitlements, CI provenance, process diagnostics and cleanup status. The BGRA layout follows the original surface orientation. Presentation rotation is a separate pixel permutation; it must not be mistaken for a different native storage layout or silently applied to the captured data.
 
 `--verify-lease` reads pixels before and after display-buffer turnover while retaining the original surface right. It fails on changed held pixels or inconclusive turnover. Use an ordinary app transition during that test. A returned surface ID or a successful still-frame export alone is insufficient evidence of safe producer reuse or complete multi-plane display output.
+
+`--inspect-api` exports bounded code bytes from the process's loaded graphics entry points and queries displayed layers through the native framebuffer API. It does not invoke unverified accelerator operations. Inspection output remains on the host alongside the device diagnostics.
 
 Technical references and source-use notes are in [docs/references.md](docs/references.md). Scope and implementation rules are in [AGENTS.md](AGENTS.md).
