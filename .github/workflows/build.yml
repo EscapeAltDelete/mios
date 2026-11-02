@@ -19,7 +19,7 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m -o "$HOME/Downloads/mios/build/mios-capture"
           printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
           cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
-          xcrun --sdk iphoneos lipo -verify_arch arm64 "$HOME/Downloads/mios/build/mios-capture"
+          xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64
           xcrun --sdk iphoneos otool -L "$HOME/Downloads/mios/build/mios-capture"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

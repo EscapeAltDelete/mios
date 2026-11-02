@@ -314,8 +314,8 @@ void App::stream(Preferences prefs) {
             if (!disconnect.load()) throw std::runtime_error("The device ended the stream unexpectedly");
         } catch (...) {
             SetEvent(workerDone.get());
-            if (controller.joinable()) controller.join();
             SetEvent(cancel.get());
+            if (controller.joinable()) controller.join();
             std::lock_guard lock(errorMutex);
             if (!lastError.empty()) post(widen(lastError));
             throw;
