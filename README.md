@@ -15,6 +15,8 @@ python scripts/run_probe.py <build_id> --verify-lease
 python scripts/run_probe.py <build_id> --inspect-api
 python scripts/run_probe.py <build_id> --writeback
 python scripts/run_probe.py <build_id> --writeback --verify-copy
+python scripts/run_probe.py <build_id> --writeback --frames 600
+python scripts/run_probe.py <build_id> --writeback --frames 120 --verify-copy
 python scripts/run_probe.py <build_id> --trace-status
 python scripts/run_probe.py <build_id> --trace-fences
 ```
@@ -32,6 +34,8 @@ Each result directory contains native layout metadata, BGRA bytes, a SHA-256 dig
 `--writeback --verify-copy` compares two reads within one GPU submission, then checks snapshot integrity after subsequent frames with advancing presentation timestamps. Hashing, the comparison buffer and property diagnostics are confined to this experiment. Matching reads alone do not prove producer completion or full-display atomicity. A test with insufficient frame production fails explicitly. Source buffers can be reused, so surface-ID changes are diagnostic rather than the sole frame-production check.
 
 Writeback metadata separates initialization (`setup_ns`), capture start to the first ready callback (`frame_ready_ns`), CPU wall time for GPU submission and completion (`copy_ns`), and Metal's completed command execution interval (`gpu_execution_ns`). `acquire_ns` retains the total initialization-through-owned-snapshot time. These one-shot timings exclude capture shutdown and host export; diagnostic captures perform two blits rather than the normal single blit. They do not establish sustained frame rate or compositor writeback cost. Only numeric presentation timestamps are accepted.
+
+Adding `--verify-copy` compares two GPU reads and hashes each captured frame to distinguish unique pixels from repeated content. Its extra blit, hashing and initial property inspection are diagnostic costs. Continuous statistics retain all frames' metadata, not all frames' pixel allocations. The single output buffer belongs to this synchronous consumer; it is reusable only after that consumer completes. This is not a promise that retaining a producer-owned IOSurface prevents overwrite, nor a general asynchronous frame queue.
 
 `--trace-status` inspects the installed tracing facility. `--trace-fences` records three seconds of IOSurface fence events using the installed native trace utility and exports raw and decoded records to the host. A foreground tracing session prevents this experiment from starting. The temporary tracing executable alone receives the persona-management entitlement during local signing; capture does not require it. Temporary device trace files are removed with the probe.
 
