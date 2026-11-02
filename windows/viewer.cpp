@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cwchar>
 #include <stdexcept>
 #include <vector>
 #include "../common/protocol.h"
@@ -240,7 +241,10 @@ static bool readAll(HANDLE input, void *data, DWORD size, bool allowEnd = false)
     DWORD offset = 0;
     while (offset < size) {
         DWORD bytes = 0;
-        if (!ReadFile(input, static_cast<BYTE *>(data) + offset, size - offset, &bytes, nullptr)) throw std::runtime_error("Read encoded stream failed");
+        if (!ReadFile(input, static_cast<BYTE *>(data) + offset, size - offset, &bytes, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE && allowEnd && !offset) return false;
+            throw std::runtime_error("Read encoded stream failed or ended inside a frame");
+        }
         if (!bytes) {
             if (allowEnd && !offset) return false;
             throw std::runtime_error("Encoded stream ended inside a frame");
@@ -266,7 +270,10 @@ static DWORD WINAPI runViewer(void *argument) {
         check(apartment, "Initialize decoder apartment");
         check(MFStartup(MF_VERSION), "Initialize Media Foundation");
         started = true;
-        input = CreateFileW(viewer.input, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (std::wcscmp(viewer.input, L"-") == 0) {
+            if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_INPUT_HANDLE), GetCurrentProcess(), &input, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                throw std::runtime_error("Open live input pipe failed");
+        } else input = CreateFileW(viewer.input, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (input == INVALID_HANDLE_VALUE) throw std::runtime_error("Open encoded stream failed");
         MIOSWireFrame header;
         if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) throw std::runtime_error("Encoded stream is empty");
@@ -328,7 +335,7 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 }
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 3) { std::fprintf(stderr, "Usage: mios-viewer encoded.mios report.json\n"); return 2; }
+    if (argc != 3) { std::fprintf(stderr, "Usage: mios-viewer encoded.mios|- report.json\n"); return 2; }
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         std::fprintf(stderr, "Enable native per-monitor pixel coordinates failed\n"); return 1;
     }
