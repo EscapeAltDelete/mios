@@ -10,7 +10,7 @@ import urllib.request
 import zipfile
 
 base = Path.home() / 'Downloads' / 'mios'
-p = subprocess.run(['git','-c','credential.helper=','-c','credential.helper=store','credential','fill'],input='protocol=https\nhost=github.com\n\n',text=True,capture_output=True,check=True)
+p = subprocess.run(['git','-c','credential.helper=','-c','credential.helper=store','credential','fill'],input='protocol=https\nhost=github.com\nusername=EscapeAltDelete\n\n',text=True,capture_output=True,check=True)
 c = dict(line.split('=',1) for line in p.stdout.splitlines() if '=' in line)
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
