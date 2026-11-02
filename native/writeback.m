@@ -16,7 +16,9 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
 @property(nonatomic) CGSize size;
 @property(nonatomic) uint32_t pixelFormat;
 @property(nonatomic) int64_t imagePoolSize;
+@property(nonatomic) BOOL includePrivateContent;
 @property(nonatomic, copy) NSString *clientName;
+- (CFDictionaryRef)getFVDOptions;
 @end
 
 @interface FigScreenCaptureController : NSObject
@@ -153,6 +155,7 @@ int captureWriteback(bool verifyCopy) {
     configuration.size = (CGSize){1620, 2160};
     configuration.pixelFormat = kCVPixelFormatType_32BGRA;
     configuration.imagePoolSize = 2;
+    configuration.includePrivateContent = YES;
     configuration.clientName = @"mios";
     MIOSFrameReceiver *receiver = [MIOSFrameReceiver new];
     FigScreenCaptureController *controller = [controllerClass screenCaptureControllerWithCaptureConfiguration:configuration];
@@ -160,6 +163,7 @@ int captureWriteback(bool verifyCopy) {
         fprintf(stderr, "Native writeback allocation failed\n"); return 1;
     }
     receiver->verify = verifyCopy;
+    if (verifyCopy) fprintf(stderr, "Writeback request: %s\n", [(__bridge NSDictionary *)[configuration getFVDOptions] description].UTF8String);
     receiver->device = MTLCreateSystemDefaultDevice();
     receiver->queue = [receiver->device newCommandQueue];
     if (!receiver->device || !receiver->queue) {

@@ -3,7 +3,6 @@
 #import <mach/mach.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #import <mach-o/getsect.h>
 
 extern size_t IOSurfaceGetWidth(IOSurfaceRef);
@@ -93,12 +92,6 @@ int inspectAPIs(void) {
                     free(methods);
                 }
             }
-            id config = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
-            if (!config) { fprintf(stderr, "Capture configuration allocation failed\n"); dlclose(handle); return 1; }
-            ((void (*)(id, SEL, CGSize))objc_msgSend)(config, sel_registerName("setSize:"), (CGSize){1620, 2160});
-            ((void (*)(id, SEL, uint32_t))objc_msgSend)(config, sel_registerName("setPixelFormat:"), 0x42475241);
-            CFDictionaryRef options = ((CFDictionaryRef (*)(id, SEL))objc_msgSend)(config, sel_registerName("getFVDOptions"));
-            library[@"capture_configuration"] = [(__bridge NSDictionary *)options description];
         }
         if ([path containsString:@"IOMobileFramebuffer.framework"]) {
             kern_return_t (*getMain)(void **) = dlsym(handle, "IOMobileFramebufferGetMainDisplay");
