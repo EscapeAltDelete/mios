@@ -9,7 +9,7 @@ extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 extern CFDictionaryRef IOSurfaceCopyAllValues(IOSurfaceRef);
-extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t);
+extern id<MTLCommandBuffer> readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t);
 
 // Signatures inspected on the target. No encoder or movie writer is created.
 @interface FigScreenCaptureConfiguration : NSObject
@@ -36,7 +36,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
     id<MTLBuffer> pixels;
     size_t width, height, rowBytes;
     uint32_t surfaceID, lastID;
-    uint64_t transformFlags, copyTicks;
+    uint64_t transformFlags, arrivalTicks, copyTicks, gpuNanoseconds;
     int32_t error;
     bool finished, verify;
     unsigned turnovers, frames;
@@ -65,15 +65,16 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
                 error = kCMSampleBufferError_DataFailed;
                 fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
             } else if (finished) {
-                    CMTime timestamp = CMSampleBufferGetPresentationTimeStamp(frame);
-                    if (CMTIME_IS_NUMERIC(timestamp) && CMTimeCompare(timestamp, lastTime) > 0) {
-                        ++frames;
-                        lastTime = timestamp;
-                    }
+                CMTime timestamp = CMSampleBufferGetPresentationTimeStamp(frame);
+                if (CMTIME_IS_NUMERIC(timestamp) && CMTimeCompare(timestamp, lastTime) > 0) {
+                    ++frames;
+                    lastTime = timestamp;
+                }
                 uint32_t current = IOSurfaceGetID(surface);
                 if (current != lastID) ++turnovers;
                 lastID = current;
             } else {
+                arrivalTicks = mach_absolute_time();
                 if (verify) {
                     CFDictionaryRef properties = IOSurfaceCopyAllValues(surface);
                     CFDictionaryRef attachments = CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate);
@@ -90,9 +91,10 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
                 size_t length = rowBytes * height;
                 if (width != 1620 || height != 2160 || format != kCVPixelFormatType_32BGRA ||
                     IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA || CVPixelBufferIsPlanar(image) ||
-                    CVPixelBufferGetBytesPerRow(image) < rowBytes || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length) {
+                    CVPixelBufferGetBytesPerRow(image) < rowBytes || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length ||
+                    !CMTIME_IS_NUMERIC(CMSampleBufferGetPresentationTimeStamp(frame))) {
                     error = kCMSampleBufferError_InvalidMediaFormat;
-                    fprintf(stderr, "Unexpected writeback layout: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
+                    fprintf(stderr, "Invalid writeback layout or presentation timestamp: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
                 } else {
                     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
                         MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
@@ -105,8 +107,10 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
                         error = kCMSampleBufferError_AllocationFailed;
                     } else {
                         uint64_t begin = mach_absolute_time();
-                        if (!readPixels(queue, texture, pixels, comparison, width, height)) error = kCMSampleBufferError_DataFailed;
+                        id<MTLCommandBuffer> command = readPixels(queue, texture, pixels, comparison, width, height);
+                        if (!command) error = kCMSampleBufferError_DataFailed;
                         copyTicks = mach_absolute_time() - begin;
+                        if (command) gpuNanoseconds = (uint64_t)((command.GPUEndTime - command.GPUStartTime) * 1e9);
                         surfaceID = lastID = IOSurfaceGetID(surface);
                         transformFlags = flags;
                         presentationTime = lastTime = CMSampleBufferGetPresentationTimeStamp(frame);
@@ -170,6 +174,7 @@ int captureWriteback(bool verifyCopy) {
         fprintf(stderr, "Native writeback Metal initialization failed\n"); return 1;
     }
     controller.delegate = receiver;
+    uint64_t started = mach_absolute_time();
     [controller startCapture];
     [receiver->condition lock];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
@@ -210,11 +215,15 @@ int captureWriteback(bool verifyCopy) {
         "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
         "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
         "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu,\"acquire_ns\":%llu,\"copy_ns\":%llu,"
+        "\"setup_ns\":%llu,\"frame_ready_ns\":%llu,\"gpu_execution_ns\":%llu,"
         "\"presentation_time_value\":%lld,\"presentation_time_scale\":%d,\"presentation_time_flags\":%u,\"presentation_time_epoch\":%lld}\n",
         receiver->width, receiver->height, kCVPixelFormatType_32BGRA, receiver->surfaceID,
         (unsigned long long)receiver->transformFlags, length, receiver->rowBytes,
         (unsigned long long)((acquired - begin) * timebase.numer / timebase.denom),
         (unsigned long long)(receiver->copyTicks * timebase.numer / timebase.denom),
+        (unsigned long long)((started - begin) * timebase.numer / timebase.denom),
+        (unsigned long long)((receiver->arrivalTicks - started) * timebase.numer / timebase.denom),
+        (unsigned long long)receiver->gpuNanoseconds,
         (long long)receiver->presentationTime.value, receiver->presentationTime.timescale,
         receiver->presentationTime.flags, (long long)receiver->presentationTime.epoch);
     if (count < 0 || (size_t)count >= sizeof header) {
