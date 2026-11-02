@@ -154,9 +154,6 @@ int captureWriteback(bool verifyLease) {
         if (verifyLease) {
             unsigned char before[CC_SHA256_DIGEST_LENGTH], after[CC_SHA256_DIGEST_LENGTH];
             hashPixels(bytes, width, height, rowBytes, before);
-            result = CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-            locked = false;
-            if (result) { fprintf(stderr, "Writeback read unlock: %d\n", result); break; }
             [receiver->condition lock];
             deadline = [NSDate dateWithTimeIntervalSinceNow:5];
             while (receiver->turnovers < 3 && !receiver->error && [receiver->condition waitUntilDate:deadline]) {}
@@ -166,13 +163,10 @@ int captureWriteback(bool verifyLease) {
             if (sourceError || turnovers < 3) {
                 fprintf(stderr, "Writeback ownership test inconclusive: error=%d turnovers=%u\n", sourceError, turnovers); break;
             }
-            result = CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-            if (result) { fprintf(stderr, "Writeback second read lock: %d\n", result); break; }
-            locked = true;
             bytes = CVPixelBufferGetBaseAddress(image);
             hashPixels(bytes, width, height, rowBytes, after);
             bool unchanged = memcmp(before, after, sizeof before) == 0;
-            fprintf(stderr, "Writeback retained surface=%u turnovers=%u pixels_unchanged=%d local_uses=%d in_use=%d\n",
+            fprintf(stderr, "Writeback read-locked surface=%u turnovers=%u pixels_unchanged=%d local_uses=%d in_use=%d\n",
                 receiver->heldID, turnovers, unchanged, IOSurfaceGetUseCount(surface), IOSurfaceIsInUse(surface));
             if (!unchanged) break;
         }
