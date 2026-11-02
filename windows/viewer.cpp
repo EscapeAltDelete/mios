@@ -31,6 +31,7 @@ struct Viewer {
     HWND window = nullptr;
     HANDLE stop = nullptr;
     const wchar_t *input = nullptr, *report = nullptr;
+    bool consumerACKs = false;
     std::atomic<int> result{1};
 };
 
@@ -261,6 +262,12 @@ static void validateFrame(const MIOSWireFrame &frame, uint64_t sequence) {
         (frame.codec != 0x68766331 && frame.codec != 0x61766331)) throw std::runtime_error("Invalid framed access unit");
 }
 
+static void acknowledge(uint64_t sequence) {
+    DWORD written = 0;
+    if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), &sequence, sizeof sequence, &written, nullptr) || written != sizeof sequence)
+        throw std::runtime_error("Write GPU consumer acknowledgement failed");
+}
+
 static DWORD WINAPI runViewer(void *argument) {
     Viewer &viewer = *static_cast<Viewer *>(argument);
     HANDLE input = INVALID_HANDLE_VALUE;
@@ -299,7 +306,10 @@ static DWORD WINAPI runViewer(void *argument) {
                 QueryPerformanceCounter(&begin);
                 video.submit(buffer.Get(), header);
                 QueryPerformanceCounter(&submitted);
-                while (video.present(header.transform_flags)) ++decoded;
+                while (video.present(header.transform_flags)) {
+                    if (viewer.consumerACKs) acknowledge(decoded);
+                    ++decoded;
+                }
                 QueryPerformanceCounter(&rendered);
                 decode.push_back(static_cast<uint64_t>((submitted.QuadPart - begin.QuadPart) * 1000000000 / frequency.QuadPart));
                 present.push_back(static_cast<uint64_t>((rendered.QuadPart - submitted.QuadPart) * 1000000000 / frequency.QuadPart));
@@ -308,7 +318,10 @@ static DWORD WINAPI runViewer(void *argument) {
                 if (!readAll(input, &header, static_cast<DWORD>(sizeof header), true)) break;
             }
             video.drain();
-            while (video.present(transform)) ++decoded;
+            while (video.present(transform)) {
+                if (viewer.consumerACKs) acknowledge(decoded);
+                ++decoded;
+            }
             presentations = video.presentationCalls;
         }
         FILE *report = nullptr;
@@ -335,7 +348,9 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 }
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 3) { std::fprintf(stderr, "Usage: mios-viewer encoded.mios|- report.json\n"); return 2; }
+    if ((argc != 3 && argc != 4) || (argc == 4 && std::wcscmp(argv[3], L"--consumer-acks") != 0)) {
+        std::fprintf(stderr, "Usage: mios-viewer encoded.mios|- report.json [--consumer-acks]\n"); return 2;
+    }
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         std::fprintf(stderr, "Enable native per-monitor pixel coordinates failed\n"); return 1;
     }
@@ -346,6 +361,7 @@ int wmain(int argc, wchar_t **argv) {
     if (!RegisterClassW(&cls)) { std::fprintf(stderr, "Register diagnostic window failed\n"); return 1; }
     Viewer viewer;
     viewer.input = argv[1]; viewer.report = argv[2];
+    viewer.consumerACKs = argc == 4;
     viewer.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     viewer.window = CreateWindowExW(0, cls.lpszClassName, L"mios hardware decoder validation", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 960, nullptr, nullptr, instance, nullptr);
