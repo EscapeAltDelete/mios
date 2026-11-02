@@ -133,7 +133,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         uint64_t arrival = nowNS();
         [condition lock];
         if (error || submitted == target) { [condition unlock]; return; }
-        if (inFlight == limit || submitting) { ++skipped; [condition unlock]; return; }
         CVPixelBufferRef image = sample ? CMSampleBufferGetImageBuffer(sample) : NULL;
         CMTime pts = sample ? CMSampleBufferGetPresentationTimeStamp(sample) : kCMTimeInvalid;
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
@@ -144,6 +143,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             fprintf(stderr, "Unexpected encoder source: cv=0x%08x surface=0x%08x\n", image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0);
             [condition signal]; [condition unlock]; return;
         }
+        if (inFlight == limit || submitting) { ++skipped; [condition unlock]; return; }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;
         if (submitted && timestamp <= frames[submitted - 1].wire.presentation_ns) {
             error = kCMSampleBufferError_InvalidMediaFormat;
@@ -219,7 +219,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     [condition unlock];
     if (source) CFRelease(source);
     if (cancelled) return;
-    dispatch_async(outputQueue, ^{ [self drainOutput]; });
+    dispatch_async(outputQueue, ^{ @autoreleasepool { [self drainOutput]; } });
 }
 - (void)drainOutput {
     for (;;) {
