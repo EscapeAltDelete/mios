@@ -53,6 +53,8 @@ class Video {
     HWND window;
     HANDLE stop;
     DisplaySettings *display;
+    ComPtr<IMFSample> displayed;
+    uint64_t displayedTransform = 0;
 
     void outputType() {
         for (DWORD index = 0;; ++index) {
@@ -147,6 +149,7 @@ public:
         }
         if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
         if (decoder) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0), "Release old decoder stream");
+        displayed.Reset();
         decoder.Reset();
         if (width != frame.width || height != frame.height) { processor.Reset(); enumerator.Reset(); }
         width = frame.width; height = frame.height; codec = frame.codec;
@@ -203,6 +206,13 @@ public:
         if (status == MF_E_TRANSFORM_STREAM_CHANGE) { outputType(); return present(transform); }
         check(status, "Receive hardware decoded frame");
         if (!sample) throw std::runtime_error("Hardware decoder did not supply its output sample");
+        displayed = sample;
+        displayedTransform = transform;
+        render(sample.Get(), transform);
+        return true;
+    }
+    void redraw() { if (displayed) render(displayed.Get(), displayedTransform); }
+    void render(IMFSample *sample, uint64_t transform) {
         ComPtr<IMFMediaBuffer> buffer;
         ComPtr<IMFDXGIBuffer> surface;
         ComPtr<ID3D11Texture2D> texture;
@@ -219,7 +229,7 @@ public:
         RECT client;
         if (!GetClientRect(window, &client)) throw std::runtime_error("Read output window dimensions failed");
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
-        if (!w || !h) return true;
+        if (!w || !h) return;
         if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
         ComPtr<ID3D11VideoProcessorInputView> input;
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
@@ -258,7 +268,6 @@ public:
             throw std::runtime_error("GPU presentation cancelled");
         }
         if (waited != WAIT_OBJECT_0) throw std::runtime_error("GPU completion failed or timed out");
-        return true;
     }
     void drain() {
         if (!decoder || draining) return;

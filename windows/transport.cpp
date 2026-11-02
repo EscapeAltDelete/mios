@@ -58,8 +58,16 @@ DWORD SSH::transfer(Pipe &pipe, void *bytes, DWORD size, bool writing, HANDLE ca
     BOOL ready = writing ? WriteFile(pipe.parent.get(), bytes, size, &transferred, &pending) :
         ReadFile(pipe.parent.get(), bytes, size, &transferred, &pending);
     if (!ready && GetLastError() == ERROR_IO_PENDING) {
-        HANDLE waits[] = {pending.hEvent, cancellation};
-        DWORD result = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        bool renderEvents = &pipe == &output && activity;
+        HANDLE waits[] = {pending.hEvent, cancellation, renderEvents ? activity : nullptr};
+        DWORD result;
+        for (;;) {
+            result = WaitForMultipleObjects(renderEvents ? 3 : 2, waits, FALSE, INFINITE);
+            if (renderEvents && result == WAIT_OBJECT_0 + 2) {
+                try { onActivity(); }
+                catch (...) { CancelIoEx(pipe.parent.get(), &pending); GetOverlappedResult(pipe.parent.get(), &pending, &transferred, TRUE); throw; }
+            } else break;
+        }
         if (result != WAIT_OBJECT_0) {
             // Retire the operation before its stack buffer/event can be destroyed.
             CancelIoEx(pipe.parent.get(), &pending);

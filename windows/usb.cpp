@@ -119,6 +119,9 @@ USB::USB(HANDLE stop, std::function<void(const std::string &)> failure):cancella
                 HANDLE waits[] = {ready, cancellation, finished.get()};
                 if (WaitForMultipleObjects(3, waits, FALSE, INFINITE) != WAIT_OBJECT_0) return;
                 SOCKET local = own(accept(listener, nullptr, nullptr));
+                socketCheck(WSAEventSelect(local, nullptr, 0) == 0, "Detach USB accept notification");
+                u_long blocking = 0;
+                socketCheck(ioctlsocket(local, FIONBIO, &blocking) == 0, "Set USB stream socket mode");
                 auto relay = [](SOCKET from, SOCKET to) {
                     char bytes[65536]; int count;
                     while ((count = recv(from, bytes, sizeof bytes, 0)) > 0) sendBytes(to, bytes, count);

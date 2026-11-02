@@ -58,7 +58,7 @@ int exportCapabilities(void) {
             entry[@"hardware_property_status"] = @(propertyStatus);
             bool accelerated = !propertyStatus && hardware && CFEqual(hardware, kCFBooleanTrue);
             entry[@"hardware_accelerated"] = hardware ? CFBridgingRelease(hardware) : [NSNull null];
-            entry[@"available"] = @(!status && (accelerated || (lowLatency && propertyStatus == kVTPropertyNotSupportedErr)));
+            entry[@"available"] = !status && (accelerated || (lowLatency && propertyStatus == kVTPropertyNotSupportedErr)) ? @YES : @NO;
             CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
             entry[@"source_pool_present"] = @(pool != NULL);
         }

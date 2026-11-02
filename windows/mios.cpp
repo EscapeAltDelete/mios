@@ -150,7 +150,7 @@ struct App {
     DisplaySettings display;
     std::vector<Mode> modes;
     Handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, command{CreateEventW(nullptr, FALSE, FALSE, nullptr)},
-        workerDone{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        workerDone{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, redraw{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::thread worker;
     std::mutex mutex;
     std::vector<MIOSWireMode> changes;
@@ -229,6 +229,7 @@ void App::stream(Preferences prefs) {
             MIOSWireFrame initial{};
             initial.codec = 0x61766331; initial.width = 1620; initial.height = 2160;
             Video video(videoWindow, cancel.get(), initial, &display);
+            ssh.setActivity(redraw.get(), [&video] { video.redraw(); });
             std::set<std::pair<uint32_t, unsigned>> supported, rejected;
             for (const auto &mode : available) {
                 auto pair = std::make_pair(mode.codec, mode.height);
@@ -311,6 +312,7 @@ void App::stream(Preferences prefs) {
             video.drain(); consume(transform);
             if (decoded != received) throw std::runtime_error("Decoder did not consume all delivered frames");
             SetEvent(workerDone.get()); controller.join();
+            ssh.setActivity(nullptr, {});
             if (ssh.wait()) throw std::runtime_error("The native capture component exited with an error");
             if (!disconnect.load()) throw std::runtime_error("The device ended the stream unexpectedly");
         } catch (...) {
@@ -395,6 +397,7 @@ void App::apply() {
         SetEvent(command.get());
     }
     display.rotation = next.rotation; display.stretch = next.stretch;
+    SetEvent(redraw.get());
     preferences = next;
     SetWindowTextW(status, running ? L"Settings requested. Connection changes take effect on reconnect." : L"Settings saved. Ready to connect.");
 }
@@ -430,6 +433,7 @@ void App::layout() {
     MoveWindow(status, scale(12), rect.bottom - scale(28), (std::max)(1L, rect.right - scale(24)), scale(24), TRUE);
     MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(50), rect.right,
         (std::max)(1L, rect.bottom - (fullscreen ? 0 : scale(82))), TRUE);
+    SetEvent(redraw.get());
 }
 
 void App::theme() {
@@ -452,6 +456,19 @@ static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *lab
     if (!window) throw std::runtime_error("Create native application control failed");
     SendMessageW(window, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     return window;
+}
+
+static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT && app) {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(window, &paint);
+        if (!app->running) FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        EndPaint(window, &paint); SetEvent(app->redraw.get()); return 0;
+    }
+    return DefWindowProcW(window, message, w, l);
 }
 
 static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -550,6 +567,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case FinishedMessage:
             if (app->worker.joinable()) app->worker.join();
             app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
+            InvalidateRect(app->videoWindow, nullptr, TRUE);
             if (app->disconnect.load()) SetWindowTextW(app->status, L"Disconnected");
             if (app->closing) DestroyWindow(window);
             else if (app->reconnect) { app->reconnect = false; app->connect(); }
@@ -572,12 +590,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES};
         if (!InitCommonControlsEx(&controls)) throw std::runtime_error("Initialize Windows controls failed");
         App app; app.preferences = load(); app.display.rotation = app.preferences.rotation; app.display.stretch = app.preferences.stretch;
-        if (!app.cancel.get() || !app.command.get() || !app.workerDone.get()) throw std::runtime_error("Create application completion events failed");
+        if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get()) throw std::runtime_error("Create application completion events failed");
         WNDCLASSW type{}; type.hInstance = instance; type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         type.lpfnWndProc = mainProc; type.lpszClassName = L"mios";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register application window failed");
         type.lpfnWndProc = settingsProc; type.lpszClassName = L"mios.settings";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register settings window failed");
+        type.lpfnWndProc = videoProc; type.lpszClassName = L"mios.video";
+        if (!RegisterClassW(&type)) throw std::runtime_error("Register video window failed");
         app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", L"mios", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
         if (!app.window) throw std::runtime_error("Create application window failed");
@@ -587,7 +607,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect"};
         for (int i = 0; i < 4; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
-        app.videoWindow = control(app.window, 0, L"STATIC", L"", SS_BLACKRECT, app.font);
+        app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
+        if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
         app.theme(); app.layout(); ShowWindow(app.window, show);
         MSG message; BOOL result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {

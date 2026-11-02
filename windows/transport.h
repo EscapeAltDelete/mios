@@ -32,6 +32,8 @@ class SSH {
     HANDLE stop;
     std::thread errorReader;
     std::mutex control;
+    HANDLE activity = nullptr;
+    std::function<void()> onActivity;
     DWORD transfer(Pipe &, void *, DWORD, bool, HANDLE);
 public:
     SSH(const Connection &, const std::wstring &command, HANDLE cancellation,
@@ -42,6 +44,7 @@ public:
     bool read(void *, DWORD, bool allowEnd = false);
     void write(const void *, DWORD);
     void finishInput();
+    void setActivity(HANDLE event, std::function<void()> callback) { activity = event; onActivity = std::move(callback); }
     DWORD wait();
 };
 
