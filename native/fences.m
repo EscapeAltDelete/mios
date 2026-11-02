@@ -9,9 +9,9 @@ extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, uint
 extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t *, uid_t);
 extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t *, gid_t);
 
-int inspectFenceTrace(void) {
+int inspectFenceTrace(const char *tool) {
     char path[PATH_MAX];
-    if (!realpath("/usr/bin/trace", path)) { perror("Native trace tool"); return 1; }
+    if (!realpath(tool, path)) { perror("Native trace tool"); return 1; }
     posix_spawnattr_t attributes;
     int error = posix_spawnattr_init(&attributes);
     if (error) { fprintf(stderr, "Trace spawn attributes: %s\n", strerror(error)); return 1; }
