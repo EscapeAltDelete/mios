@@ -152,7 +152,7 @@ int captureWriteback(bool verifyCopy) {
     FigScreenCaptureConfiguration *configuration = [configurationClass new];
     configuration.size = (CGSize){1620, 2160};
     configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-    configuration.imagePoolSize = 1;
+    configuration.imagePoolSize = 2;
     configuration.clientName = @"mios";
     MIOSFrameReceiver *receiver = [MIOSFrameReceiver new];
     FigScreenCaptureController *controller = [controllerClass screenCaptureControllerWithCaptureConfiguration:configuration];
@@ -197,7 +197,7 @@ int captureWriteback(bool verifyCopy) {
     mach_timebase_info_data_t timebase;
     mach_timebase_info(&timebase);
     size_t length = receiver->rowBytes * receiver->height;
-    char header[512];
+    char header[1024];
     int count = snprintf(header, sizeof header,
         "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
         "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
