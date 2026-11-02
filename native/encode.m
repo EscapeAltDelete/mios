@@ -9,6 +9,7 @@
 #import <unistd.h>
 
 extern int writeAll(const void *, size_t);
+extern void cancelOutput(void);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 
@@ -236,7 +237,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         CFRelease(sample);
         [condition lock];
         if (exportError) {
-            error = exportError;
+            if (!error) error = exportError;
             fprintf(stderr, "Access-unit export failed: %d\n", error);
         } else ++completed;
         frame->finished = true;
@@ -311,6 +312,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     }
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = receiver->sourceFormat;
+    // Keep spare producer storage independent of downstream frame credits.
     configuration.imagePoolSize = 3; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
     FigScreenCaptureController *controller = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
@@ -339,7 +341,10 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
                 [receiver->condition lock];
                 if (bytes <= 0) {
                     if (receiver->acknowledged != count) receiver->error = bytes < 0 ? errno : EPIPE;
-                    [receiver->condition signal]; [receiver->condition unlock]; dispatch_source_cancel(input); return;
+                    bool incomplete = receiver->acknowledged != count;
+                    [receiver->condition signal]; [receiver->condition unlock];
+                    if (incomplete) cancelOutput();
+                    dispatch_source_cancel(input); return;
                 }
                 used += (size_t)bytes;
                 if (used == sizeof sequence) {
@@ -355,7 +360,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
                 }
                 bool failed = receiver->error != 0;
                 [receiver->condition unlock];
-                if (failed) return;
+                if (failed) { cancelOutput(); return; }
             }
         });
         dispatch_source_set_cancel_handler(input, ^{ close(descriptor); dispatch_group_leave(inputClosed); });
@@ -368,6 +373,7 @@ int captureEncodedFrames(unsigned count, bool copyInput, bool hevc, unsigned hei
     while ((receiver->submitting || (!receiver->error && (receiver->completed < count || (consumerACKs && receiver->acknowledged < count)))) && [receiver->condition waitUntilDate:deadline]) {}
     if (!receiver->error && (receiver->completed < count || receiver->submitting || (consumerACKs && receiver->acknowledged < count))) receiver->error = kCMSampleBufferError_DataFailed;
     [receiver->condition unlock];
+    if (receiver->error) cancelOutput();
     controller.delegate = nil;
     [controller stopCapture];
     if (input) { dispatch_source_cancel(input); dispatch_group_wait(inputClosed, DISPATCH_TIME_FOREVER); }
