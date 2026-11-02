@@ -12,6 +12,15 @@ extern void IOSurfaceDecrementUseCount(IOSurfaceRef);
 extern int32_t IOSurfaceGetUseCount(IOSurfaceRef);
 extern Boolean IOSurfaceIsInUse(IOSurfaceRef);
 
+static void hashPixels(const void *bytes, size_t width, size_t height, size_t rowBytes,
+                       unsigned char digest[CC_SHA256_DIGEST_LENGTH]) {
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    for (size_t row = 0; row < height; ++row)
+        CC_SHA256_Update(&context, (const uint8_t *)bytes + row * rowBytes, (CC_LONG)(width * 4));
+    CC_SHA256_Final(digest, &context);
+}
+
 // Signatures inspected on the target, including CMTime passed by value.
 @interface FigScreenCaptureConfiguration : NSObject
 @property(nonatomic) CGSize size;
@@ -144,7 +153,7 @@ int captureWriteback(bool verifyLease) {
         if (!bytes) { fprintf(stderr, "Writeback CPU mapping absent\n"); break; }
         if (verifyLease) {
             unsigned char before[CC_SHA256_DIGEST_LENGTH], after[CC_SHA256_DIGEST_LENGTH];
-            CC_SHA256(bytes, (CC_LONG)length, before);
+            hashPixels(bytes, width, height, rowBytes, before);
             result = CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
             locked = false;
             if (result) { fprintf(stderr, "Writeback read unlock: %d\n", result); break; }
@@ -161,7 +170,7 @@ int captureWriteback(bool verifyLease) {
             if (result) { fprintf(stderr, "Writeback second read lock: %d\n", result); break; }
             locked = true;
             bytes = CVPixelBufferGetBaseAddress(image);
-            CC_SHA256(bytes, (CC_LONG)length, after);
+            hashPixels(bytes, width, height, rowBytes, after);
             bool unchanged = memcmp(before, after, sizeof before) == 0;
             fprintf(stderr, "Writeback retained surface=%u turnovers=%u pixels_unchanged=%d local_uses=%d in_use=%d\n",
                 receiver->heldID, turnovers, unchanged, IOSurfaceGetUseCount(surface), IOSurfaceIsInUse(surface));
