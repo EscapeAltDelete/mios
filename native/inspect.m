@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 
 int inspectAPIs(void) {
     NSArray *paths = @[
@@ -26,9 +25,9 @@ int inspectAPIs(void) {
             void *address = dlsym(handle, name.UTF8String);
             if (!address) continue;
             NSMutableData *code = [NSMutableData dataWithLength:4096];
-            mach_vm_size_t length = 0;
-            kern_return_t error = mach_vm_read_overwrite(mach_task_self(),
-                (mach_vm_address_t)address, code.length, (mach_vm_address_t)code.mutableBytes, &length);
+            vm_size_t length = 0;
+            kern_return_t error = vm_read_overwrite(mach_task_self(),
+                (vm_address_t)address, code.length, (vm_address_t)code.mutableBytes, &length);
             if (error) { fprintf(stderr, "Read %s: %d\n", name.UTF8String, error); dlclose(handle); return 1; }
             code.length = length;
             [entries addObject:@{@"name":name, @"address":@((uintptr_t)address),
