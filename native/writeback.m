@@ -170,6 +170,10 @@ int captureWriteback(bool verifyCopy) {
     [receiver->condition lock];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
     while (!receiver->finished && [receiver->condition waitUntilDate:deadline]) {}
+    if (!receiver->finished) {
+        fprintf(stderr, "Timed out waiting for a native writeback frame\n");
+        receiver->error = kCMSampleBufferError_DataFailed;
+    }
     receiver->finished = true;
     uint64_t acquired = mach_absolute_time();
     if (verifyCopy && receiver->pixels && !receiver->error) {

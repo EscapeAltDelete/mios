@@ -15,6 +15,9 @@ extern CFMutableDictionaryRef IOServiceMatching(const char *);
 extern mach_port_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
 extern CFTypeRef IORegistryEntryCreateCFProperty(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
 extern kern_return_t IOObjectRelease(mach_port_t);
+extern kern_return_t IOServiceOpen(mach_port_t, task_t, uint32_t, mach_port_t *);
+extern kern_return_t IOServiceClose(mach_port_t);
+extern kern_return_t IOConnectCallStructMethod(mach_port_t, uint32_t, const void *, size_t, void *, size_t *);
 
 static NSMutableDictionary *inspectCode(NSString *name, const void *address) {
     NSMutableData *code = [NSMutableData dataWithLength:4096];
@@ -143,6 +146,20 @@ int inspectAPIs(void) {
             CFRelease(power);
         }
         IOObjectRelease(service);
+    }
+    service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleM2ScalerCSCDriver"));
+    if (service) {
+        mach_port_t connection = MACH_PORT_NULL;
+        kern_return_t result = IOServiceOpen(service, mach_task_self(), 0, &connection);
+        IOObjectRelease(service);
+        report[@"accelerator_open_result"] = @(result);
+        if (!result) {
+            // The matching kernel's selector-0 handler reads no arguments and
+            // unconditionally returns Unsupported. This checks that capability.
+            report[@"accelerator_capture_entry_result"] = @(IOConnectCallStructMethod(connection, 0, NULL, 0, NULL, NULL));
+            result = IOServiceClose(connection);
+            if (result) { fprintf(stderr, "Accelerator inspection close: %d\n", result); return 1; }
+        }
     }
     NSData *json = [NSJSONSerialization dataWithJSONObject:report options:0 error:&error];
     if (!json) { fprintf(stderr, "API report: %s\n", error.description.UTF8String); return 1; }
