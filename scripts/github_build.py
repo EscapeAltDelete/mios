@@ -6,7 +6,6 @@ from pathlib import Path
 import subprocess
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import zipfile
 
@@ -35,10 +34,9 @@ if api('user')['login'].casefold() != 'escapealtdelete':
     raise SystemExit('Stored credential does not belong to EscapeAltDelete.')
 repo = 'repos/EscapeAltDelete/mios/'
 sha = subprocess.check_output(['git','-C',str(base/'repo'),'rev-parse','HEAD'],text=True).strip()
-branch = subprocess.check_output(['git','-C',str(base/'repo'),'symbolic-ref','--short','HEAD'],text=True).strip()
-if api(repo+'commits/'+urllib.parse.quote(branch, safe=''))['sha'] != sha:
+if api(repo+'commits/main')['sha'] != sha:
     raise SystemExit('Push the current commit before building.')
-api(repo+'actions/workflows/native-probe.yml/dispatches',{'ref':branch})
+api(repo+'actions/workflows/native-probe.yml/dispatches',{'ref':'main'})
 run = None
 deadline = time.monotonic()+360
 while time.monotonic()<deadline:
@@ -58,7 +56,6 @@ try:
         time.sleep(3)
         run=api(repo+'actions/runs/'+run_id)
     if run['status']!='completed':
-        api(repo+'actions/runs/'+run_id+'/cancel',method='POST')
         raise SystemExit('Build exceeded six minutes.')
     if run['conclusion']!='success':
         logs=api(repo+'actions/runs/'+run_id+'/logs',binary=True)
@@ -74,6 +71,17 @@ try:
         'sha256':hashlib.sha256(executable).hexdigest(),'conclusion':run['conclusion']},indent=2))
     print('CI-built probe saved on host:',run_id,flush=True)
 finally:
+    if run['status']!='completed':
+        run=api(repo+'actions/runs/'+run_id)
+        if run['status']!='completed':
+            api(repo+'actions/runs/'+run_id+'/cancel',method='POST')
+            for attempt in range(30):
+                time.sleep(1)
+                run=api(repo+'actions/runs/'+run_id)
+                if run['status']=='completed': break
     if run['status']=='completed':
         api(repo+'actions/runs/'+run_id,method='DELETE')
         print('GitHub build run, logs and artifacts deleted.',flush=True)
+    else:
+        (output/'cleanup-required.json').write_text(json.dumps({'run_id':run_id}))
+        raise SystemExit('GitHub cancellation is still pending; cleanup is required.')

@@ -13,6 +13,10 @@ python scripts/github_build.py
 python scripts/run_probe.py <build_id>
 python scripts/run_probe.py <build_id> --verify-lease
 python scripts/run_probe.py <build_id> --inspect-api
+python scripts/run_probe.py <build_id> --writeback
+python scripts/run_probe.py <build_id> --writeback --verify-copy
+python scripts/run_probe.py <build_id> --trace-status
+python scripts/run_probe.py <build_id> --trace-fences
 ```
 
 The build command downloads the CI executable and provenance to the host, then deletes the GitHub run, logs and artifacts. The device command verifies the executable's hash, signs it using the installed RootHide tools, executes it over authenticated SSH, streams its pixels and diagnostics to the host, and removes its temporary device files. The host requires Python, Paramiko, a stored EscapeAltDelete Git credential, and the already-enrolled dedicated SSH identity. `credentials/device.json` supplies `host` and `username`; credentials and device information belong exclusively on the host.
@@ -22,5 +26,11 @@ Each result directory contains native layout metadata, BGRA bytes, a SHA-256 dig
 `--verify-lease` reads pixels before and after display-buffer turnover while retaining the original surface right. It fails on changed held pixels or inconclusive turnover. Use an ordinary app transition during that test. A returned surface ID or a successful still-frame export alone is insufficient evidence of safe producer reuse or complete multi-plane display output.
 
 `--inspect-api` exports bounded code bytes from the process's loaded graphics entry points, display power state and displayed-layer metadata through the native framebuffer API. It does not invoke unverified accelerator operations. Inspection output remains on the host alongside the device diagnostics. Capture accepts `--layer 0`, `1`, `2` or `3` for explicit investigation of a display plane; it defaults to layer 0. It does not automatically select or combine planes, or establish that a particular plane contains the complete display.
+
+`--writeback` explicitly selects the native uncompressed display writeback investigation. It requests BGRA at native dimensions, imports each delivered IOSurface into Metal and copies the first frame into one owned shared buffer before completing the callback. Export starts after GPU completion and capture shutdown. The code performs no shader rendering, scaling or color conversion. Native orientation flags accompany the original pixel layout. The native system's internal composition and producer synchronization contract remain subjects of investigation.
+
+`--writeback --verify-copy` compares two reads within one GPU submission, then checks snapshot integrity after subsequent frames with advancing presentation timestamps. Hashing, the comparison buffer and property diagnostics are confined to this experiment. Matching reads alone do not prove producer completion or full-display atomicity. A test with insufficient frame production fails explicitly. A single requested source buffer makes surface-ID changes unsuitable as the sole frame-production check.
+
+`--trace-status` inspects the installed tracing facility. `--trace-fences` records three seconds of IOSurface fence events using the installed native trace utility and exports raw and decoded records to the host. A foreground tracing session prevents this experiment from starting. The temporary tracing executable alone receives the persona-management entitlement during local signing; capture does not require it. Temporary device trace files are removed with the probe.
 
 Technical references and source-use notes are in [docs/references.md](docs/references.md). Scope and implementation rules are in [AGENTS.md](AGENTS.md).

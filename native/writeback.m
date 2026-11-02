@@ -15,6 +15,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
 @interface FigScreenCaptureConfiguration : NSObject
 @property(nonatomic) CGSize size;
 @property(nonatomic) uint32_t pixelFormat;
+@property(nonatomic) int64_t imagePoolSize;
 @property(nonatomic, copy) NSString *clientName;
 @end
 
@@ -37,6 +38,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
     int32_t error;
     bool finished, verify;
     unsigned turnovers, frames;
+    CMTime presentationTime, lastTime;
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
 }
 @end
@@ -61,7 +63,11 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
                 error = kCMSampleBufferError_DataFailed;
                 fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
             } else if (finished) {
-                ++frames;
+                    CMTime timestamp = CMSampleBufferGetPresentationTimeStamp(frame);
+                    if (CMTIME_IS_NUMERIC(timestamp) && CMTimeCompare(timestamp, lastTime) > 0) {
+                        ++frames;
+                        lastTime = timestamp;
+                    }
                 uint32_t current = IOSurfaceGetID(surface);
                 if (current != lastID) ++turnovers;
                 lastID = current;
@@ -101,6 +107,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
                         copyTicks = mach_absolute_time() - begin;
                         surfaceID = lastID = IOSurfaceGetID(surface);
                         transformFlags = flags;
+                        presentationTime = lastTime = CMSampleBufferGetPresentationTimeStamp(frame);
                         if (verify && !error) {
                             bool equal = memcmp(pixels.contents, comparison.contents, length) == 0;
                             fprintf(stderr, "Writeback GPU reads_match=%d\n", equal);
@@ -145,6 +152,7 @@ int captureWriteback(bool verifyCopy) {
     FigScreenCaptureConfiguration *configuration = [configurationClass new];
     configuration.size = (CGSize){1620, 2160};
     configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+    configuration.imagePoolSize = 1;
     configuration.clientName = @"mios";
     MIOSFrameReceiver *receiver = [MIOSFrameReceiver new];
     FigScreenCaptureController *controller = [controllerClass screenCaptureControllerWithCaptureConfiguration:configuration];
@@ -165,9 +173,9 @@ int captureWriteback(bool verifyCopy) {
     receiver->finished = true;
     uint64_t acquired = mach_absolute_time();
     if (verifyCopy && receiver->pixels && !receiver->error) {
-        while (receiver->turnovers < 3 && !receiver->error && [receiver->condition waitUntilDate:deadline]) {}
-        if (receiver->turnovers < 3) {
-            fprintf(stderr, "Writeback turnover test inconclusive: frames=%u turnovers=%u last_surface=%u\n",
+        while (receiver->frames < 3 && !receiver->error && [receiver->condition waitUntilDate:deadline]) {}
+        if (receiver->frames < 3) {
+            fprintf(stderr, "Writeback frame production test inconclusive: frames=%u turnovers=%u last_surface=%u\n",
                 receiver->frames, receiver->turnovers, receiver->lastID);
             receiver->error = kCMSampleBufferError_DataFailed;
         }
@@ -183,7 +191,7 @@ int captureWriteback(bool verifyCopy) {
         unsigned char after[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(receiver->pixels.contents, (CC_LONG)(receiver->rowBytes * receiver->height), after);
         bool unchanged = memcmp(receiver->digest, after, sizeof after) == 0;
-        fprintf(stderr, "Writeback snapshot turnovers=%u pixels_unchanged=%d\n", receiver->turnovers, unchanged);
+        fprintf(stderr, "Writeback snapshot later_frames=%u turnovers=%u pixels_unchanged=%d\n", receiver->frames, receiver->turnovers, unchanged);
         if (!unchanged) return 1;
     }
     mach_timebase_info_data_t timebase;
@@ -193,11 +201,14 @@ int captureWriteback(bool verifyCopy) {
     int count = snprintf(header, sizeof header,
         "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
         "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
-        "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu,\"acquire_ns\":%llu,\"copy_ns\":%llu}\n",
+        "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu,\"acquire_ns\":%llu,\"copy_ns\":%llu,"
+        "\"presentation_time_value\":%lld,\"presentation_time_scale\":%d,\"presentation_time_flags\":%u,\"presentation_time_epoch\":%lld}\n",
         receiver->width, receiver->height, kCVPixelFormatType_32BGRA, receiver->surfaceID,
         (unsigned long long)receiver->transformFlags, length, receiver->rowBytes,
         (unsigned long long)((acquired - begin) * timebase.numer / timebase.denom),
-        (unsigned long long)(receiver->copyTicks * timebase.numer / timebase.denom));
+        (unsigned long long)(receiver->copyTicks * timebase.numer / timebase.denom),
+        (long long)receiver->presentationTime.value, receiver->presentationTime.timescale,
+        receiver->presentationTime.flags, (long long)receiver->presentationTime.epoch);
     if (count < 0 || (size_t)count >= sizeof header) {
         fprintf(stderr, "Writeback header serialization failed\n"); return 1;
     }
