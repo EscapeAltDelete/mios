@@ -102,7 +102,7 @@ USB::USB(HANDLE stop, std::function<void(const std::string &)> failure):cancella
         if (device.empty() || device.find_first_not_of(L"0123456789") != std::wstring::npos) throw std::runtime_error("Invalid USB device ID");
         SOCKET remote = mux();
         request(remote, "<key>MessageType</key><string>Connect</string><key>DeviceID</key><integer>" +
-            std::string(device.begin(), device.end()) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(22)) + "</integer>");
+            std::to_string(std::stoul(device)) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(22)) + "</integer>");
         if (message(remote)[L"Number"] != L"0") throw std::runtime_error("The USB device did not accept SSH");
         SOCKET listener = own(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -112,6 +112,12 @@ USB::USB(HANDLE stop, std::function<void(const std::string &)> failure):cancella
         port = ntohs(endpoint.sin_port);
         bridge = std::thread([this, listener, remote, failed = std::move(failure)] {
             try {
+                WSAEVENT ready = WSACreateEvent();
+                if (ready == WSA_INVALID_EVENT) throw std::runtime_error("Create USB accept event failed");
+                Handle accepted(ready);
+                socketCheck(WSAEventSelect(listener, ready, FD_ACCEPT | FD_CLOSE) == 0, "Watch USB bridge connection");
+                HANDLE waits[] = {ready, cancellation, finished.get()};
+                if (WaitForMultipleObjects(3, waits, FALSE, INFINITE) != WAIT_OBJECT_0) return;
                 SOCKET local = own(accept(listener, nullptr, nullptr));
                 auto relay = [](SOCKET from, SOCKET to) {
                     char bytes[65536]; int count;

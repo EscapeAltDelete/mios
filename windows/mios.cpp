@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <uxtheme.h>
 #include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <filesystem>
 #include <memory>
@@ -240,10 +241,10 @@ void App::stream(Preferences prefs) {
             std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.height}); });
             if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
             video.drain();
-            if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
-                throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
             auto offered = std::make_unique<std::vector<Mode>>(available);
             if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
+            if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
+                throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
             uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
             ssh.write(modeMessage, sizeof modeMessage);
             controller = std::thread([&, this] {

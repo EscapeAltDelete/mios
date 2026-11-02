@@ -90,8 +90,8 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     NSCondition *condition;
     dispatch_queue_t outputQueue;
     VTCompressionSessionRef session;
-    MIOSEncodeFrame *frames;
-    unsigned capacity, outputWidth, outputHeight, inFlight, peakInFlight, limit, bitrate, expectedFPS;
+    MIOSEncodeFrame frames[2];
+    unsigned outputWidth, outputHeight, inFlight, bitrate, expectedFPS;
     uint64_t submitted, completed, acknowledged, skipped, sequenceBase;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
@@ -121,11 +121,10 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 }
 - (void)dealloc {
     if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
-    if (frames) for (unsigned i = 0; i < capacity; ++i) {
+    for (unsigned i = 0; i < 2; ++i) {
         if (frames[i].source) CFRelease(frames[i].source);
         if (frames[i].encoded) CFRelease(frames[i].encoded);
     }
-    free(frames);
 }
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)sample transformFlags:(uint64_t)flags {
     (void)controller;
@@ -143,19 +142,18 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             fprintf(stderr, "Unexpected encoder source: cv=0x%08x surface=0x%08x\n", image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0);
             [condition signal]; [condition unlock]; return;
         }
-        if (inFlight == limit || submitting) { ++skipped; [condition unlock]; return; }
+        if (inFlight == 2 || submitting) { ++skipped; [condition unlock]; return; }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;
-        if (submitted && timestamp <= frames[(submitted - 1) % capacity].wire.presentation_ns) {
+        if (submitted && timestamp <= frames[(submitted - 1) % 2].wire.presentation_ns) {
             error = kCMSampleBufferError_InvalidMediaFormat;
             [condition signal]; [condition unlock]; return;
         }
-        MIOSEncodeFrame *frame = &frames[submitted++ % capacity];
+        MIOSEncodeFrame *frame = &frames[submitted++ % 2];
         *frame = (MIOSEncodeFrame){0};
         frame->source = (CMSampleBufferRef)CFRetain(sample);
         frame->wire = (MIOSWireFrame){.magic=MIOS_FRAME_MAGIC, .sequence=sequenceBase + submitted - 1, .presentation_ns=timestamp,
             .arrival_ns=arrival, .codec=codec, .width=(uint16_t)outputWidth, .height=(uint16_t)outputHeight, .transform_flags=flags};
         ++inFlight;
-        peakInFlight = MAX(peakInFlight, inFlight);
         submitting = true;
         [condition unlock];
         OSStatus colorStatus = noErr;
@@ -204,8 +202,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)drainOutput {
     for (;;) {
         [condition lock];
-        if (error || completed == submitted || !frames[completed % capacity].encoded) { [condition unlock]; return; }
-        MIOSEncodeFrame *frame = &frames[completed % capacity];
+        if (error || completed == submitted || !frames[completed % 2].encoded) { [condition unlock]; return; }
+        MIOSEncodeFrame *frame = &frames[completed % 2];
         CMSampleBufferRef sample = frame->encoded;
         frame->encoded = NULL;
         [condition unlock];
@@ -245,7 +243,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)applyBitrate:(unsigned)value {
     if (error) return;
     if (stopping) {
-        if (settings && settings->reconfigure) settings->bitrate = value;
+        if (settings->reconfigure) settings->bitrate = value;
         else error = EPROTO;
         return;
     }
@@ -263,13 +261,13 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         [condition broadcast];
         if (changed) return;
     }
-    if (settings) settings->bitrate = bitrate;
+    settings->bitrate = bitrate;
     unsigned applied = bitrate;
     dispatch_async(outputQueue, ^{ fprintf(stderr, "MIOS_BITRATE {\"bitrate\":%u}\n", applied); });
 }
 - (void)applyMode:(MIOSWireMode)mode {
     if (error) return;
-    if (!settings || (stopping && !settings->reconfigure) ||
+    if ((stopping && !settings->reconfigure) ||
         (mode.codec != kCMVideoCodecType_H264 && mode.codec != kCMVideoCodecType_HEVC) ||
         mode.height < 64 || mode.height > 2160 || mode.height % 8 || (mode.fps != 30 && mode.fps != 60) ||
         mode.bitrate < 100000 || mode.bitrate > 200000000) { error = EPROTO; return; }
@@ -293,8 +291,6 @@ int captureSession(MIOSCaptureSettings *settings) {
     unsigned height = settings->height, fps = settings->fps, bitrate = settings->bitrate;
     bool hevc = settings->hevc, lowLatency = !hevc;
     MIOSVideoEncoder *receiver = [MIOSVideoEncoder new];
-    receiver->capacity = 2;
-    receiver->limit = 2;
     receiver->bitrate = bitrate;
     receiver->expectedFPS = fps;
     receiver->settings = settings;
@@ -303,8 +299,6 @@ int captureSession(MIOSCaptureSettings *settings) {
     receiver->outputHeight = height;
     receiver->codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     receiver->sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    receiver->frames = calloc(receiver->capacity, sizeof(MIOSEncodeFrame));
-    if (!receiver->frames) { fprintf(stderr, "Encoder frame allocation failed\n"); return 1; }
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (!requireHardware || !usingHardware) { fprintf(stderr, "Required native hardware encoder controls absent\n"); return 1; }
@@ -401,11 +395,11 @@ int captureSession(MIOSCaptureSettings *settings) {
                         });
                     }
                     else if (sequence == MIOS_CONSUMER_BITRATE) pending = MIOSReadBitrate;
-                    else if (sequence == MIOS_CONSUMER_MODE && settings) pending = MIOSReadMode;
+                    else if (sequence == MIOS_CONSUMER_MODE) pending = MIOSReadMode;
                     else if (sequence == MIOS_CONSUMER_CLOCK) pending = MIOSReadClock;
                     else if (sequence == MIOS_CONSUMER_STOP) {
                         receiver->stopping = true;
-                        if (settings) settings->reconfigure = false;
+                        settings->reconfigure = false;
                     }
                     else if (sequence == MIOS_CONSUMER_RESOURCES && !receiver->error) receiver->error = [receiver reportResources];
                     else if (sequence < receiver->sequenceBase || sequence - receiver->sequenceBase != receiver->acknowledged ||
@@ -445,7 +439,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         }
         dispatch_resume(input);
     }
-    if (settings) fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
+    fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
         (unsigned long long)receiver->sequenceBase, receiver->codec, receiver->outputWidth, height, fps, bitrate);
     [controller startCapture];
     [receiver->condition lock];
@@ -458,7 +452,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (status) cancelOutput();
     dispatch_sync(receiver->outputQueue, ^{});
     [receiver->condition lock];
-    bool changing = !status && !receiver->error && settings && settings->reconfigure;
+    bool changing = !status && !receiver->error && settings->reconfigure;
     [receiver->condition unlock];
     if (changing) {
         MIOSWireFrame boundary = {.magic=MIOS_BOUNDARY_MAGIC, .sequence=receiver->sequenceBase + receiver->submitted};
@@ -471,7 +465,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         }
     }
     [receiver->condition lock];
-    while (!status && !receiver->error && settings && settings->reconfigure && receiver->acknowledged < receiver->submitted)
+    while (!status && !receiver->error && settings->reconfigure && receiver->acknowledged < receiver->submitted)
         [receiver->condition wait];
     [receiver->condition unlock];
     if (input) {
@@ -479,7 +473,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         if (inactivity) dispatch_source_cancel(inactivity);
         dispatch_group_wait(inputClosed, DISPATCH_TIME_FOREVER);
     }
-    if (settings) settings->sequence = receiver->sequenceBase + receiver->submitted;
+    settings->sequence = receiver->sequenceBase + receiver->submitted;
     if (status || receiver->error) {
         fprintf(stderr, "Encoder run failed: %d completed=%llu submitted=%llu acknowledged=%llu inflight=%u skipped=%llu\n",
             status ? status : receiver->error, (unsigned long long)receiver->completed, (unsigned long long)receiver->submitted,
