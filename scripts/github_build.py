@@ -66,9 +66,11 @@ try:
     archive=api(repo+'actions/artifacts/'+str(artifact['id'])+'/zip',binary=True)
     with zipfile.ZipFile(io.BytesIO(archive)) as package:
         executable=package.read('probe')
+        consumer=package.read('consumer.metallib')
     (output/'probe').write_bytes(executable)
+    (output/'consumer.metallib').write_bytes(consumer)
     (output/'build.json').write_text(json.dumps({'commit':sha,'run_id':run_id,
-        'sha256':hashlib.sha256(executable).hexdigest(),'conclusion':run['conclusion']},indent=2))
+        'sha256':hashlib.sha256(executable).hexdigest(),'consumer_sha256':hashlib.sha256(consumer).hexdigest(),'conclusion':run['conclusion']},indent=2))
     print('CI-built probe saved on host:',run_id,flush=True)
 finally:
     if run['status']!='completed':

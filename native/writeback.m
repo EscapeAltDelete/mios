@@ -12,6 +12,7 @@ extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 extern CFDictionaryRef IOSurfaceCopyAllValues(IOSurfaceRef);
 extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t, uint64_t *);
+extern bool consumeSurface(id<MTLCommandQueue>, id<MTLTexture>, id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, uint64_t *);
 
 // Signatures inspected on the target. No encoder or movie writer is created.
 @interface FigScreenCaptureConfiguration : NSObject
@@ -47,6 +48,8 @@ typedef struct {
     id<MTLBuffer> pixels;
     id<MTLBuffer> comparison;
     MTLTextureDescriptor *descriptor;
+    id<MTLComputePipelineState> consumer;
+    id<MTLBuffer> rowHashes;
     size_t width, height, rowBytes;
     uint32_t surfaceID, lastID;
     uint64_t transformFlags, arrivalTicks, copyTicks, gpuNanoseconds;
@@ -114,16 +117,19 @@ typedef struct {
                     fprintf(stderr, "Invalid writeback layout or presentation timestamp: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
                 } else {
                     id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
-                    if (!texture || !pixels || (verify && !comparison)) {
+                    if (!texture) {
                         error = kCMSampleBufferError_AllocationFailed;
                     } else {
                         uint64_t begin = mach_absolute_time();
-                        if (!readPixels(queue, texture, pixels, comparison, width, height, &gpuNanoseconds)) error = kCMSampleBufferError_DataFailed;
+                        bool valid = consumer ? consumeSurface(queue, texture, consumer, rowHashes, pixels, &gpuNanoseconds) :
+                            readPixels(queue, texture, pixels, comparison, width, height, &gpuNanoseconds);
+                        if (!valid) error = kCMSampleBufferError_DataFailed;
                         copyTicks = mach_absolute_time() - begin;
                         surfaceID = lastID = IOSurfaceGetID(surface);
                         transformFlags = flags;
                         presentationTime = lastTime = CMSampleBufferGetPresentationTimeStamp(frame);
-                        if (verify && !error) {
+                        if (consumer && !error) CC_SHA256(rowHashes.contents, (CC_LONG)(height * sizeof(uint32_t)), digest);
+                        if (verify && !consumer && !error) {
                             bool equal = memcmp(pixels.contents, comparison.contents, length) == 0;
                             if (!equal || !timings) fprintf(stderr, "Writeback GPU reads_match=%d\n", equal);
                             if (!equal) error = kCMSampleBufferError_DataFailed;
@@ -138,7 +144,7 @@ typedef struct {
                                 timing->timestamp = presentationTime;
                                 timing->surface = surfaceID;
                                 timing->flags = flags;
-                                if (verify) memcpy(timing->digest, digest, sizeof digest);
+                                if (verify || consumer) memcpy(timing->digest, digest, sizeof digest);
                                 if (captured % 60 == 0) {
                                     task_vm_info_data_t memory;
                                     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -180,7 +186,7 @@ typedef struct {
 }
 @end
 
-int captureWriteback(bool verifyCopy, unsigned frameCount) {
+int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerPath) {
     uint64_t begin = mach_absolute_time();
     struct rusage usageBefore;
     if (getrusage(RUSAGE_SELF, &usageBefore)) { perror("Capture CPU accounting"); return 1; }
@@ -217,10 +223,20 @@ int captureWriteback(bool verifyCopy, unsigned frameCount) {
         MTLPixelFormatBGRA8Unorm width:1620 height:2160 mipmapped:NO];
     receiver->descriptor.storageMode = MTLStorageModeShared;
     receiver->descriptor.usage = MTLTextureUsageShaderRead;
-    receiver->pixels = [receiver->device newBufferWithLength:1620 * 2160 * 4 options:MTLResourceStorageModeShared];
-    if (verifyCopy) receiver->comparison = [receiver->device newBufferWithLength:1620 * 2160 * 4 options:MTLResourceStorageModeShared];
-    if (!receiver->descriptor || !receiver->pixels || (verifyCopy && !receiver->comparison)) {
+    if (!consumerPath || verifyCopy) receiver->pixels = [receiver->device newBufferWithLength:1620 * 2160 * 4 options:MTLResourceStorageModeShared];
+    if (verifyCopy && !consumerPath) receiver->comparison = [receiver->device newBufferWithLength:1620 * 2160 * 4 options:MTLResourceStorageModeShared];
+    if (!receiver->descriptor || ((!consumerPath || verifyCopy) && !receiver->pixels) || (verifyCopy && !consumerPath && !receiver->comparison)) {
         fprintf(stderr, "Native writeback pixel allocation failed\n"); return 1;
+    }
+    if (consumerPath) {
+        NSError *libraryError = nil;
+        id<MTLLibrary> library = [receiver->device newLibraryWithURL:[NSURL fileURLWithPath:@(consumerPath)] error:&libraryError];
+        id<MTLFunction> function = [library newFunctionWithName:@"readSurface"];
+        if (function) receiver->consumer = [receiver->device newComputePipelineStateWithFunction:function error:&libraryError];
+        receiver->rowHashes = [receiver->device newBufferWithLength:2160 * sizeof(uint32_t) * (verifyCopy ? 2 : 1) options:MTLResourceStorageModeShared];
+        if (!receiver->consumer || !receiver->rowHashes) {
+            fprintf(stderr, "CI-built GPU consumer initialization failed: %s\n", libraryError.description.UTF8String); return 1;
+        }
     }
     controller.delegate = receiver;
     uint64_t started = mach_absolute_time();
@@ -252,7 +268,7 @@ int captureWriteback(bool verifyCopy, unsigned frameCount) {
     if (error || !receiver->captured) {
         fprintf(stderr, "Native writeback failed or timed out: %d\n", error); return 1;
     }
-    if (verifyCopy) {
+    if (verifyCopy && !consumerPath) {
         unsigned char after[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(receiver->pixels.contents, (CC_LONG)(receiver->rowBytes * receiver->height), after);
         bool unchanged = memcmp(receiver->digest, after, sizeof after) == 0;
@@ -263,7 +279,11 @@ int captureWriteback(bool verifyCopy, unsigned frameCount) {
     mach_timebase_info(&timebase);
     size_t length = receiver->rowBytes * receiver->height;
     char header[1024];
-    int count = snprintf(header, sizeof header,
+    int count;
+    if (consumerPath) count = snprintf(header, sizeof header,
+        "{\"schema\":1,\"source\":\"native_writeback_gpu_consumer\",\"width\":%zu,\"height\":%zu,\"pixel_format\":%u,\"frames\":%u,\"verification_reference_blits\":%u,\"pixel_export\":false}\n",
+        receiver->width, receiver->height, kCVPixelFormatType_32BGRA, receiver->captured, verifyCopy ? receiver->captured : 0);
+    else count = snprintf(header, sizeof header,
         "{\"schema\":2,\"source\":\"native_writeback\",\"width\":%zu,\"height\":%zu,"
         "\"source_pixel_format\":%u,\"surface_id\":%u,\"transform_flags\":%llu,"
         "\"bgra_bytes\":%zu,\"bgra_bytes_per_row\":%zu,\"acquire_ns\":%llu,\"copy_ns\":%llu,"
@@ -283,20 +303,20 @@ int captureWriteback(bool verifyCopy, unsigned frameCount) {
         fprintf(stderr, "Writeback header serialization failed\n"); return 1;
     }
     int exportError = writeAll(header, (size_t)count);
-    if (!exportError) exportError = writeAll(receiver->pixels.contents, length);
+    if (!exportError && !consumerPath) exportError = writeAll(receiver->pixels.contents, length);
     if (exportError) { fprintf(stderr, "Writeback export: %s\n", strerror(exportError)); return 1; }
     if (receiver->timings) {
-        fprintf(stderr, "MIOS_CAPTURE {\"frames\":%u,\"elapsed_ns\":%llu,\"measurement_ns\":%llu,\"user_cpu_us\":%lld,\"system_cpu_us\":%lld,\"diagnostic\":%s}\n",
+        fprintf(stderr, "MIOS_CAPTURE {\"frames\":%u,\"elapsed_ns\":%llu,\"measurement_ns\":%llu,\"user_cpu_us\":%lld,\"system_cpu_us\":%lld,\"diagnostic\":%s,\"consumer\":\"%s\"}\n",
             receiver->captured, (unsigned long long)((stopped - started) * timebase.numer / timebase.denom),
             (unsigned long long)((stopped - begin) * timebase.numer / timebase.denom),
             (long long)(usageAfter.ru_utime.tv_sec - usageBefore.ru_utime.tv_sec) * 1000000 + usageAfter.ru_utime.tv_usec - usageBefore.ru_utime.tv_usec,
             (long long)(usageAfter.ru_stime.tv_sec - usageBefore.ru_stime.tv_sec) * 1000000 + usageAfter.ru_stime.tv_usec - usageBefore.ru_stime.tv_usec,
-            verifyCopy ? "true" : "false");
+            verifyCopy ? "true" : "false", consumerPath ? "direct_gpu" : "owned_copy");
         for (unsigned i = 0; i < receiver->captured; ++i) {
             MIOSFrameTiming *timing = &receiver->timings[i];
             char hash[CC_SHA256_DIGEST_LENGTH * 2 + 1] = {0};
-            if (verifyCopy) for (unsigned j = 0; j < sizeof timing->digest; ++j) snprintf(hash + j * 2, 3, "%02x", timing->digest[j]);
-            fprintf(stderr, "MIOS_FRAME {\"index\":%u,\"arrival_ns\":%llu,\"copy_ns\":%llu,\"gpu_ns\":%llu,\"callback_ns\":%llu,\"footprint\":%llu,\"pts_value\":%lld,\"pts_scale\":%d,\"pts_epoch\":%lld,\"surface_id\":%u,\"transform_flags\":%llu,\"sha256\":\"%s\"}\n",
+            if (verifyCopy || consumerPath) for (unsigned j = 0; j < sizeof timing->digest; ++j) snprintf(hash + j * 2, 3, "%02x", timing->digest[j]);
+            fprintf(stderr, "MIOS_FRAME {\"index\":%u,\"arrival_ns\":%llu,\"submission_wait_ns\":%llu,\"gpu_ns\":%llu,\"callback_ns\":%llu,\"footprint\":%llu,\"pts_value\":%lld,\"pts_scale\":%d,\"pts_epoch\":%lld,\"surface_id\":%u,\"transform_flags\":%llu,\"sha256\":\"%s\"}\n",
                 i, (unsigned long long)((timing->arrival - started) * timebase.numer / timebase.denom),
                 (unsigned long long)(timing->copy * timebase.numer / timebase.denom), (unsigned long long)timing->gpu,
                 (unsigned long long)(timing->callback * timebase.numer / timebase.denom), (unsigned long long)timing->footprint,
