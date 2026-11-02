@@ -35,7 +35,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
     uint64_t transformFlags, copyTicks;
     int32_t error;
     bool finished, verify;
-    unsigned turnovers;
+    unsigned turnovers, frames;
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
 }
 @end
@@ -51,6 +51,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
 }
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)frame transformFlags:(uint64_t)flags {
     (void)controller;
+    @autoreleasepool {
     [condition lock];
     if (!finished || verify) {
         CVPixelBufferRef image = frame ? CMSampleBufferGetImageBuffer(frame) : NULL;
@@ -59,6 +60,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
             error = kCMSampleBufferError_DataFailed;
             fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
         } else if (finished) {
+            ++frames;
             uint32_t current = IOSurfaceGetID(surface);
             if (current != lastID) ++turnovers;
             lastID = current;
@@ -102,6 +104,7 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
         [condition signal];
     }
     [condition unlock];
+    }
 }
 - (void)screenCaptureController:(id)controller didFailWithStatus:(int32_t)status {
     (void)controller;
@@ -153,7 +156,11 @@ int captureWriteback(bool verifyCopy) {
     uint64_t acquired = mach_absolute_time();
     if (verifyCopy && receiver->pixels && !receiver->error) {
         while (receiver->turnovers < 3 && !receiver->error && [receiver->condition waitUntilDate:deadline]) {}
-        if (receiver->turnovers < 3) receiver->error = kCMSampleBufferError_DataFailed;
+        if (receiver->turnovers < 3) {
+            fprintf(stderr, "Writeback turnover test inconclusive: frames=%u turnovers=%u last_surface=%u\n",
+                receiver->frames, receiver->turnovers, receiver->lastID);
+            receiver->error = kCMSampleBufferError_DataFailed;
+        }
     }
     int32_t error = receiver->error;
     [receiver->condition unlock];
