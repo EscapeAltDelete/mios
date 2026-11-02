@@ -57,7 +57,7 @@ static std::map<std::wstring, std::wstring> message(SOCKET socket) {
             element.assign(text, length);
         } else if (type == XmlNodeType_Text) {
             if (FAILED(reader->GetValue(&text, &length))) throw std::runtime_error("Invalid USB property value");
-            if (element == L"key") key.assign(text, length);
+            if (element == L"key") { key.assign(text, length); values[key].clear(); }
             else if ((element == L"string" || element == L"integer") && !key.empty()) { values[key].append(text, length); }
         }
     }
@@ -103,7 +103,8 @@ USB::USB(HANDLE stop, std::function<void(const std::string &)> failure):cancella
         SOCKET remote = mux();
         request(remote, "<key>MessageType</key><string>Connect</string><key>DeviceID</key><integer>" +
             std::to_string(std::stoul(device)) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(22)) + "</integer>");
-        if (message(remote)[L"Number"] != L"0") throw std::runtime_error("The USB device did not accept SSH");
+        auto result = message(remote)[L"Number"];
+        if (result != L"0") throw std::runtime_error("The USB device rejected SSH: mux status " + std::to_string(std::stoul(result)));
         SOCKET listener = own(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socketCheck(bind(listener, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0 && listen(listener, 1) == 0, "Open local USB bridge");

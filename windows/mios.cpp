@@ -176,7 +176,7 @@ struct App {
     void layout();
     void layoutSettings();
     void showSettings();
-    void fillModes();
+    void fillModes(bool preserveSelection = false);
     void apply();
     void connect();
     void stream(Preferences);
@@ -314,8 +314,9 @@ void App::stream(Preferences prefs) {
                 uint64_t now = clockNS(), elapsed = now - intervalStart;
                 if (elapsed >= 1000000000) {
                     wchar_t stats[256];
-                    swprintf_s(stats, L"%s  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  GPU consumption %.1f ms",
-                        prefs.usb ? L"USB" : L"LAN", (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
+                    swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  GPU consumption %.1f ms",
+                        prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC", frame.height, frame.width,
+                        (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                         encodeNS / (frames * 1e6), gpuNS / (frames * 1e6));
                     post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = gpuNS = 0;
                 }
@@ -376,17 +377,28 @@ static LPARAM selected(HWND field) {
     return SendMessageW(field, CB_GETITEMDATA, static_cast<WPARAM>(index), 0);
 }
 
-void App::fillModes() {
+void App::fillModes(bool preserveSelection) {
     if (!settings) return;
+    LPARAM current[] = {preferences.mode.codec, preferences.mode.height, preferences.mode.fps, preferences.mode.bitrate};
+    if (preserveSelection) for (int i = 0; i < 4; ++i) {
+        LRESULT index = SendMessageW(field(CodecField + i), CB_GETCURSEL, 0, 0);
+        current[i] = index == CB_ERR ? -1 : SendMessageW(field(CodecField + i), CB_GETITEMDATA, static_cast<WPARAM>(index), 0);
+    }
     for (int id : {CodecField, SizeField, FPSField, BitrateField}) SendMessageW(field(id), CB_RESETCONTENT, 0, 0);
     std::set<uint32_t> codecs; std::set<unsigned> sizes, rates, bitrates;
-    for (const auto &mode : modes) { codecs.insert(mode.codec); sizes.insert(mode.height); rates.insert(mode.fps); bitrates.insert(mode.bitrate); }
+    for (const auto &mode : modes) {
+        codecs.insert(mode.codec);
+        if (mode.codec != current[0]) continue;
+        sizes.insert(mode.height);
+        if (mode.height != current[1]) continue;
+        rates.insert(mode.fps);
+        if (mode.fps == current[2]) bitrates.insert(mode.bitrate);
+    }
     for (auto codec : codecs) addChoice(field(CodecField), codec == 0x61766331 ? L"H.264" : L"HEVC", codec);
     for (auto height : sizes) addChoice(field(SizeField), std::to_wstring(height) + L" × " + std::to_wstring(height * 3 / 4) + (height == 2160 ? L" (native)" : L""), height);
     for (auto fps : rates) addChoice(field(FPSField), std::to_wstring(fps) + L" fps", fps);
     for (auto bitrate : bitrates) addChoice(field(BitrateField), std::to_wstring(bitrate / 1000000) + L" Mbps", bitrate);
-    selectChoice(field(CodecField), preferences.mode.codec); selectChoice(field(SizeField), preferences.mode.height);
-    selectChoice(field(FPSField), preferences.mode.fps); selectChoice(field(BitrateField), preferences.mode.bitrate);
+    for (int i = 0; i < 4; ++i) selectChoice(field(CodecField + i), current[i]);
     for (int id : {CodecField, SizeField, FPSField, BitrateField}) EnableWindow(field(id), !modes.empty());
 }
 
@@ -495,6 +507,7 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
         }
         if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
         if (message == WM_COMMAND) {
+            if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) >= CodecField && LOWORD(w) <= FPSField) { app->fillModes(true); return 0; }
             if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
             if (LOWORD(w) == KeyBrowse || LOWORD(w) == TrustBrowse) {
                 wchar_t path[32768]{};
@@ -564,6 +577,11 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
     if (!app) return DefWindowProcW(window, message, w, l);
     try {
         switch (message) {
+        case WM_GETMINMAXINFO: {
+            auto limits = reinterpret_cast<MINMAXINFO *>(l);
+            limits->ptMinTrackSize = {MulDiv(600, static_cast<int>(GetDpiForWindow(window)), 96), MulDiv(400, static_cast<int>(GetDpiForWindow(window)), 96)};
+            return 0;
+        }
         case WM_COMMAND:
             switch (LOWORD(w)) {
             case ConnectButton: if (app->running) app->stop(); else app->connect(); break;
