@@ -7,3 +7,8 @@ __pycache__/
 credentials/
 results/
 artifacts/
+research/
+runner/
+build/
+INVESTIGATION.md
+github-purge-request.md
