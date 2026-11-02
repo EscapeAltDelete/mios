@@ -1,0 +1,25 @@
+#pragma once
+#include <stdint.h>
+
+#define MIOS_FRAME_MAGIC UINT32_C(0x3130494d)
+#define MIOS_MAX_ACCESS_UNIT (64u * 1024u * 1024u)
+
+// Version 1 wire fields are little-endian. Payload is one Annex B access unit.
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic, bytes;
+    uint64_t sequence;
+    int64_t presentation_ns;
+    uint64_t arrival_ns, encode_start_ns, encode_end_ns;
+    uint32_t codec;
+    uint16_t width, height;
+    uint64_t transform_flags;
+    uint32_t keyframe;
+} MIOSWireFrame;
+#pragma pack(pop)
+
+#ifdef __cplusplus
+static_assert(sizeof(MIOSWireFrame) == 68);
+#else
+_Static_assert(sizeof(MIOSWireFrame) == 68, "Unexpected wire layout");
+#endif

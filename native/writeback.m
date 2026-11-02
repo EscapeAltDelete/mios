@@ -6,6 +6,7 @@
 #import <mach/mach_time.h>
 #import <mach/mach.h>
 #import <sys/resource.h>
+#import "display.h"
 
 extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
@@ -13,24 +14,6 @@ extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 extern CFDictionaryRef IOSurfaceCopyAllValues(IOSurfaceRef);
 extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t, uint64_t *);
 extern bool consumeSurface(id<MTLCommandQueue>, id<MTLTexture>, id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, id<MTLSharedEvent>, unsigned, uint64_t *);
-
-// Signatures inspected on the target. No encoder or movie writer is created.
-@interface FigScreenCaptureConfiguration : NSObject
-@property(nonatomic) CGSize size;
-@property(nonatomic) uint32_t pixelFormat;
-@property(nonatomic) int64_t imagePoolSize;
-@property(nonatomic) BOOL includePrivateContent;
-@property(nonatomic) CMTime minFrameInterval;
-@property(nonatomic, copy) NSString *clientName;
-- (CFDictionaryRef)getFVDOptions;
-@end
-
-@interface FigScreenCaptureController : NSObject
-+ (instancetype)screenCaptureControllerWithCaptureConfiguration:(FigScreenCaptureConfiguration *)configuration;
-@property(nonatomic, weak) id delegate;
-- (void)startCapture;
-- (void)stopCapture;
-@end
 
 typedef struct {
     uint64_t arrival, copy, gpu, callback, footprint;

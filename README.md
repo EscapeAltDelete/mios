@@ -2,6 +2,8 @@
 
 Native IOSurface capture investigation. The current executable is a research probe, not a claim of a production-safe compositor capture component. Its lifetime test distinguishes a retained allocation from an immutable completed frame.
 
+The current development objective is the complete mios 0.1 mirroring application. Encoding and Windows runtime components are being validated against actual hardware before application integration and release. No complete application or v0.1 release is claimed by these probes.
+
 The probe opens the target display's IOKit service and requests the displayed layer's IOSurface Mach right. It imports that existing surface into Metal and performs a lossless BGRA readback for host export. Acquisition, producer reuse, GPU completion and host export are separate concerns. No compositor render is requested by this path.
 
 Builds run in GitHub Actions using the pinned workflow and Xcode toolchain. Device inspection and tests run directly from the local host. All development files and results reside under `~/Downloads/mios`; device connection details and SSH keys reside in its protected `credentials` directory. GitHub operations use EscapeAltDelete, and commits use `escapealtdelete` with its GitHub noreply address.
@@ -21,6 +23,9 @@ python scripts/run_probe.py <build_id> --writeback --frames 120 --gpu-consumer
 python scripts/run_probe.py <build_id> --writeback --frames 30 --gpu-consumer --verify-copy
 python scripts/run_probe.py <build_id> --writeback --frames 12 --gpu-consumer --verify-copy --gpu-delay-ms 50
 python scripts/run_probe.py <build_id> --inspect-encoder
+python scripts/run_probe.py <build_id> --encode-test 120
+python scripts/run_probe.py <build_id> --encode-test 120 --copy-input
+python scripts/run_probe.py <build_id> --encode-test 120 --codec hevc --output-height 1080 --fps 30 --bitrate 20000000
 python scripts/run_probe.py <build_id> --trace-status
 python scripts/run_probe.py <build_id> --trace-fences
 ```
