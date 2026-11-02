@@ -92,7 +92,7 @@ int inspectAPIs(void) {
             }
             id config = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
             if (!config) { fprintf(stderr, "Capture configuration allocation failed\n"); dlclose(handle); return 1; }
-            ((void (*)(id, SEL, CGSize))objc_msgSend)(config, sel_registerName("setSize:"), CGSizeMake(1620, 2160));
+            ((void (*)(id, SEL, CGSize))objc_msgSend)(config, sel_registerName("setSize:"), (CGSize){1620, 2160});
             ((void (*)(id, SEL, uint32_t))objc_msgSend)(config, sel_registerName("setPixelFormat:"), 0x42475241);
             CFDictionaryRef options = ((CFDictionaryRef (*)(id, SEL))objc_msgSend)(config, sel_registerName("getFVDOptions"));
             library[@"capture_configuration"] = [(__bridge NSDictionary *)options description];
