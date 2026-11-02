@@ -1,0 +1,9 @@
+*.raw
+*.log
+*.dmp
+*.png
+*.zip
+__pycache__/
+credentials/
+results/
+artifacts/
