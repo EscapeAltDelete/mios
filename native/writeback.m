@@ -53,67 +53,67 @@ extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MT
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)frame transformFlags:(uint64_t)flags {
     (void)controller;
     @autoreleasepool {
-    [condition lock];
-    if (!finished || verify) {
-        CVPixelBufferRef image = frame ? CMSampleBufferGetImageBuffer(frame) : NULL;
-        IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
-        if (!surface || !CMSampleBufferDataIsReady(frame)) {
-            error = kCMSampleBufferError_DataFailed;
-            fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
-        } else if (finished) {
-            ++frames;
-            uint32_t current = IOSurfaceGetID(surface);
-            if (current != lastID) ++turnovers;
-            lastID = current;
-        } else {
-            if (verify) {
-                CFDictionaryRef properties = IOSurfaceCopyAllValues(surface);
-                CFDictionaryRef attachments = CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate);
-                fprintf(stderr, "Writeback surface properties: %s\nWriteback color attachments: %s\n",
-                    properties ? [(__bridge NSDictionary *)properties description].UTF8String : "none",
-                    attachments ? [(__bridge NSDictionary *)attachments description].UTF8String : "none");
-                if (properties) CFRelease(properties);
-                if (attachments) CFRelease(attachments);
-            }
-            width = CVPixelBufferGetWidth(image);
-            height = CVPixelBufferGetHeight(image);
-            rowBytes = width * 4;
-            uint32_t format = CVPixelBufferGetPixelFormatType(image);
-            size_t length = rowBytes * height;
-            if (width != 1620 || height != 2160 || format != kCVPixelFormatType_32BGRA ||
-                IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA || CVPixelBufferIsPlanar(image) ||
-                CVPixelBufferGetBytesPerRow(image) < rowBytes || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length) {
-                error = kCMSampleBufferError_InvalidMediaFormat;
-                fprintf(stderr, "Unexpected writeback layout: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
+        [condition lock];
+        if (!finished || verify) {
+            CVPixelBufferRef image = frame ? CMSampleBufferGetImageBuffer(frame) : NULL;
+            IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
+            if (!surface || !CMSampleBufferDataIsReady(frame)) {
+                error = kCMSampleBufferError_DataFailed;
+                fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
+            } else if (finished) {
+                ++frames;
+                uint32_t current = IOSurfaceGetID(surface);
+                if (current != lastID) ++turnovers;
+                lastID = current;
             } else {
-                MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
-                    MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
-                descriptor.storageMode = MTLStorageModeShared;
-                descriptor.usage = MTLTextureUsageShaderRead;
-                id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
-                pixels = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
-                id<MTLBuffer> comparison = verify ? [device newBufferWithLength:length options:MTLResourceStorageModeShared] : nil;
-                if (!texture || !pixels || (verify && !comparison)) {
-                    error = kCMSampleBufferError_AllocationFailed;
+                if (verify) {
+                    CFDictionaryRef properties = IOSurfaceCopyAllValues(surface);
+                    CFDictionaryRef attachments = CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate);
+                    fprintf(stderr, "Writeback surface properties: %s\nWriteback color attachments: %s\n",
+                        properties ? [(__bridge NSDictionary *)properties description].UTF8String : "none",
+                        attachments ? [(__bridge NSDictionary *)attachments description].UTF8String : "none");
+                    if (properties) CFRelease(properties);
+                    if (attachments) CFRelease(attachments);
+                }
+                width = CVPixelBufferGetWidth(image);
+                height = CVPixelBufferGetHeight(image);
+                rowBytes = width * 4;
+                uint32_t format = CVPixelBufferGetPixelFormatType(image);
+                size_t length = rowBytes * height;
+                if (width != 1620 || height != 2160 || format != kCVPixelFormatType_32BGRA ||
+                    IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA || CVPixelBufferIsPlanar(image) ||
+                    CVPixelBufferGetBytesPerRow(image) < rowBytes || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length) {
+                    error = kCMSampleBufferError_InvalidMediaFormat;
+                    fprintf(stderr, "Unexpected writeback layout: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
                 } else {
-                    uint64_t begin = mach_absolute_time();
-                    if (!readPixels(queue, texture, pixels, comparison, width, height)) error = kCMSampleBufferError_DataFailed;
-                    copyTicks = mach_absolute_time() - begin;
-                    surfaceID = lastID = IOSurfaceGetID(surface);
-                    transformFlags = flags;
-                    if (verify && !error) {
-                        bool equal = memcmp(pixels.contents, comparison.contents, length) == 0;
-                        fprintf(stderr, "Writeback GPU reads_match=%d\n", equal);
-                        if (!equal) error = kCMSampleBufferError_DataFailed;
-                        CC_SHA256(pixels.contents, (CC_LONG)length, digest);
+                    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+                        MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+                    descriptor.storageMode = MTLStorageModeShared;
+                    descriptor.usage = MTLTextureUsageShaderRead;
+                    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+                    pixels = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> comparison = verify ? [device newBufferWithLength:length options:MTLResourceStorageModeShared] : nil;
+                    if (!texture || !pixels || (verify && !comparison)) {
+                        error = kCMSampleBufferError_AllocationFailed;
+                    } else {
+                        uint64_t begin = mach_absolute_time();
+                        if (!readPixels(queue, texture, pixels, comparison, width, height)) error = kCMSampleBufferError_DataFailed;
+                        copyTicks = mach_absolute_time() - begin;
+                        surfaceID = lastID = IOSurfaceGetID(surface);
+                        transformFlags = flags;
+                        if (verify && !error) {
+                            bool equal = memcmp(pixels.contents, comparison.contents, length) == 0;
+                            fprintf(stderr, "Writeback GPU reads_match=%d\n", equal);
+                            if (!equal) error = kCMSampleBufferError_DataFailed;
+                            CC_SHA256(pixels.contents, (CC_LONG)length, digest);
+                        }
                     }
                 }
             }
+            finished = true;
+            [condition signal];
         }
-        finished = true;
-        [condition signal];
-    }
-    [condition unlock];
+        [condition unlock];
     }
 }
 - (void)screenCaptureController:(id)controller didFailWithStatus:(int32_t)status {
