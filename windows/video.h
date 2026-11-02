@@ -28,6 +28,14 @@ static void check(HRESULT status, const char *operation) {
     }
 }
 
+inline unsigned sourceRotation(uint64_t transform) {
+    if (transform == 0) return 0;
+    if (transform == 4) return 1;
+    if (transform == 3) return 2;
+    if (transform == 7) return 3;
+    throw std::runtime_error("Unverified source orientation: " + std::to_string(transform));
+}
+
 struct DisplaySettings {
     std::atomic<unsigned> rotation{0};
     std::atomic<bool> stretch{false};
@@ -225,7 +233,6 @@ public:
         texture->GetDesc(&layout);
         if (layout.Format != DXGI_FORMAT_NV12 || layout.Width < width || layout.Height < height || layout.MipLevels != 1 || subresource >= layout.ArraySize)
             throw std::runtime_error("Unexpected native decoded texture layout");
-        if (transform != 7) throw std::runtime_error("The capture source reported an unverified orientation");
         RECT client;
         if (!GetClientRect(window, &client)) throw std::runtime_error("Read output window dimensions failed");
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
@@ -243,7 +250,7 @@ public:
         outputDescription.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         check(video->CreateVideoProcessorOutputView(back.Get(), enumerator.Get(), &outputDescription, &destination), "Create GPU output view");
         RECT source = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
-        unsigned rotation = (3 + (display ? display->rotation.load() : 0)) % 4;
+        unsigned rotation = (sourceRotation(transform) + (display ? display->rotation.load() : 0)) % 4;
         UINT orientedWidth = rotation % 2 ? height : width, orientedHeight = rotation % 2 ? width : height;
         double scale = (std::min)(static_cast<double>(w) / orientedWidth, static_cast<double>(h) / orientedHeight);
         LONG dw = static_cast<LONG>(orientedWidth * scale), dh = static_cast<LONG>(orientedHeight * scale);

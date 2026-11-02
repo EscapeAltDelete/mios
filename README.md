@@ -14,7 +14,7 @@ Open **Settings** and choose USB or local network, the device address, SSH accou
 
 Stream controls become available after capability discovery and Windows decoder negotiation. The hardware-validated target modes are H.264/HEVC, native/1440 ? 1080/960 ? 720, 30/60 fps and 10/20/40 Mbps. Bitrate changes update the current encoder; other stream changes cross an ordered consumption boundary within the existing connection. These are streaming dimensions, not physical display-mode changes. Connection changes take effect on reconnect.
 
-**F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the verified source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. Source transform 7 is verified; other source orientations currently fail explicitly and remain an acceptance blocker. Protected-content behavior, integrated USB/LAN lifecycle, DPI/theme behavior and prolonged integrated operation still require acceptance testing.
+**F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. Live rotation transitions, protected-content behavior, extended USB/LAN lifecycle, DPI/theme behavior and prolonged integrated operation still require acceptance testing.
 
 ## Source and validation
 

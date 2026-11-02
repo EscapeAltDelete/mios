@@ -294,11 +294,11 @@ void App::stream(Preferences prefs) {
                     }
                 } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
             });
-            uint64_t received = 0, decoded = 0, previousDecoded = 0, transform = 7, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
+            uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
             MIOSWireFrame pending[2]{};
-            auto consume = [&](uint64_t orientation) {
+            auto consume = [&]() {
                 uint64_t begin = clockNS();
-                while (video.present(orientation)) {
+                while (video.present(pending[decoded % 2].transform_flags)) {
                     const auto &source = pending[decoded % 2];
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
@@ -313,7 +313,7 @@ void App::stream(Preferences prefs) {
                 uint64_t headerRead = clockNS();
                 validate(frame, received);
                 if (frame.magic == MIOS_BOUNDARY_MAGIC) {
-                    video.drain(); consume(transform);
+                    video.drain(); consume();
                     if (decoded != received) throw std::runtime_error("Decoder did not consume the complete stream boundary");
                     continue;
                 }
@@ -328,23 +328,23 @@ void App::stream(Preferences prefs) {
                 pending[received % 2] = frame;
                 TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                     TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(clockNS(), "payload_ns"),
-                    TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"));
-                video.submit(buffer.Get(), frame); consume(frame.transform_flags);
+                    TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
+                video.submit(buffer.Get(), frame); consume();
                 ++received; ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                 if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
                 encodeNS += frame.encode_end_ns - frame.encode_start_ns;
-                transform = frame.transform_flags;
                 uint64_t now = clockNS(), elapsed = now - intervalStart;
                 if (elapsed >= 1000000000) {
                     wchar_t stats[256];
                     swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  GPU consumption %.1f ms",
-                        prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC", frame.height, frame.width,
+                        prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC",
+                        sourceRotation(frame.transform_flags) % 2 ? frame.height : frame.width, sourceRotation(frame.transform_flags) % 2 ? frame.width : frame.height,
                         (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                         encodeNS / (frames * 1e6), gpuNS / (frames * 1e6));
                     post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = gpuNS = 0;
                 }
             }
-            video.drain(); consume(transform);
+            video.drain(); consume();
             if (decoded != received) throw std::runtime_error("Decoder did not consume all delivered frames");
             SetEvent(workerDone.get()); controller.join();
             ssh.setActivity(nullptr, {});
