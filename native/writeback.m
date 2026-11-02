@@ -4,20 +4,11 @@
 #import <Metal/Metal.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach/mach_time.h>
-#import <unistd.h>
 
 extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
-
-static void hashPixels(const void *bytes, size_t width, size_t height, size_t rowBytes,
-                       unsigned char digest[CC_SHA256_DIGEST_LENGTH]) {
-    CC_SHA256_CTX context;
-    CC_SHA256_Init(&context);
-    for (size_t row = 0; row < height; ++row)
-        CC_SHA256_Update(&context, (const uint8_t *)bytes + row * rowBytes, (CC_LONG)(width * 4));
-    CC_SHA256_Final(digest, &context);
-}
+extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t);
 
 // Signatures inspected on the target. No encoder or movie writer is created.
 @interface FigScreenCaptureConfiguration : NSObject
@@ -36,7 +27,9 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
 @interface MIOSFrameReceiver : NSObject {
 @public
     NSCondition *condition;
-    void *pixels;
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLBuffer> pixels;
     size_t width, height, rowBytes;
     uint32_t surfaceID, lastID;
     uint64_t transformFlags, copyTicks;
@@ -56,7 +49,6 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
     }
     return self;
 }
-- (void)dealloc { free(pixels); }
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)frame transformFlags:(uint64_t)flags {
     (void)controller;
     [condition lock];
@@ -73,44 +65,36 @@ static void hashPixels(const void *bytes, size_t width, size_t height, size_t ro
         } else {
             width = CVPixelBufferGetWidth(image);
             height = CVPixelBufferGetHeight(image);
-            rowBytes = CVPixelBufferGetBytesPerRow(image);
+            rowBytes = width * 4;
             uint32_t format = CVPixelBufferGetPixelFormatType(image);
             size_t length = rowBytes * height;
             if (width != 1620 || height != 2160 || format != kCVPixelFormatType_32BGRA ||
                 IOSurfaceGetPixelFormat(surface) != kCVPixelFormatType_32BGRA || CVPixelBufferIsPlanar(image) ||
-                rowBytes < width * 4 || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length) {
+                CVPixelBufferGetBytesPerRow(image) < rowBytes || length > 64 * 1024 * 1024 || CVPixelBufferGetDataSize(image) < length) {
                 error = kCMSampleBufferError_InvalidMediaFormat;
                 fprintf(stderr, "Unexpected writeback layout: %zux%zu format=0x%08x row=%zu\n", width, height, format, rowBytes);
             } else {
-                error = CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-                if (!error) {
-                    const void *source = CVPixelBufferGetBaseAddress(image);
-                    pixels = source ? malloc(length) : NULL;
-                    if (!pixels) {
-                        error = kCMSampleBufferError_AllocationFailed;
-                    } else {
-                        if (verify) {
-                            hashPixels(source, width, height, rowBytes, digest);
-                            // Deliberately stall this callback only in the ownership experiment.
-                            if (usleep(100000)) error = kCMSampleBufferError_DataCanceled;
-                        }
-                        uint64_t begin = mach_absolute_time();
-                        memcpy(pixels, source, length);
-                        copyTicks = mach_absolute_time() - begin;
-                        surfaceID = lastID = IOSurfaceGetID(surface);
-                        transformFlags = flags;
-                        if (verify && !error) {
-                            unsigned char after[CC_SHA256_DIGEST_LENGTH], copied[CC_SHA256_DIGEST_LENGTH];
-                            hashPixels(source, width, height, rowBytes, after);
-                            hashPixels(pixels, width, height, rowBytes, copied);
-                            bool stable = !memcmp(digest, after, sizeof after) && !memcmp(digest, copied, sizeof copied);
-                            fprintf(stderr, "Writeback callback pixels_stable=%d copy_matches=%d\n",
-                                !memcmp(digest, after, sizeof after), !memcmp(digest, copied, sizeof copied));
-                            if (!stable) error = kCMSampleBufferError_DataFailed;
-                        }
+                MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+                    MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+                descriptor.storageMode = MTLStorageModeShared;
+                descriptor.usage = MTLTextureUsageShaderRead;
+                id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+                pixels = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+                id<MTLBuffer> comparison = verify ? [device newBufferWithLength:length options:MTLResourceStorageModeShared] : nil;
+                if (!texture || !pixels || (verify && !comparison)) {
+                    error = kCMSampleBufferError_AllocationFailed;
+                } else {
+                    uint64_t begin = mach_absolute_time();
+                    if (!readPixels(queue, texture, pixels, comparison, width, height)) error = kCMSampleBufferError_DataFailed;
+                    copyTicks = mach_absolute_time() - begin;
+                    surfaceID = lastID = IOSurfaceGetID(surface);
+                    transformFlags = flags;
+                    if (verify && !error) {
+                        bool equal = memcmp(pixels.contents, comparison.contents, length) == 0;
+                        fprintf(stderr, "Writeback GPU reads_match=%d\n", equal);
+                        if (!equal) error = kCMSampleBufferError_DataFailed;
+                        CC_SHA256(pixels.contents, (CC_LONG)length, digest);
                     }
-                    CVReturn unlockError = CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
-                    if (unlockError) error = unlockError;
                 }
             }
         }
@@ -155,6 +139,11 @@ int captureWriteback(bool verifyCopy) {
         fprintf(stderr, "Native writeback allocation failed\n"); return 1;
     }
     receiver->verify = verifyCopy;
+    receiver->device = MTLCreateSystemDefaultDevice();
+    receiver->queue = [receiver->device newCommandQueue];
+    if (!receiver->device || !receiver->queue) {
+        fprintf(stderr, "Native writeback Metal initialization failed\n"); return 1;
+    }
     controller.delegate = receiver;
     [controller startCapture];
     [receiver->condition lock];
@@ -175,7 +164,7 @@ int captureWriteback(bool verifyCopy) {
     }
     if (verifyCopy) {
         unsigned char after[CC_SHA256_DIGEST_LENGTH];
-        hashPixels(receiver->pixels, receiver->width, receiver->height, receiver->rowBytes, after);
+        CC_SHA256(receiver->pixels.contents, (CC_LONG)(receiver->rowBytes * receiver->height), after);
         bool unchanged = memcmp(receiver->digest, after, sizeof after) == 0;
         fprintf(stderr, "Writeback snapshot turnovers=%u pixels_unchanged=%d\n", receiver->turnovers, unchanged);
         if (!unchanged) return 1;
@@ -196,7 +185,7 @@ int captureWriteback(bool verifyCopy) {
         fprintf(stderr, "Writeback header serialization failed\n"); return 1;
     }
     int exportError = writeAll(header, (size_t)count);
-    if (!exportError) exportError = writeAll(receiver->pixels, length);
+    if (!exportError) exportError = writeAll(receiver->pixels.contents, length);
     if (exportError) { fprintf(stderr, "Writeback export: %s\n", strerror(exportError)); return 1; }
     return 0;
 }
