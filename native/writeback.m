@@ -7,6 +7,10 @@
 extern int writeAll(const void *, size_t);
 extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
+extern void IOSurfaceIncrementUseCount(IOSurfaceRef);
+extern void IOSurfaceDecrementUseCount(IOSurfaceRef);
+extern int32_t IOSurfaceGetUseCount(IOSurfaceRef);
+extern Boolean IOSurfaceIsInUse(IOSurfaceRef);
 
 // Signatures inspected on the target, including CMTime passed by value.
 @interface FigScreenCaptureConfiguration : NSObject
@@ -37,11 +41,17 @@ extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 @implementation MIOSFrameReceiver
 - (instancetype)init {
     self = [super init];
-    if (self) condition = [NSCondition new];
+    if (self) {
+        condition = [NSCondition new];
+        if (!condition) return nil;
+    }
     return self;
 }
 - (void)dealloc {
-    if (sample) CFRelease(sample);
+    if (sample) {
+        IOSurfaceDecrementUseCount(CVPixelBufferGetIOSurface(CMSampleBufferGetImageBuffer(sample)));
+        CFRelease(sample);
+    }
 }
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)frame transformFlags:(uint64_t)flags {
     (void)controller;
@@ -54,6 +64,7 @@ extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
             fprintf(stderr, "Writeback sample is not a ready IOSurface\n");
         } else if (!finished) {
             sample = (CMSampleBufferRef)CFRetain(frame);
+            IOSurfaceIncrementUseCount(surface);
             heldID = lastID = IOSurfaceGetID(surface);
             transformFlags = flags;
         } else {
@@ -73,6 +84,15 @@ extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
     finished = true;
     [condition signal];
     [condition unlock];
+}
+- (void)screenCaptureControllerDidReceiveClearScreen:(id)controller {
+    [self screenCaptureController:controller didFailWithStatus:kCMSampleBufferError_DataCanceled];
+}
+- (void)screenCaptureControllerMediaServicesWereReset:(id)controller {
+    [self screenCaptureController:controller didFailWithStatus:kCMSampleBufferError_DataFailed];
+}
+- (void)screenCaptureControllerWasPreempted:(id)controller {
+    [self screenCaptureController:controller didFailWithStatus:kCMSampleBufferError_DataCanceled];
 }
 @end
 
@@ -143,7 +163,8 @@ int captureWriteback(bool verifyLease) {
             bytes = CVPixelBufferGetBaseAddress(image);
             CC_SHA256(bytes, (CC_LONG)length, after);
             bool unchanged = memcmp(before, after, sizeof before) == 0;
-            fprintf(stderr, "Writeback retained surface=%u turnovers=%u pixels_unchanged=%d\n", receiver->heldID, turnovers, unchanged);
+            fprintf(stderr, "Writeback retained surface=%u turnovers=%u pixels_unchanged=%d local_uses=%d in_use=%d\n",
+                receiver->heldID, turnovers, unchanged, IOSurfaceGetUseCount(surface), IOSurfaceIsInUse(surface));
             if (!unchanged) break;
         }
         controller.delegate = nil;
