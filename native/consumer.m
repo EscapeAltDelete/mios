@@ -3,9 +3,10 @@
 
 bool consumeSurface(id<MTLCommandQueue> queue, id<MTLTexture> texture,
                     id<MTLComputePipelineState> pipeline, id<MTLBuffer> rows,
-                    id<MTLBuffer> reference, uint64_t *gpuNanoseconds) {
+                    id<MTLBuffer> reference, id<MTLSharedEvent> event, unsigned delayMilliseconds, uint64_t *gpuNanoseconds) {
     @autoreleasepool {
         id<MTLCommandBuffer> command = [queue commandBuffer];
+        uint64_t signalValue = event ? event.signaledValue + 1 : 0;
         for (unsigned i = 0; i < (reference ? 2u : 1u); ++i) {
             id<MTLComputeCommandEncoder> compute = [command computeCommandEncoder];
             if (!compute) { fprintf(stderr, "GPU consumer allocation failed\n"); return false; }
@@ -15,6 +16,7 @@ bool consumeSurface(id<MTLCommandQueue> queue, id<MTLTexture> texture,
             [compute dispatchThreads:MTLSizeMake(texture.height, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth, 1, 1)];
             [compute endEncoding];
+            if (event && i == 0) [command encodeWaitForEvent:event value:signalValue];
         }
         if (reference) {
             id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
@@ -24,6 +26,8 @@ bool consumeSurface(id<MTLCommandQueue> queue, id<MTLTexture> texture,
                 destinationBytesPerRow:texture.width * 4 destinationBytesPerImage:texture.width * texture.height * 4];
             [blit endEncoding];
         }
+        if (event) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMilliseconds * NSEC_PER_MSEC),
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ event.signaledValue = signalValue; });
         [command commit];
         [command waitUntilCompleted];
         if (command.status != MTLCommandBufferStatusCompleted) {

@@ -12,7 +12,7 @@ extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 extern CFDictionaryRef IOSurfaceCopyAllValues(IOSurfaceRef);
 extern bool readPixels(id<MTLCommandQueue>, id<MTLTexture>, id<MTLBuffer>, id<MTLBuffer>, size_t, size_t, uint64_t *);
-extern bool consumeSurface(id<MTLCommandQueue>, id<MTLTexture>, id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, uint64_t *);
+extern bool consumeSurface(id<MTLCommandQueue>, id<MTLTexture>, id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, id<MTLSharedEvent>, unsigned, uint64_t *);
 
 // Signatures inspected on the target. No encoder or movie writer is created.
 @interface FigScreenCaptureConfiguration : NSObject
@@ -50,6 +50,9 @@ typedef struct {
     MTLTextureDescriptor *descriptor;
     id<MTLComputePipelineState> consumer;
     id<MTLBuffer> rowHashes;
+    id<MTLSharedEvent> event;
+    unsigned delayMilliseconds;
+    NSDictionary *colorAttachments;
     size_t width, height, rowBytes;
     uint32_t surfaceID, lastID;
     uint64_t transformFlags, arrivalTicks, copyTicks, gpuNanoseconds;
@@ -95,14 +98,14 @@ typedef struct {
                 lastID = current;
             } else {
                 arrivalTicks = mach_absolute_time();
+                if (captured == 0 || captured + 1 == targetFrames)
+                    colorAttachments = CFBridgingRelease(CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate));
                 if (verify && captured == 0) {
                     CFDictionaryRef properties = IOSurfaceCopyAllValues(surface);
-                    CFDictionaryRef attachments = CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate);
                     fprintf(stderr, "Writeback surface properties: %s\nWriteback color attachments: %s\n",
                         properties ? [(__bridge NSDictionary *)properties description].UTF8String : "none",
-                        attachments ? [(__bridge NSDictionary *)attachments description].UTF8String : "none");
+                        colorAttachments ? colorAttachments.description.UTF8String : "none");
                     if (properties) CFRelease(properties);
-                    if (attachments) CFRelease(attachments);
                 }
                 width = CVPixelBufferGetWidth(image);
                 height = CVPixelBufferGetHeight(image);
@@ -121,7 +124,7 @@ typedef struct {
                         error = kCMSampleBufferError_AllocationFailed;
                     } else {
                         uint64_t begin = mach_absolute_time();
-                        bool valid = consumer ? consumeSurface(queue, texture, consumer, rowHashes, pixels, &gpuNanoseconds) :
+                        bool valid = consumer ? consumeSurface(queue, texture, consumer, rowHashes, pixels, event, delayMilliseconds, &gpuNanoseconds) :
                             readPixels(queue, texture, pixels, comparison, width, height, &gpuNanoseconds);
                         if (!valid) error = kCMSampleBufferError_DataFailed;
                         copyTicks = mach_absolute_time() - begin;
@@ -186,7 +189,7 @@ typedef struct {
 }
 @end
 
-int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerPath) {
+int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerPath, unsigned delayMilliseconds) {
     uint64_t begin = mach_absolute_time();
     struct rusage usageBefore;
     if (getrusage(RUSAGE_SELF, &usageBefore)) { perror("Capture CPU accounting"); return 1; }
@@ -209,6 +212,7 @@ int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerP
     }
     receiver->verify = verifyCopy;
     receiver->targetFrames = frameCount;
+    receiver->delayMilliseconds = delayMilliseconds;
     if (frameCount > 1) {
         receiver->timings = calloc(frameCount, sizeof(MIOSFrameTiming));
         if (!receiver->timings) { fprintf(stderr, "Capture timing allocation failed\n"); return 1; }
@@ -234,7 +238,8 @@ int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerP
         id<MTLFunction> function = [library newFunctionWithName:@"readSurface"];
         if (function) receiver->consumer = [receiver->device newComputePipelineStateWithFunction:function error:&libraryError];
         receiver->rowHashes = [receiver->device newBufferWithLength:2160 * sizeof(uint32_t) * (verifyCopy ? 2 : 1) options:MTLResourceStorageModeShared];
-        if (!receiver->consumer || !receiver->rowHashes) {
+        if (delayMilliseconds) receiver->event = [receiver->device newSharedEvent];
+        if (!receiver->consumer || !receiver->rowHashes || (delayMilliseconds && !receiver->event)) {
             fprintf(stderr, "CI-built GPU consumer initialization failed: %s\n", libraryError.description.UTF8String); return 1;
         }
     }
@@ -268,6 +273,12 @@ int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerP
     if (error || !receiver->captured) {
         fprintf(stderr, "Native writeback failed or timed out: %d\n", error); return 1;
     }
+    NSError *metadataError = nil;
+    if (receiver->colorAttachments && ![NSJSONSerialization isValidJSONObject:receiver->colorAttachments]) {
+        fprintf(stderr, "Native color attachments contain unsupported export types\n"); return 1;
+    }
+    NSData *colorData = [NSJSONSerialization dataWithJSONObject:receiver->colorAttachments ?: @{} options:0 error:&metadataError];
+    if (!colorData) { fprintf(stderr, "Color metadata serialization failed: %s\n", metadataError.description.UTF8String); return 1; }
     if (verifyCopy && !consumerPath) {
         unsigned char after[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(receiver->pixels.contents, (CC_LONG)(receiver->rowBytes * receiver->height), after);
@@ -305,13 +316,14 @@ int captureWriteback(bool verifyCopy, unsigned frameCount, const char *consumerP
     int exportError = writeAll(header, (size_t)count);
     if (!exportError && !consumerPath) exportError = writeAll(receiver->pixels.contents, length);
     if (exportError) { fprintf(stderr, "Writeback export: %s\n", strerror(exportError)); return 1; }
+    fprintf(stderr, "MIOS_COLOR %.*s\n", (int)colorData.length, (const char *)colorData.bytes);
     if (receiver->timings) {
-        fprintf(stderr, "MIOS_CAPTURE {\"frames\":%u,\"elapsed_ns\":%llu,\"measurement_ns\":%llu,\"user_cpu_us\":%lld,\"system_cpu_us\":%lld,\"diagnostic\":%s,\"consumer\":\"%s\"}\n",
+        fprintf(stderr, "MIOS_CAPTURE {\"frames\":%u,\"elapsed_ns\":%llu,\"measurement_ns\":%llu,\"user_cpu_us\":%lld,\"system_cpu_us\":%lld,\"diagnostic\":%s,\"consumer\":\"%s\",\"gpu_delay_ms\":%u}\n",
             receiver->captured, (unsigned long long)((stopped - started) * timebase.numer / timebase.denom),
             (unsigned long long)((stopped - begin) * timebase.numer / timebase.denom),
             (long long)(usageAfter.ru_utime.tv_sec - usageBefore.ru_utime.tv_sec) * 1000000 + usageAfter.ru_utime.tv_usec - usageBefore.ru_utime.tv_usec,
             (long long)(usageAfter.ru_stime.tv_sec - usageBefore.ru_stime.tv_sec) * 1000000 + usageAfter.ru_stime.tv_usec - usageBefore.ru_stime.tv_usec,
-            verifyCopy ? "true" : "false", consumerPath ? "direct_gpu" : "owned_copy");
+            verifyCopy ? "true" : "false", consumerPath ? "direct_gpu" : "owned_copy", delayMilliseconds);
         for (unsigned i = 0; i < receiver->captured; ++i) {
             MIOSFrameTiming *timing = &receiver->timings[i];
             char hash[CC_SHA256_DIGEST_LENGTH * 2 + 1] = {0};

@@ -19,6 +19,8 @@ python scripts/run_probe.py <build_id> --writeback --frames 600
 python scripts/run_probe.py <build_id> --writeback --frames 120 --verify-copy
 python scripts/run_probe.py <build_id> --writeback --frames 120 --gpu-consumer
 python scripts/run_probe.py <build_id> --writeback --frames 30 --gpu-consumer --verify-copy
+python scripts/run_probe.py <build_id> --writeback --frames 12 --gpu-consumer --verify-copy --gpu-delay-ms 50
+python scripts/run_probe.py <build_id> --inspect-encoder
 python scripts/run_probe.py <build_id> --trace-status
 python scripts/run_probe.py <build_id> --trace-fences
 ```
@@ -40,6 +42,10 @@ Writeback metadata separates initialization (`setup_ns`), capture start to the f
 Adding `--verify-copy` compares two GPU reads and hashes each captured frame to distinguish unique pixels from repeated content. Its extra blit, hashing and initial property inspection are diagnostic costs. Continuous statistics retain all frames' metadata, not all frames' pixel allocations. The single output buffer belongs to this synchronous consumer; it is reusable only after that consumer completes. This is not a promise that retaining a producer-owned IOSurface prevents overwrite, nor a general asynchronous frame queue.
 
 The consumer's Metal library is compiled only in Actions, hash-verified on the host, loaded from the temporary device directory, and removed with the executable. GPU execution is completed before returning from the callback. Further fence evidence is required before claiming that a delayed downstream GPU or hardware encoder can retain the producer buffer safely.
+
+`--inspect-encoder` creates and prepares temporary hardware-required H.264/HEVC sessions solely to inspect native BGRA source-pool negotiation and hardware status, then invalidates them. It submits no frames and produces no encoded output. Accepted source attributes do not prove that the encoder avoids internal color conversion or copies, or that it acquires a source read fence before the compositor can recycle that source.
+
+Writeback results also export the delivered color attachments to host-only `color-metadata.json`. Missing attachments remain absent; unsupported serialization types fail explicitly instead of silently inventing a color space.
 
 `--trace-status` inspects the installed tracing facility. `--trace-fences` records three seconds of IOSurface fence events using the installed native trace utility and exports raw and decoded records to the host. A foreground tracing session prevents this experiment from starting. The temporary tracing executable alone receives the persona-management entitlement during local signing; capture does not require it. Temporary device trace files are removed with the probe.
 
