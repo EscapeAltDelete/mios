@@ -3,6 +3,8 @@
 #import <mach/mach.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach-o/getsect.h>
 
 extern size_t IOSurfaceGetWidth(IOSurfaceRef);
 extern size_t IOSurfaceGetHeight(IOSurfaceRef);
@@ -57,6 +59,19 @@ int inspectAPIs(void) {
             [entries addObject:entry];
         }
         NSMutableDictionary *library = [@{@"path":path, @"symbols":entries} mutableCopy];
+        if ([path containsString:@"MediaToolbox.framework"] || [path containsString:@"QuartzCore.framework"]) {
+            Dl_info image = {0};
+            const char *anchor = [path containsString:@"MediaToolbox.framework"] ?
+                "FigVirtualDisplaySessionCreateWithConfiguration" : "CARenderServerCaptureDisplay";
+            if (!dladdr(dlsym(handle, anchor), &image)) {
+                fprintf(stderr, "Graphics image lookup failed\n"); dlclose(handle); return 1;
+            }
+            unsigned long length = 0;
+            const uint8_t *strings = getsectiondata(image.dli_fbase, "__TEXT", "__cstring", &length);
+            if (!strings) { fprintf(stderr, "Graphics strings absent\n"); dlclose(handle); return 1; }
+            library[@"strings_base64"] = [[NSData dataWithBytesNoCopy:(void *)strings length:length
+                freeWhenDone:NO] base64EncodedStringWithOptions:0];
+        }
         if ([path containsString:@"MediaToolbox.framework"]) {
             for (NSString *name in @[@"FigScreenCaptureConfiguration", @"FigScreenCaptureController"]) {
                 Class cls = NSClassFromString(name);
@@ -75,6 +90,12 @@ int inspectAPIs(void) {
                     free(methods);
                 }
             }
+            id config = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
+            if (!config) { fprintf(stderr, "Capture configuration allocation failed\n"); dlclose(handle); return 1; }
+            ((void (*)(id, SEL, CGSize))objc_msgSend)(config, sel_registerName("setSize:"), CGSizeMake(1620, 2160));
+            ((void (*)(id, SEL, uint32_t))objc_msgSend)(config, sel_registerName("setPixelFormat:"), 0x42475241);
+            CFDictionaryRef options = ((CFDictionaryRef (*)(id, SEL))objc_msgSend)(config, sel_registerName("getFVDOptions"));
+            library[@"capture_configuration"] = [(__bridge NSDictionary *)options description];
         }
         if ([path containsString:@"IOMobileFramebuffer.framework"]) {
             kern_return_t (*getMain)(void **) = dlsym(handle, "IOMobileFramebufferGetMainDisplay");
