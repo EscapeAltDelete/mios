@@ -229,11 +229,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     if (status) return status;
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage)) return errno;
-    fprintf(stderr, "MIOS_RESOURCES {\"native_ns\":%llu,\"footprint_bytes\":%llu,\"user_cpu_ns\":%llu,\"system_cpu_ns\":%llu,\"submitted\":%llu,\"completed\":%llu,\"acknowledged\":%llu,\"inflight\":%u}\n",
+    fprintf(stderr, "MIOS_RESOURCES {\"native_ns\":%llu,\"footprint_bytes\":%llu,\"user_cpu_ns\":%llu,\"system_cpu_ns\":%llu,\"submitted\":%llu,\"completed\":%llu,\"acknowledged\":%llu,\"capture_skipped_busy\":%llu,\"inflight\":%u}\n",
         (unsigned long long)nowNS(), (unsigned long long)memory.phys_footprint,
         (unsigned long long)usage.ru_utime.tv_sec * 1000000000 + (unsigned long long)usage.ru_utime.tv_usec * 1000,
         (unsigned long long)usage.ru_stime.tv_sec * 1000000000 + (unsigned long long)usage.ru_stime.tv_usec * 1000,
-        (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged, inFlight);
+        (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged, (unsigned long long)skipped, inFlight);
     return 0;
 }
 // Control methods hold condition, releasing it only while a VT API call is active.

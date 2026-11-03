@@ -15,8 +15,8 @@
 
 using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
-constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3;
-enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton };
+constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
+enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton };
 enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton, KeyBrowse, TrustBrowse };
 
@@ -168,6 +168,7 @@ struct App {
     std::vector<MIOSWireMode> changes;
     std::atomic<bool> disconnect{false};
     std::atomic<bool> streaming{false};
+    std::atomic<bool> requestResources{false};
     bool running = false;
 
     ~App() {
@@ -222,6 +223,17 @@ void App::stream(Preferences prefs) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
             }
             if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
+            if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
+                auto values = JsonObject::Parse(widen(text.substr(15)));
+                wchar_t details[512];
+                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\nConsumed by Windows: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
+                    values.GetNamedNumber(L"footprint_bytes") / 1048576.0,
+                    (values.GetNamedNumber(L"user_cpu_ns") + values.GetNamedNumber(L"system_cpu_ns")) / 1e9,
+                    values.GetNamedNumber(L"submitted"), values.GetNamedNumber(L"completed"), values.GetNamedNumber(L"acknowledged"),
+                    values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"));
+                auto message = std::make_unique<std::wstring>(details);
+                if (PostMessageW(window, PerformanceMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
+            }
             if (!text.empty() && text.rfind("MIOS_", 0) != 0) lastError = text;
         };
         std::unique_ptr<USB> usb;
@@ -297,6 +309,9 @@ void App::stream(Preferences prefs) {
                         for (const auto &mode : pending) {
                             uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
                             ssh.write(packet, sizeof packet);
+                        }
+                        if (requestResources.exchange(false)) {
+                            uint64_t request = MIOS_CONSUMER_RESOURCES; ssh.write(&request, sizeof request);
                         }
                         if (result == WAIT_TIMEOUT) { uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(heartbeat, sizeof heartbeat); }
                     }
@@ -393,7 +408,7 @@ void App::connect() {
     if (worker.joinable()) worker.join();
     ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
     { std::lock_guard lock(mutex); changes.clear(); }
-    disconnect = false; streaming = false; running = true; modes.clear(); fillModes();
+    disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
 }
@@ -492,7 +507,7 @@ void App::layout() {
     RECT rect; GetClientRect(window, &rect);
     int dpi = static_cast<int>(GetDpiForWindow(window));
     auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         HWND button = GetDlgItem(window, ConnectButton + i);
         ShowWindow(button, fullscreen ? SW_HIDE : SW_SHOW);
         MoveWindow(button, scale(12 + i * 116), scale(10), scale(106), scale(30), TRUE);
@@ -633,6 +648,10 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             case SettingsButton: app->showSettings(); break;
             case FullscreenButton: app->toggleFullscreen(); break;
             case ReconnectButton: if (app->running) { app->reconnect = true; app->stop(); } else app->connect(); break;
+            case PerformanceButton:
+                if (app->streaming.load()) { app->requestResources = true; SetEvent(app->command.get()); }
+                else SetWindowTextW(app->status, L"Connect to view capture statistics.");
+                break;
             }
             return 0;
         case WM_SIZE: if (app->videoWindow) app->layout(); return 0;
@@ -653,6 +672,10 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case ModesMessage: {
             std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes); app->fillModes(); return 0;
+        }
+        case PerformanceMessage: {
+            std::unique_ptr<std::wstring> details(reinterpret_cast<std::wstring *>(l));
+            MessageBoxW(window, details->c_str(), L"mios performance", MB_OK); return 0;
         }
         case FinishedMessage:
             if (app->worker.joinable()) app->worker.join();
@@ -707,8 +730,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
         if (!app.window) throw std::runtime_error("Create application window failed");
         app.font = windowFont(app.window);
-        const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect"};
-        for (int i = 0; i < 4; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
+        const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
+        for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
         app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
         if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");

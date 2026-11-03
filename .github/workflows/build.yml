@@ -113,7 +113,7 @@ jobs:
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $buildPath 'mios-windows.zip'))
           try {
             $actual = @($archive.Entries.FullName | Sort-Object)
-            if (($actual -join ',') -ne 'LICENSE,README.md,mios.exe') { throw 'Windows package includes unexpected files' }
+            if (Compare-Object -ReferenceObject @('LICENSE', 'README.md', 'mios.exe') -DifferenceObject $actual) { throw 'Windows package includes unexpected files' }
           } finally { $archive.Dispose() }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
