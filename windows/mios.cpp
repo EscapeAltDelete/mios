@@ -167,6 +167,7 @@ struct App {
     std::mutex mutex;
     std::vector<MIOSWireMode> changes;
     std::atomic<bool> disconnect{false};
+    std::atomic<bool> streaming{false};
     bool running = false;
 
     ~App() {
@@ -189,7 +190,12 @@ struct App {
     void apply();
     void connect();
     void stream(Preferences);
-    void stop() { if (running) { disconnect = true; SetEvent(command.get()); SetWindowTextW(status, L"Disconnecting…"); } }
+    void stop() {
+        if (!running) return;
+        disconnect = true;
+        SetEvent(streaming.load() ? command.get() : cancel.get());
+        SetWindowTextW(status, L"Disconnecting…");
+    }
     void toggleFullscreen();
 };
 
@@ -294,6 +300,7 @@ void App::stream(Preferences prefs) {
                     }
                 } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
             });
+            streaming = true;
             uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
             MIOSWireFrame pending[2]{};
             auto consume = [&]() {
@@ -361,6 +368,7 @@ void App::stream(Preferences prefs) {
     } catch (const winrt::hresult_error &error) { post(L"Connection failed: " + std::wstring(error.message())); }
       catch (const std::exception &error) { if (!disconnect.load()) post(L"Connection failed: " + widen(error.what())); }
     SetEvent(workerDone.get());
+    streaming = false;
     if (controller.joinable()) controller.join();
     if (media) MFShutdown();
     if (apartment) winrt::uninit_apartment();
@@ -376,7 +384,7 @@ void App::connect() {
     if (worker.joinable()) worker.join();
     ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
     { std::lock_guard lock(mutex); changes.clear(); }
-    disconnect = false; running = true; modes.clear(); fillModes();
+    disconnect = false; streaming = false; running = true; modes.clear(); fillModes();
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
 }
