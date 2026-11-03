@@ -154,13 +154,26 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         submitting = true;
         [condition unlock];
         OSStatus colorStatus = noErr;
-        if (frame->wire.sequence == sequenceBase) {
-            CFStringRef inputKeys[] = {kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey};
-            CFStringRef outputKeys[] = {kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix};
-            for (unsigned i = 0; i < 3 && !colorStatus; ++i) {
-                CFTypeRef value = CVBufferCopyAttachment(image, inputKeys[i], NULL);
-                if (value) { colorStatus = VTSessionSetProperty(session, outputKeys[i], value); CFRelease(value); }
-                else colorStatus = kCMSampleBufferError_InvalidMediaFormat;
+        CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sample);
+        CFTypeRef primaries = description ? CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_ColorPrimaries) : NULL;
+        CFTypeRef transfer = description ? CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_TransferFunction) : NULL;
+        CFTypeRef matrix = description ? CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_YCbCrMatrix) : NULL;
+        if (!primaries || !transfer || !matrix || !CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_709_2) ||
+            !CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ||
+            (!CFEqual(transfer, kCVImageBufferTransferFunction_sRGB) && !CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_709_2))) {
+            fprintf(stderr, "Unsupported display source colour metadata\n");
+            colorStatus = kCMSampleBufferError_InvalidMediaFormat;
+        } else {
+            frame->wire.color_primaries = 1;
+            frame->wire.transfer_function = CFEqual(transfer, kCVImageBufferTransferFunction_sRGB) ? 13 : 1;
+            frame->wire.ycbcr_matrix = 1;
+            if (frame->wire.sequence == sequenceBase) {
+                colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
+                if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, transfer);
+                if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
+            } else if (frame->wire.transfer_function != frames[(submitted - 2) % 2].wire.transfer_function) {
+                fprintf(stderr, "Display transfer function changed inside the encoded stream\n");
+                colorStatus = kCMSampleBufferError_InvalidMediaFormat;
             }
         }
         frame->wire.encode_start_ns = nowNS();

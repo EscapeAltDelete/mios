@@ -1,8 +1,8 @@
 #pragma once
 #include <stdint.h>
 
-#define MIOS_FRAME_MAGIC UINT32_C(0x3130494d)
-#define MIOS_BOUNDARY_MAGIC UINT32_C(0x424f494d)
+#define MIOS_FRAME_MAGIC UINT32_C(0x3230494d)
+#define MIOS_BOUNDARY_MAGIC UINT32_C(0x324f494d)
 #define MIOS_MAX_ACCESS_UNIT (64u * 1024u * 1024u)
 #define MIOS_CONSUMER_STOP UINT64_MAX
 #define MIOS_CONSUMER_RESOURCES (UINT64_MAX - UINT64_C(1))
@@ -27,11 +27,13 @@ typedef struct {
     uint16_t width, height;
     uint64_t transform_flags;
     uint32_t keyframe;
+    // CICP colour identifiers and the encoded video_full_range_flag.
+    uint8_t color_primaries, transfer_function, ycbcr_matrix, full_range;
 } MIOSWireFrame;
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(MIOSWireFrame) == 68);
+static_assert(sizeof(MIOSWireFrame) == 72);
 #else
-_Static_assert(sizeof(MIOSWireFrame) == 68, "Unexpected wire layout");
+_Static_assert(sizeof(MIOSWireFrame) == 72, "Unexpected wire layout");
 #endif

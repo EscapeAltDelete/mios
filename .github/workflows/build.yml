@@ -90,6 +90,15 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX tests\decoder.cpp /Fo"%MIOS_BUILD%\decoder.obj" /Fe"%MIOS_BUILD%\mios-decoder-test.exe" /link d3d11.lib dxgi.lib dxguid.lib mf.lib mfplat.lib mfuuid.lib ole32.lib user32.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test colour metadata contract without a GPU
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios-decoder-test.exe'
+          $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/colour-contract.txt'
+          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output
+          if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Colour contract test exceeded its 10-second execution budget' }
+          if ($process.ExitCode -ne 0) { throw 'Colour contract tests failed' }
+          Get-Content $output
       - name: Validate embedded source version
         shell: pwsh
         run: |

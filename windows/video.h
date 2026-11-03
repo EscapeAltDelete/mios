@@ -37,6 +37,13 @@ inline unsigned sourceRotation(uint64_t transform) {
     throw std::runtime_error("Unverified source orientation: " + std::to_string(transform));
 }
 
+inline DXGI_COLOR_SPACE_TYPE sourceColourSpace(const MIOSWireFrame &frame) {
+    if (frame.color_primaries != 1 || frame.ycbcr_matrix != 1 || frame.full_range ||
+        (frame.transfer_function != 1 && frame.transfer_function != 13))
+        throw std::runtime_error("Unsupported source colour metadata");
+    return DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+}
+
 struct DisplaySettings {
     std::atomic<unsigned> rotation{0};
     std::atomic<bool> stretch{false};
@@ -54,6 +61,7 @@ class Video {
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     ComPtr<ID3D11VideoProcessor> processor;
+    DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0;
     UINT width = 0, height = 0, outputWidth = 0, outputHeight = 0;
@@ -100,7 +108,7 @@ class Video {
         check(video->CreateVideoProcessor(enumerator.Get(), 0, &processor), "Create native video processor");
         videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
         videoContext->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, inputColour);
         videoContext->VideoProcessorSetOutputColorSpace1(processor.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         D3D11_VIDEO_COLOR black{};
         black.RGBA.A = 1;
@@ -222,6 +230,11 @@ public:
         LONGLONG timestamp;
         check(sample->GetSampleTime(&timestamp), "Read decoded frame timestamp");
         if (timestamp != expected->presentation_ns / 100) throw std::runtime_error("Decoded frame does not match its source metadata");
+        auto colour = sourceColourSpace(*expected);
+        if (inputColour != colour) {
+            inputColour = colour;
+            if (processor) videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, inputColour);
+        }
         displayed = sample;
         displayedTransform = expected->transform_flags;
         render(sample.Get(), displayedTransform);

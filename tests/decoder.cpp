@@ -148,8 +148,34 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 }
 
 int wmain(int argc, wchar_t **argv) {
+    if (argc == 2 && std::wcscmp(argv[1], L"--self-test") == 0) {
+        try {
+            MIOSWireFrame frame{};
+            frame.color_primaries = frame.ycbcr_matrix = 1;
+            for (uint8_t transfer : {uint8_t{1}, uint8_t{13}}) {
+                frame.transfer_function = transfer;
+                if (sourceColourSpace(frame) != DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709)
+                    throw std::runtime_error("Supported SDR colour profile was mapped incorrectly");
+            }
+            for (unsigned field = 0; field < 4; ++field) {
+                auto invalid = frame;
+                if (field == 0) invalid.color_primaries = 0;
+                if (field == 1) invalid.transfer_function = 16;
+                if (field == 2) invalid.ycbcr_matrix = 9;
+                if (field == 3) invalid.full_range = 1;
+                bool rejected = false;
+                try { sourceColourSpace(invalid); }
+                catch (const std::runtime_error &) { rejected = true; }
+                if (!rejected) throw std::runtime_error("Unsupported colour metadata was accepted");
+            }
+            std::puts("Colour contract: 2 supported profiles and 4 unsupported profiles passed");
+            return 0;
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "%s\n", error.what()); return 1;
+        }
+    }
     if ((argc != 3 && argc != 4) || (argc == 4 && std::wcscmp(argv[3], L"--consumer-acks") != 0)) {
-        std::fprintf(stderr, "Usage: mios-viewer encoded.mios|- report.json [--consumer-acks]\n"); return 2;
+        std::fprintf(stderr, "Usage: mios-decoder-test --self-test | encoded.mios|- report.json [--consumer-acks]\n"); return 2;
     }
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         std::fprintf(stderr, "Enable native per-monitor pixel coordinates failed\n"); return 1;
