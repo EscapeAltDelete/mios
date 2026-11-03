@@ -28,11 +28,20 @@ jobs:
         run: |
           xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation tests/native_io.m native/io.m -o "$HOME/Downloads/mios/build/mios-io-test"
           python3 - <<'PY'
-          import os, subprocess, time
+          import os, signal, subprocess, time
           executable = os.path.expanduser('~/Downloads/mios/build/mios-io-test')
           deadline = time.monotonic() + 15
           for case in ('vectors', 'cancel', 'closed'):
-              subprocess.run([executable, case], check=True, timeout=max(.1, deadline - time.monotonic()))
+              with subprocess.Popen([executable, case], start_new_session=True) as process:
+                  try:
+                      result = process.wait(timeout=max(.1, deadline - time.monotonic()))
+                  finally:
+                      try:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                  if result:
+                      raise subprocess.CalledProcessError(result, [executable, case])
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

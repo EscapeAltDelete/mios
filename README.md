@@ -18,7 +18,7 @@ Stream controls become available after capability discovery and Windows decoder 
 
 The capture service waits for the initial mode request before creating its encoder or starting display capture. The first control message must be a complete `MIOS_CONSUMER_MODE` request within the connection's 15-second liveness deadline.
 
-**F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. Protected-content behavior, extended USB/LAN lifecycle, repeated HEVC decoder cleanup, mixed-DPI/theme behavior and prolonged fixed-mode operation still require acceptance testing.
+**F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. Protected-content behavior, broader USB/LAN lifecycle, repeated HEVC decoder cleanup and mixed-DPI/theme behavior still require acceptance testing. Every individual hardware test is capped at 20 seconds, including cleanup. Short independent tests do not establish long-term memory stability or endurance.
 
 ## Source and validation
 
