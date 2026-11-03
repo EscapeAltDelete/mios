@@ -1,5 +1,6 @@
 #include "usb.h"
 #include "video.h"
+#include "runtime.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -58,14 +59,7 @@ static std::wstring content(HWND field) {
     return text;
 }
 
-static std::wstring configFile() {
-    PWSTR downloads = nullptr;
-    check(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads), "Locate local settings directory");
-    std::filesystem::path root(downloads); CoTaskMemFree(downloads);
-    root /= L"mios";
-    std::filesystem::create_directories(root);
-    return (root / L"settings.ini").wstring();
-}
+static std::wstring configFile() { return (applicationDirectory() / L"settings.ini").wstring(); }
 
 static std::wstring ini(const wchar_t *name, const wchar_t *value = L"") {
     wchar_t text[32768];
@@ -101,16 +95,6 @@ static void save(const Preferences &prefs) {
     put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"height", std::to_wstring(prefs.mode.height));
     put(L"fps", std::to_wstring(prefs.mode.fps)); put(L"bitrate", std::to_wstring(prefs.mode.bitrate));
     put(L"rotation", std::to_wstring(prefs.rotation)); put(L"stretch", prefs.stretch ? L"1" : L"0");
-}
-
-static std::pair<const void *, DWORD> resource(unsigned id) {
-    HRSRC entry = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
-    if (!entry) throw std::runtime_error("Required embedded capture component is missing");
-    HGLOBAL loaded = LoadResource(nullptr, entry);
-    const void *data = loaded ? LockResource(loaded) : nullptr;
-    DWORD bytes = SizeofResource(nullptr, entry);
-    if (!data || !bytes) throw std::runtime_error("Read embedded capture component failed");
-    return {data, bytes};
 }
 
 static HFONT windowFont(HWND window) {
@@ -717,16 +701,41 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
     try {
+        if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) throw std::runtime_error("Restrict application DLL lookup failed");
         if (std::wcscmp(arguments, L"--version") == 0) {
             auto [bytes, size] = resource(103); DWORD written;
             return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes, size, &written, nullptr) && written == size ? 0 : 1;
         }
-        Handle instanceLock(CreateMutexW(nullptr, FALSE, L"Local\\mios"));
-        if (!instanceLock.get()) throw std::runtime_error("Create application instance lock failed");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            HWND existing = FindWindowW(L"mios", nullptr);
-            if (existing) { ShowWindow(existing, SW_RESTORE); SetForegroundWindow(existing); }
+        RuntimeLibraries libraries;
+        int argc = 0; LPWSTR *rawArguments = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (!rawArguments) throw std::runtime_error("Read application arguments failed");
+        std::unique_ptr<void, decltype(&LocalFree)> parsedArguments(rawArguments, LocalFree);
+        if (argc == 5 && std::wcscmp(rawArguments[1], L"--install-decoder") == 0) {
+            libraries.install(rawArguments[2], winrt::to_string(std::wstring_view{rawArguments[3]}), winrt::to_string(std::wstring_view{rawArguments[4]})); return 0;
+        }
+        if (argc == 2 && std::wcscmp(rawArguments[1], L"--reset-decoder") == 0) { libraries.reset(); return 0; }
+        if (argc == 2 && std::wcscmp(rawArguments[1], L"--licenses") == 0) {
+            for (unsigned id : {205u, 203u, 204u}) {
+                auto [bytes, size] = resource(id); DWORD written;
+                if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes, size, &written, nullptr) || written != size) return 1;
+            }
             return 0;
+        }
+        if (argc > 1 && !(argc == 2 && std::wcscmp(rawArguments[1], L"--runtime-check") == 0)) throw std::runtime_error("Unknown application arguments");
+        Handle instanceLock;
+        if (argc == 1) {
+            instanceLock.reset(CreateMutexW(nullptr, FALSE, L"Local\\mios"));
+            if (!instanceLock.get()) throw std::runtime_error("Create application instance lock failed");
+            if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                HWND existing = FindWindowW(L"mios", nullptr);
+                if (existing) { ShowWindow(existing, SW_RESTORE); SetForegroundWindow(existing); }
+                return 0;
+            }
+        }
+        libraries.load();
+        if (argc == 2) {
+            if ((avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR || (avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR) throw std::runtime_error("Bundled decoder version mismatch");
+            std::puts("Private decoder cache, SHA-256, secure loading and required ABI passed"); return 0;
         }
         ULONG tracing = TraceLoggingRegister(trace);
         if (tracing != ERROR_SUCCESS) throw std::runtime_error("Register native application events failed");
@@ -768,7 +777,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         WSACleanup(); winrt::uninit_apartment();
         if (result < 0) throw std::runtime_error("Process application messages failed");
         return 0;
-    } catch (const winrt::hresult_error &error) { MessageBoxW(nullptr, error.message().c_str(), L"mios", MB_OK | MB_ICONERROR); }
-      catch (const std::exception &error) { MessageBoxW(nullptr, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
+    } catch (const winrt::hresult_error &error) { if (*arguments) std::fwprintf(stderr, L"%ls\n", error.message().c_str()); else MessageBoxW(nullptr, error.message().c_str(), L"mios", MB_OK | MB_ICONERROR); }
+      catch (const std::exception &error) { if (*arguments) std::fprintf(stderr, "%s\n", error.what()); else MessageBoxW(nullptr, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
     return 1;
 }

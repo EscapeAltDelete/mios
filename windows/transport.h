@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <utility>
 
 struct Connection {
     std::wstring host, user, key, knownHosts, hostKeyAlias;
@@ -20,6 +21,8 @@ public:
     ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
     Handle(const Handle &) = delete;
     Handle &operator=(const Handle &) = delete;
+    Handle(Handle &&other) noexcept:value(std::exchange(other.value, nullptr)) {}
+    Handle &operator=(Handle &&other) noexcept { reset(std::exchange(other.value, nullptr)); return *this; }
     HANDLE get() const { return value; }
     void reset(HANDLE h = nullptr) { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = h; }
 };

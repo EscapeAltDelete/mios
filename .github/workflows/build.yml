@@ -91,12 +91,31 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
           & ./windows/assets.ps1 -OutputDirectory $env:MIOS_BUILD
           $assetPath = $env:MIOS_BUILD.Replace('\', '/')
+          $libraryPath = $env:MIOS_FFMPEG.Replace('\', '/') + '/bin'
+          $noticePath = (Resolve-Path THIRD-PARTY-NOTICES.txt).Path.Replace('\', '/')
+          $licencePath = (Resolve-Path licenses/FFmpeg-LGPL-2.1.txt).Path.Replace('\', '/')
+          $applicationLicencePath = (Resolve-Path LICENSE).Path.Replace('\', '/')
+          $utilHash = (Get-FileHash (Join-Path $env:MIOS_FFMPEG 'bin/avutil-61.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $captureHash = (Get-FileHash native-runtime/mios-capture -Algorithm SHA256).Hash.ToLowerInvariant()
+          $entitlementsHash = (Get-FileHash native-runtime/capture.entitlements -Algorithm SHA256).Hash.ToLowerInvariant()
+          $codecHash = (Get-FileHash (Join-Path $env:MIOS_FFMPEG 'bin/avcodec-63.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+          @"
+          #define MIOS_CAPTURE_SHA256 "$captureHash"
+          #define MIOS_ENTITLEMENTS_SHA256 "$entitlementsHash"
+          #define MIOS_AVUTIL_SHA256 "$utilHash"
+          #define MIOS_AVCODEC_SHA256 "$codecHash"
+          "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'dependency-hashes.h')
           $runtimePath = (Resolve-Path native-runtime).Path.Replace('\', '/')
           @"
           101 RCDATA "$runtimePath/mios-capture"
           102 RCDATA "$runtimePath/capture.entitlements"
           103 RCDATA "$runtimePath/version.txt"
           104 ICON "$assetPath/mios.ico"
+          201 RCDATA "$libraryPath/avutil-61.dll"
+          202 RCDATA "$libraryPath/avcodec-63.dll"
+          203 RCDATA "$noticePath"
+          204 RCDATA "$licencePath"
+          205 RCDATA "$applicationLicencePath"
           1 VERSIONINFO
           FILEVERSION 0,1,0,0
           PRODUCTVERSION 0,1,0,0
@@ -122,7 +141,7 @@ jobs:
             END
           END
           "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
-          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib'
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 /I"%MIOS_BUILD%" windows\runtime.cpp windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:avutil-61.dll /DELAYLOAD:avcodec-63.dll /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib bcrypt.lib delayimp.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 tests\decoder.cpp /Fo"%MIOS_BUILD%\decoder.obj" /Fe"%MIOS_BUILD%\mios-decoder-test.exe" /link d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -139,6 +158,16 @@ jobs:
           if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Colour contract test exceeded its 10-second execution budget' }
           Get-Content $output, $errors
           if ($process.ExitCode -ne 0) { throw "Colour/decoder contract tests failed: $($process.ExitCode)" }
+      - name: Test standalone runtime extraction and library ownership
+        shell: pwsh
+        run: |
+          foreach ($case in @('startup', 'reuse', 'repair', 'replacement', 'concurrency', 'links', 'permissions')) {
+            $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/runtime.ps1', '-Case', $case -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $build "runtime-$case.txt") -RedirectStandardError (Join-Path $build "runtime-$case-errors.txt")
+            if (-not $process.WaitForExit(18000)) { $process.Kill($true); throw "Portable runtime $case exceeded its 18-second process deadline" }
+            Get-Content (Join-Path $build "runtime-$case.txt"), (Join-Path $build "runtime-$case-errors.txt")
+            if ($process.ExitCode -ne 0) { throw "Portable runtime $case failed" }
+          }
       - name: Validate embedded source version
         shell: pwsh
         run: |
@@ -157,7 +186,7 @@ jobs:
           Copy-Item licenses -Destination $buildPath -Recurse
           Copy-Item (Join-Path $env:USERPROFILE 'Downloads/mios/ffmpeg/ffmpeg-9.0.2.tar.xz') -Destination $buildPath
           Copy-Item native-runtime/mios-ipad.zip -Destination $buildPath
-          $packageNames = @('mios.exe', 'avcodec-63.dll', 'avutil-61.dll', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'licenses')
+          $packageNames = @('mios.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'licenses')
           Compress-Archive -Path @($packageNames | ForEach-Object { Join-Path $buildPath $_ }) -DestinationPath (Join-Path $buildPath 'mios-windows.zip')
           $names = @('mios.exe', 'avcodec-63.dll', 'avutil-61.dll', 'mios-windows.zip', 'mios-ipad.zip', 'ffmpeg-9.0.2.tar.xz')
           $checksums = foreach ($name in $names) { (Get-FileHash (Join-Path $buildPath $name) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $name }
@@ -165,8 +194,8 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $buildPath 'mios-windows.zip'))
           try {
-            $actual = @($archive.Entries.FullName | Sort-Object)
-            if (Compare-Object -ReferenceObject @('LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt', 'avcodec-63.dll', 'avutil-61.dll', 'licenses/FFmpeg-LGPL-2.1.txt', 'mios.exe') -DifferenceObject $actual) { throw 'Windows package includes unexpected files' }
+            $actual = @($archive.Entries | Where-Object Name | ForEach-Object FullName | Sort-Object)
+            if (Compare-Object -ReferenceObject @('LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt', 'licenses/FFmpeg-LGPL-2.1.txt', 'mios.exe') -DifferenceObject $actual) { throw 'Windows package includes unexpected files' }
           } finally { $archive.Dispose() }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
