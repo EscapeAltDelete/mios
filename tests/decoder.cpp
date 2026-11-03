@@ -83,6 +83,7 @@ static DWORD WINAPI runViewer(void *argument) {
                     if (header.sequence != received) throw std::runtime_error("Stream boundary does not follow the received frames");
                     video.drain();
                     while (video.present(pending.empty() ? nullptr : &pending.front())) {
+                        video.waitForGPU();
                         if (viewer.consumerACKs) acknowledge(decoded);
                         ++decoded;
                         pending.pop_front();
@@ -108,6 +109,7 @@ static DWORD WINAPI runViewer(void *argument) {
                 video.submit(buffer.Get(), header);
                 QueryPerformanceCounter(&submitted);
                 while (video.present(pending.empty() ? nullptr : &pending.front())) {
+                    video.waitForGPU();
                     if (viewer.consumerACKs) acknowledge(decoded);
                     ++decoded;
                     pending.pop_front();
@@ -119,6 +121,7 @@ static DWORD WINAPI runViewer(void *argument) {
             }
             video.drain();
             while (video.present(pending.empty() ? nullptr : &pending.front())) {
+                video.waitForGPU();
                 if (viewer.consumerACKs) acknowledge(decoded);
                 ++decoded;
                 pending.pop_front();

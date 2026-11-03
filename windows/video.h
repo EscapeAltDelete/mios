@@ -66,7 +66,7 @@ class Video {
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputViews;
     DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
     Microsoft::WRL::Wrappers::Event completed;
-    uint64_t fenceValue = 0;
+    uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, outputWidth = 0, outputHeight = 0;
     uint32_t codec = 0;
     bool draining = false, started = false;
@@ -256,7 +256,25 @@ public:
         render(sample.Get(), displayedTransform);
         return true;
     }
-    void redraw() { if (displayed) render(displayed.Get(), displayedTransform); }
+    void redraw() { if (displayed) { waitForGPU(); render(displayed.Get(), displayedTransform); waitForGPU(); } }
+    HANDLE completionEvent() const { return completed.Get(); }
+    uint64_t completionDeadline() const { return fenceDeadline; }
+    bool gpuComplete() const {
+        uint64_t value = fence->GetCompletedValue();
+        if (value == UINT64_MAX) throw std::runtime_error("GPU completion fence reported device removal");
+        return value >= fenceValue;
+    }
+    void waitForGPU() {
+        bool cancelled = false;
+        HANDLE waits[] = {completed.Get(), stop};
+        while (!gpuComplete()) {
+            uint64_t now = GetTickCount64();
+            DWORD waited = WaitForMultipleObjects(cancelled ? 1 : 2, waits, FALSE,
+                fenceDeadline > now ? static_cast<DWORD>(fenceDeadline - now) : 0);
+            if (!cancelled && waited == WAIT_OBJECT_0 + 1) cancelled = true;
+            else if (waited != WAIT_OBJECT_0) throw std::runtime_error("GPU completion failed or timed out");
+        }
+    }
     void render(IMFSample *sample, uint64_t transform) {
         ComPtr<IMFMediaBuffer> buffer;
         ComPtr<IMFDXGIBuffer> surface;
@@ -304,18 +322,11 @@ public:
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = input.Get();
         check(videoContext->VideoProcessorBlt(processor.Get(), destination.Get(), 0, 1, &stream), "Present native decoded pixels through the GPU");
+        fenceDeadline = GetTickCount64() + 5000;
         check(fenceContext->Signal(fence.Get(), ++fenceValue), "Signal decoded texture consumption");
         check(swap->Present(0, 0), "Present completed frame");
         ++presentationCalls;
-        check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
-        HANDLE waits[] = {completed.Get(), stop};
-        DWORD waited = WaitForMultipleObjects(2, waits, FALSE, 5000);
-        if (waited == WAIT_OBJECT_0 + 1) {
-            // Cancellation still has to preserve the decoded surface's GPU lifetime.
-            if (WaitForSingleObject(completed.Get(), 5000) != WAIT_OBJECT_0) throw std::runtime_error("GPU completion timed out during cancellation");
-            throw std::runtime_error("GPU presentation cancelled");
-        }
-        if (waited != WAIT_OBJECT_0) throw std::runtime_error("GPU completion failed or timed out");
+        if (!gpuComplete()) check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
     }
     void drain() {
         if (!decoder || draining) return;

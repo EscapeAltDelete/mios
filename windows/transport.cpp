@@ -59,12 +59,17 @@ DWORD SSH::transfer(Pipe &pipe, void *bytes, DWORD size, bool writing, HANDLE ca
         ReadFile(pipe.parent.get(), bytes, size, &transferred, &pending);
     if (!ready && GetLastError() == ERROR_IO_PENDING) {
         bool renderEvents = &pipe == &output && activity;
-        HANDLE waits[] = {pending.hEvent, cancellation, renderEvents ? activity : nullptr};
+        HANDLE waits[] = {pending.hEvent, cancellation, renderEvents ? activity : nullptr, renderEvents ? completion : nullptr};
         DWORD result;
         for (;;) {
-            result = WaitForMultipleObjects(renderEvents ? 3 : 2, waits, FALSE, INFINITE);
-            if (renderEvents && result == WAIT_OBJECT_0 + 2) {
-                try { onActivity(); }
+            DWORD timeout = INFINITE;
+            if (renderEvents && completionDeadline) {
+                uint64_t now = GetTickCount64();
+                timeout = completionDeadline > now ? static_cast<DWORD>(completionDeadline - now) : 0;
+            }
+            result = WaitForMultipleObjects(renderEvents ? (completion ? 4 : 3) : 2, waits, FALSE, timeout);
+            if (renderEvents && (result == WAIT_OBJECT_0 + 2 || result == WAIT_OBJECT_0 + 3 || result == WAIT_TIMEOUT)) {
+                try { if (result == WAIT_OBJECT_0 + 2) onActivity(); else onCompletion(); }
                 catch (...) { CancelIoEx(pipe.parent.get(), &pending); GetOverlappedResult(pipe.parent.get(), &pending, &transferred, TRUE); throw; }
             } else break;
         }

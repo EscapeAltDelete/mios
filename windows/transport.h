@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -32,8 +33,9 @@ class SSH {
     HANDLE stop;
     std::thread errorReader;
     std::mutex control;
-    HANDLE activity = nullptr;
-    std::function<void()> onActivity;
+    HANDLE activity = nullptr, completion = nullptr;
+    uint64_t completionDeadline = 0;
+    std::function<void()> onActivity, onCompletion;
     DWORD transfer(Pipe &, void *, DWORD, bool, HANDLE);
 public:
     SSH(const Connection &, const std::wstring &command, HANDLE cancellation,
@@ -45,6 +47,8 @@ public:
     void write(const void *, DWORD);
     void finishInput();
     void setActivity(HANDLE event, std::function<void()> callback) { activity = event; onActivity = std::move(callback); }
+    void setCompletion(HANDLE event, std::function<void()> callback) { completion = event; onCompletion = std::move(callback); }
+    void setCompletionDeadline(uint64_t deadline) { completionDeadline = deadline; }
     DWORD wait();
 };
 

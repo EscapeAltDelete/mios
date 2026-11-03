@@ -271,59 +271,60 @@ void App::stream(Preferences prefs) {
             }
             MIOSWireFrame initial{};
             Video video(videoWindow, cancel.get(), &display);
-            ssh.setActivity(redraw.get(), [&video] { video.redraw(); });
-            std::set<std::pair<uint32_t, unsigned>> supported, rejected;
-            for (const auto &mode : available) {
-                auto pair = std::make_pair(mode.codec, mode.height);
-                if (supported.contains(pair) || rejected.contains(pair)) continue;
-                initial.codec = mode.codec; initial.height = static_cast<uint16_t>(mode.height); initial.width = static_cast<uint16_t>(mode.height * 3 / 4);
+            try {
+                ssh.setActivity(redraw.get(), [&video] { video.redraw(); });
+                std::set<std::pair<uint32_t, unsigned>> supported, rejected;
+                for (const auto &mode : available) {
+                    auto pair = std::make_pair(mode.codec, mode.height);
+                    if (supported.contains(pair) || rejected.contains(pair)) continue;
+                    initial.codec = mode.codec; initial.height = static_cast<uint16_t>(mode.height); initial.width = static_cast<uint16_t>(mode.height * 3 / 4);
+                    video.drain();
+                    try { video.configure(initial); supported.insert(pair); }
+                    catch (const std::exception &) { rejected.insert(pair); }
+                }
+                std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.height}); });
+                if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
                 video.drain();
-                try { video.configure(initial); supported.insert(pair); }
-                catch (const std::exception &) { rejected.insert(pair); }
-            }
-            std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.height}); });
-            if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
-            video.drain();
-            auto offered = std::make_unique<std::vector<Mode>>(available);
-            if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
-            if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
-                throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
-            uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
-            ssh.write(modeMessage, sizeof modeMessage);
-            controller = std::thread([&, this] {
-                try {
-                    HANDLE waits[] = {workerDone.get(), command.get()};
-                    bool stopped = false;
-                    for (;;) {
-                        DWORD result = WaitForMultipleObjects(2, waits, FALSE, 5000);
-                        if (result == WAIT_OBJECT_0) return;
-                        if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
-                        if (stopped) { SetEvent(cancel.get()); return; }
-                        if (disconnect.load()) {
-                            uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true;
-                            continue;
+                auto offered = std::make_unique<std::vector<Mode>>(available);
+                if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
+                if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
+                    throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
+                uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
+                ssh.write(modeMessage, sizeof modeMessage);
+                controller = std::thread([&, this] {
+                    try {
+                        HANDLE waits[] = {workerDone.get(), command.get()};
+                        bool stopped = false;
+                        for (;;) {
+                            DWORD result = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                            if (result == WAIT_OBJECT_0) return;
+                            if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
+                            if (stopped) { SetEvent(cancel.get()); return; }
+                            if (disconnect.load()) {
+                                uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true;
+                                continue;
+                            }
+                            std::vector<MIOSWireMode> pending;
+                            { std::lock_guard lock(mutex); pending.swap(changes); }
+                            for (const auto &mode : pending) {
+                                uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
+                                ssh.write(packet, sizeof packet);
+                            }
+                            if (requestResources.exchange(false)) {
+                                uint64_t request = MIOS_CONSUMER_RESOURCES; ssh.write(&request, sizeof request);
+                            }
+                            if (result == WAIT_TIMEOUT) { uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(heartbeat, sizeof heartbeat); }
                         }
-                        std::vector<MIOSWireMode> pending;
-                        { std::lock_guard lock(mutex); pending.swap(changes); }
-                        for (const auto &mode : pending) {
-                            uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
-                            ssh.write(packet, sizeof packet);
-                        }
-                        if (requestResources.exchange(false)) {
-                            uint64_t request = MIOS_CONSUMER_RESOURCES; ssh.write(&request, sizeof request);
-                        }
-                        if (result == WAIT_TIMEOUT) { uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(heartbeat, sizeof heartbeat); }
-                    }
-                } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
-            });
-            streaming = true;
-            uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, outputNS = 0;
-            MIOSWireFrame pending[2]{};
-            bool announceFrame = true;
-            uint64_t announcedTransform = UINT64_MAX;
-            auto consume = [&]() {
-                uint64_t begin = clockNS();
-                while (video.present(decoded < received ? &pending[decoded % 2] : nullptr)) {
+                    } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
+                });
+                streaming = true;
+                uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, outputNS = 0, outputFrames = 0, outputBegin = 0;
+                MIOSWireFrame pending[2]{};
+                bool announceFrame = true, gpuPending = false;
+                uint64_t announcedTransform = UINT64_MAX;
+                auto finish = [&]() {
+                    if (!gpuPending) return;
+                    video.waitForGPU();
                     const auto &source = pending[decoded % 2];
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
@@ -336,53 +337,73 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
                     ++decoded;
+                    ++outputFrames;
+                    outputNS += clockNS() - outputBegin;
+                    gpuPending = false;
+                    ssh.setCompletionDeadline(0);
+                };
+                auto consume = [&]() {
+                    while (!gpuPending) {
+                        uint64_t begin = clockNS();
+                        if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
+                        gpuPending = true; outputBegin = begin;
+                        ssh.setCompletionDeadline(video.completionDeadline());
+                        if (video.gpuComplete()) finish();
+                    }
+                };
+                auto finishReady = [&]() { while (gpuPending) { finish(); consume(); } };
+                ssh.setActivity(redraw.get(), [&] { video.redraw(); finish(); consume(); });
+                ssh.setCompletion(video.completionEvent(), [&] { finish(); consume(); });
+                MIOSWireFrame frame;
+                while (ssh.read(&frame, sizeof frame, true)) {
+                    uint64_t headerRead = clockNS();
+                    validate(frame, received);
+                    if (frame.magic == MIOS_BOUNDARY_MAGIC) {
+                        finishReady(); video.drain(); consume(); finishReady();
+                        if (decoded != received) throw std::runtime_error("Decoder did not consume the complete stream boundary");
+                        announceFrame = true;
+                        continue;
+                    }
+                    video.configure(frame);
+                    ComPtr<IMFMediaBuffer> buffer;
+                    check(MFCreateMemoryBuffer(frame.bytes, &buffer), "Allocate coded input");
+                    BYTE *bytes;
+                    check(buffer->Lock(&bytes, nullptr, nullptr), "Map coded input");
+                    try { ssh.read(bytes, frame.bytes); } catch (...) { buffer->Unlock(); throw; }
+                    check(buffer->Unlock(), "Unmap coded input"); check(buffer->SetCurrentLength(frame.bytes), "Set coded input size");
+                    finishReady();
+                    if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
+                    pending[received % 2] = frame;
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                        TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(clockNS(), "payload_ns"),
+                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
+                    ++received;
+                    video.submit(buffer.Get(), frame); consume();
+                    ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
+                    if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
+                    encodeNS += frame.encode_end_ns - frame.encode_start_ns;
+                    uint64_t now = clockNS(), elapsed = now - intervalStart;
+                    if (elapsed >= 1000000000) {
+                        wchar_t stats[256];
+                        wchar_t outputDuration[32];
+                        if (outputFrames) swprintf_s(outputDuration, L"%.1f ms", outputNS / (outputFrames * 1e6));
+                        else wcscpy_s(outputDuration, L"pending");
+                        swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  Output/render/ACK %s",
+                            prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC",
+                            sourceRotation(frame.transform_flags) % 2 ? frame.height : frame.width, sourceRotation(frame.transform_flags) % 2 ? frame.width : frame.height,
+                            (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
+                            encodeNS / (frames * 1e6), outputDuration);
+                        post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = outputFrames = 0;
+                    }
                 }
-                outputNS += clockNS() - begin;
-            };
-            MIOSWireFrame frame;
-            while (ssh.read(&frame, sizeof frame, true)) {
-                uint64_t headerRead = clockNS();
-                validate(frame, received);
-                if (frame.magic == MIOS_BOUNDARY_MAGIC) {
-                    video.drain(); consume();
-                    if (decoded != received) throw std::runtime_error("Decoder did not consume the complete stream boundary");
-                    announceFrame = true;
-                    continue;
-                }
-                video.configure(frame);
-                ComPtr<IMFMediaBuffer> buffer;
-                check(MFCreateMemoryBuffer(frame.bytes, &buffer), "Allocate coded input");
-                BYTE *bytes;
-                check(buffer->Lock(&bytes, nullptr, nullptr), "Map coded input");
-                try { ssh.read(bytes, frame.bytes); } catch (...) { buffer->Unlock(); throw; }
-                check(buffer->Unlock(), "Unmap coded input"); check(buffer->SetCurrentLength(frame.bytes), "Set coded input size");
-                if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                pending[received % 2] = frame;
-                TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
-                    TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(clockNS(), "payload_ns"),
-                    TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
-                ++received;
-                video.submit(buffer.Get(), frame); consume();
-                ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
-                if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
-                encodeNS += frame.encode_end_ns - frame.encode_start_ns;
-                uint64_t now = clockNS(), elapsed = now - intervalStart;
-                if (elapsed >= 1000000000) {
-                    wchar_t stats[256];
-                    swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  Output/render/ACK %.1f ms",
-                        prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC",
-                        sourceRotation(frame.transform_flags) % 2 ? frame.height : frame.width, sourceRotation(frame.transform_flags) % 2 ? frame.width : frame.height,
-                        (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
-                        encodeNS / (frames * 1e6), outputNS / (frames * 1e6));
-                    post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = 0;
-                }
-            }
-            video.drain(); consume();
-            if (decoded != received) throw std::runtime_error("Decoder did not consume all delivered frames");
-            SetEvent(workerDone.get()); controller.join();
-            ssh.setActivity(nullptr, {});
-            if (ssh.wait()) throw std::runtime_error("The native capture component exited with an error");
-            if (!disconnect.load()) throw std::runtime_error("The device ended the stream unexpectedly");
+                finishReady(); video.drain(); consume(); finishReady();
+                if (decoded != received) throw std::runtime_error("Decoder did not consume all delivered frames");
+                SetEvent(workerDone.get()); controller.join();
+                ssh.setActivity(nullptr, {});
+                ssh.setCompletion(nullptr, {});
+                if (ssh.wait()) throw std::runtime_error("The native capture component exited with an error");
+                if (!disconnect.load()) throw std::runtime_error("The device ended the stream unexpectedly");
+            } catch (...) { video.waitForGPU(); throw; }
         } catch (...) {
             SetEvent(workerDone.get());
             SetEvent(cancel.get());
