@@ -78,6 +78,7 @@ SOCKET USB::mux() {
     SOCKET socket = own(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_port = htons(27015); endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socketCheck(connect(socket, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0, "Connect Apple USB service");
+    if (WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
     return socket;
 }
 

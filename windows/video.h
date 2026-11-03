@@ -232,6 +232,8 @@ public:
         check(surface->GetSubresourceIndex(&subresource), "Get decoded surface index");
         D3D11_TEXTURE2D_DESC layout;
         texture->GetDesc(&layout);
+        if (!(layout.BindFlags & D3D11_BIND_DECODER) || layout.CPUAccessFlags || layout.Usage != D3D11_USAGE_DEFAULT)
+            throw std::runtime_error("Decoder output is not a native GPU decode target: bind flags " + std::to_string(layout.BindFlags));
         if (layout.Format != DXGI_FORMAT_NV12 || layout.Width < width || layout.Height < height || layout.MipLevels != 1 || subresource >= layout.ArraySize)
             throw std::runtime_error("Unexpected native decoded texture layout");
         RECT client;

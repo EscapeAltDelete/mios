@@ -303,10 +303,18 @@ void App::stream(Preferences prefs) {
             streaming = true;
             uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
             MIOSWireFrame pending[2]{};
+            bool announceFrame = true;
+            uint64_t announcedTransform = UINT64_MAX;
             auto consume = [&]() {
                 uint64_t begin = clockNS();
                 while (video.present(pending[decoded % 2].transform_flags)) {
                     const auto &source = pending[decoded % 2];
+                    if (announceFrame || announcedTransform != source.transform_flags) {
+                        unsigned rotation = sourceRotation(source.transform_flags);
+                        post(std::wstring(prefs.usb ? L"USB" : L"LAN") + L" · " + (source.codec == 0x61766331 ? L"H.264 " : L"HEVC ") +
+                            std::to_wstring(rotation % 2 ? source.height : source.width) + L" × " + std::to_wstring(rotation % 2 ? source.width : source.height) + L" · Connected");
+                        announceFrame = false; announcedTransform = source.transform_flags;
+                    }
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
@@ -322,6 +330,7 @@ void App::stream(Preferences prefs) {
                 if (frame.magic == MIOS_BOUNDARY_MAGIC) {
                     video.drain(); consume();
                     if (decoded != received) throw std::runtime_error("Decoder did not consume the complete stream boundary");
+                    announceFrame = true;
                     continue;
                 }
                 video.configure(frame);
@@ -446,14 +455,19 @@ void App::apply() {
         if (std::find(modes.begin(), modes.end(), next.mode) == modes.end()) throw std::runtime_error("This combination is not supported by both devices");
     }
     save(next);
-    if (running && next.mode != preferences.mode) {
+    bool streamChanged = next.mode != preferences.mode;
+    bool connectionChanged = next.usb != preferences.usb || next.connection.host != preferences.connection.host ||
+        next.connection.user != preferences.connection.user || next.connection.key != preferences.connection.key || next.connection.knownHosts != preferences.connection.knownHosts;
+    if (running && streamChanged) {
         { std::lock_guard lock(mutex); changes.push_back(next.mode.wire()); }
         SetEvent(command.get());
     }
     display.rotation = next.rotation; display.stretch = next.stretch;
     SetEvent(redraw.get());
     preferences = next;
-    SetWindowTextW(status, running ? L"Settings requested. Connection changes take effect on reconnect." : L"Settings saved. Ready to connect.");
+    if (!running) SetWindowTextW(status, L"Settings saved. Ready to connect.");
+    else if (connectionChanged) SetWindowTextW(status, L"Connection settings saved. Reconnect to apply them.");
+    else if (streamChanged) SetWindowTextW(status, L"Applying stream settings…");
 }
 
 void App::toggleFullscreen() {
