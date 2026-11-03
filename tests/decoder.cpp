@@ -75,7 +75,7 @@ static DWORD WINAPI runViewer(void *argument) {
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
         {
-            Video video(viewer.window, viewer.stop, header);
+            Video video(viewer.window, viewer.stop);
             std::deque<MIOSWireFrame> pending;
             for (;;) {
                 if (header.magic == MIOS_BOUNDARY_MAGIC) {

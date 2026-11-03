@@ -95,7 +95,8 @@ jobs:
         run: |
           $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios.exe'
           $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/app-version.txt'
-          $process = Start-Process -FilePath $exe -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $output
+          $process = Start-Process -FilePath $exe -ArgumentList '--version' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output
+          if (-not $process.WaitForExit(15000)) { $process.Kill($true); throw 'Application version test exceeded its 15-second execution budget' }
           if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA) { throw 'Application and embedded capture versions do not match the built commit' }
           $information = (Get-Item $exe).VersionInfo
           if ($information.ProductName -ne 'mios' -or $information.CompanyName -ne 'escapealtdelete') { throw 'Application identity resources are incorrect' }

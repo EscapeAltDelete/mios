@@ -270,8 +270,7 @@ void App::stream(Preferences prefs) {
                 available.push_back(mode);
             }
             MIOSWireFrame initial{};
-            initial.codec = 0x61766331; initial.width = 1620; initial.height = 2160;
-            Video video(videoWindow, cancel.get(), initial, &display);
+            Video video(videoWindow, cancel.get(), &display);
             ssh.setActivity(redraw.get(), [&video] { video.redraw(); });
             std::set<std::pair<uint32_t, unsigned>> supported, rejected;
             for (const auto &mode : available) {
@@ -318,7 +317,7 @@ void App::stream(Preferences prefs) {
                 } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
             });
             streaming = true;
-            uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, gpuNS = 0;
+            uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, outputNS = 0;
             MIOSWireFrame pending[2]{};
             bool announceFrame = true;
             uint64_t announcedTransform = UINT64_MAX;
@@ -338,7 +337,7 @@ void App::stream(Preferences prefs) {
                     if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
                     ++decoded;
                 }
-                gpuNS += clockNS() - begin;
+                outputNS += clockNS() - begin;
             };
             MIOSWireFrame frame;
             while (ssh.read(&frame, sizeof frame, true)) {
@@ -370,12 +369,12 @@ void App::stream(Preferences prefs) {
                 uint64_t now = clockNS(), elapsed = now - intervalStart;
                 if (elapsed >= 1000000000) {
                     wchar_t stats[256];
-                    swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  GPU consumption %.1f ms",
+                    swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  Output/render/ACK %.1f ms",
                         prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC",
                         sourceRotation(frame.transform_flags) % 2 ? frame.height : frame.width, sourceRotation(frame.transform_flags) % 2 ? frame.width : frame.height,
                         (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
-                        encodeNS / (frames * 1e6), gpuNS / (frames * 1e6));
-                    post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = gpuNS = 0;
+                        encodeNS / (frames * 1e6), outputNS / (frames * 1e6));
+                    post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = 0;
                 }
             }
             video.drain(); consume();

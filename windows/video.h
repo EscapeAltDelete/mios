@@ -109,7 +109,7 @@ class Video {
 
 public:
     uint64_t presentationCalls = 0;
-    Video(HWND target, HANDLE cancellation, const MIOSWireFrame &frame, DisplaySettings *settings = nullptr):window(target),stop(cancellation),display(settings) {
+    Video(HWND target, HANDLE cancellation, DisplaySettings *settings = nullptr):window(target),stop(cancellation),display(settings) {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels, 2, D3D11_SDK_VERSION, &device, nullptr, &context), "Create hardware D3D11 device");
@@ -146,7 +146,6 @@ public:
         ComPtr<IDXGISwapChain2> latency;
         check(swap.As(&latency), "Get swap chain latency control");
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
-        configure(frame);
     }
     void configure(const MIOSWireFrame &frame) {
         if (decoder && frame.codec == codec && frame.width == width && frame.height == height) {
