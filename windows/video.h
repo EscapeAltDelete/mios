@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include "../common/protocol.h"
 
