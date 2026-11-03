@@ -131,6 +131,10 @@ public:
     uint64_t presentationCalls = 0;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
     uint64_t inputViewCreations = 0, outputViewCreations = 0;
+    ID3D11Texture2D *decodedTexture(UINT &slice) const {
+        slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(displayed->data[1]));
+        return reinterpret_cast<ID3D11Texture2D *>(displayed->data[0]);
+    }
 #endif
     Video(HWND target, HANDLE cancellation, DisplaySettings *settings = nullptr):window(target),stop(cancellation),display(settings) {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -289,7 +293,7 @@ public:
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
             inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
             inputDescription.Texture2D.ArraySlice = subresource;
-            check(video->CreateVideoProcessorInputView(texture.Get(), enumerator.Get(), &inputDescription, &input), "Import decoded texture without readback");
+            check(video->CreateVideoProcessorInputView(texture, enumerator.Get(), &inputDescription, &input), "Import decoded texture without readback");
 #ifdef MIOS_VIDEO_DIAGNOSTICS
             ++inputViewCreations;
 #endif

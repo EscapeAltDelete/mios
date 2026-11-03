@@ -1,14 +1,51 @@
 #define MIOS_VIDEO_DIAGNOSTICS
 #include "../windows/video.h"
 #include <deque>
+#include <bcrypt.h>
 struct Viewer {
     HWND window = nullptr;
     HANDLE stop = nullptr;
     const wchar_t *input = nullptr, *report = nullptr;
-    bool consumerACKs = false;
+    bool consumerACKs = false, verifyPixels = false;
     std::atomic<int> result{1};
 };
 
+
+static std::string decodedHash(Video &video, UINT width, UINT height) {
+    UINT slice;
+    auto *texture = video.decodedTexture(slice);
+    D3D11_TEXTURE2D_DESC layout;
+    texture->GetDesc(&layout);
+    auto stagingLayout = layout;
+    stagingLayout.ArraySize = 1; stagingLayout.BindFlags = stagingLayout.MiscFlags = 0;
+    stagingLayout.Usage = D3D11_USAGE_STAGING; stagingLayout.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> staging;
+    texture->GetDevice(&device); device->GetImmediateContext(&context);
+    check(device->CreateTexture2D(&stagingLayout, nullptr, &staging), "Create fidelity readback texture");
+    context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture, slice, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    check(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Read decoded fidelity pixels");
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    BYTE digest[32];
+    try {
+        check(HRESULT_FROM_NT(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0)), "Create pixel hash");
+        for (UINT plane = 0; plane < 2; ++plane)
+            for (UINT y = 0; y < (plane ? height / 2 : height); ++y)
+                check(HRESULT_FROM_NT(BCryptHashData(hash, static_cast<BYTE *>(mapped.pData) +
+                    static_cast<size_t>(mapped.RowPitch) * (y + (plane ? layout.Height : 0)), width, 0)), "Hash visible decoded pixels");
+        check(HRESULT_FROM_NT(BCryptFinishHash(hash, digest, sizeof digest, 0)), "Complete pixel hash");
+    } catch (...) {
+        if (hash) BCryptDestroyHash(hash);
+        context->Unmap(staging.Get(), 0);
+        throw;
+    }
+    BCryptDestroyHash(hash); context->Unmap(staging.Get(), 0);
+    std::string text;
+    for (BYTE value : digest) { char hex[3]; std::snprintf(hex, sizeof hex, "%02x", value); text += hex; }
+    return text;
+}
 
 static bool readAll(HANDLE input, void *data, DWORD size, bool allowEnd = false) {
     DWORD offset = 0;
@@ -69,6 +106,7 @@ static DWORD WINAPI runViewer(void *argument) {
         }
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
+        std::vector<std::string> hashes;
         uint64_t received = 0, decoded = 0, presentations = 0, inputViews = 0, outputViews = 0;
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
@@ -81,6 +119,7 @@ static DWORD WINAPI runViewer(void *argument) {
                     video.drain();
                     while (video.present(pending.empty() ? nullptr : &pending.front())) {
                         video.waitForGPU();
+                        if (viewer.verifyPixels) hashes.push_back(decodedHash(video, pending.front().width, pending.front().height));
                         if (viewer.consumerACKs) acknowledge(decoded);
                         ++decoded;
                         pending.pop_front();
@@ -100,6 +139,7 @@ static DWORD WINAPI runViewer(void *argument) {
                 QueryPerformanceCounter(&submitted);
                 while (video.present(pending.empty() ? nullptr : &pending.front())) {
                     video.waitForGPU();
+                    if (viewer.verifyPixels) hashes.push_back(decodedHash(video, pending.front().width, pending.front().height));
                     if (viewer.consumerACKs) acknowledge(decoded);
                     ++decoded;
                     pending.pop_front();
@@ -112,6 +152,7 @@ static DWORD WINAPI runViewer(void *argument) {
             video.drain();
             while (video.present(pending.empty() ? nullptr : &pending.front())) {
                 video.waitForGPU();
+                if (viewer.verifyPixels) hashes.push_back(decodedHash(video, pending.front().width, pending.front().height));
                 if (viewer.consumerACKs) acknowledge(decoded);
                 ++decoded;
                 pending.pop_front();
@@ -123,6 +164,8 @@ static DWORD WINAPI runViewer(void *argument) {
         if (_wfopen_s(&report, viewer.report, L"wb") || !report) throw std::runtime_error("Create hardware decoder report failed");
         std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"input_views_created\":%llu,\"output_views_created\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations), static_cast<unsigned long long>(inputViews), static_cast<unsigned long long>(outputViews));
         for (size_t i = 0; i < decode.size(); ++i) std::fprintf(report, "%s{\"submit_ns\":%llu,\"receive_and_present_ns\":%llu}", i ? "," : "", static_cast<unsigned long long>(decode[i]), static_cast<unsigned long long>(present[i]));
+        std::fprintf(report, "],\"visible_nv12_sha256\":[");
+        for (size_t i = 0; i < hashes.size(); ++i) std::fprintf(report, "%s\"%s\"", i ? "," : "", hashes[i].c_str());
         std::fprintf(report, "]}\n");
         std::fclose(report);
         if (received != decoded) throw std::runtime_error("Native decoder did not return every access unit");
@@ -194,8 +237,8 @@ int wmain(int argc, wchar_t **argv) {
             std::fprintf(stderr, "%s\n", error.what()); return 1;
         }
     }
-    if ((argc != 3 && argc != 4) || (argc == 4 && std::wcscmp(argv[3], L"--consumer-acks") != 0)) {
-        std::fprintf(stderr, "Usage: mios-decoder-test --self-test | encoded.mios|- report.json [--consumer-acks]\n"); return 2;
+    if ((argc != 3 && argc != 4) || (argc == 4 && std::wcscmp(argv[3], L"--consumer-acks") != 0 && std::wcscmp(argv[3], L"--verify-pixels") != 0)) {
+        std::fprintf(stderr, "Usage: mios-decoder-test --self-test | encoded.mios|- report.json [--consumer-acks|--verify-pixels]\n"); return 2;
     }
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         std::fprintf(stderr, "Enable native per-monitor pixel coordinates failed\n"); return 1;
@@ -207,7 +250,8 @@ int wmain(int argc, wchar_t **argv) {
     if (!RegisterClassW(&cls)) { std::fprintf(stderr, "Register diagnostic window failed\n"); return 1; }
     Viewer viewer;
     viewer.input = argv[1]; viewer.report = argv[2];
-    viewer.consumerACKs = argc == 4;
+    viewer.consumerACKs = argc == 4 && std::wcscmp(argv[3], L"--consumer-acks") == 0;
+    viewer.verifyPixels = argc == 4 && std::wcscmp(argv[3], L"--verify-pixels") == 0;
     viewer.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     viewer.window = CreateWindowExW(0, cls.lpszClassName, L"mios hardware decoder validation", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 960, nullptr, nullptr, instance, nullptr);

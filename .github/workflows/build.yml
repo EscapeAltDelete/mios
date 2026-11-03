@@ -65,16 +65,28 @@ jobs:
         with:
           name: ipad-runtime
           path: native-runtime
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: ffmpeg-cache
         with:
           path: ~/Downloads/mios/ffmpeg
           key: ffmpeg-9.0.2-msvc14.44-sdk26100-nasm3.01-${{ hashFiles('windows/ffmpeg.*') }}
-      - name: Build Windows application and decoder acceptance test
+      - name: Build pinned hardware decoder dependency
+        id: ffmpeg
         shell: pwsh
         run: |
           $env:MIOS_VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version '[18.11,18.12)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
           if (-not $env:MIOS_VS) { throw 'Required Visual Studio 18.11 installation with MSVC 14.44 is absent' }
           & ./windows/ffmpeg.ps1 -VisualStudio $env:MIOS_VS
+          "MIOS_VS=$env:MIOS_VS" >> $env:GITHUB_ENV
+          "MIOS_FFMPEG=$env:MIOS_FFMPEG" >> $env:GITHUB_ENV
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/Downloads/mios/ffmpeg
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - name: Build Windows application and decoder acceptance test
+        shell: pwsh
+        run: |
           $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
           New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
           & ./windows/assets.ps1 -OutputDirectory $env:MIOS_BUILD
@@ -110,9 +122,9 @@ jobs:
             END
           END
           "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
-          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /I"%MIOS_FFMPEG%\include" windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\lib" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib'
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /I"%MIOS_FFMPEG%\include" windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /I"%MIOS_FFMPEG%\include" tests\decoder.cpp /Fo"%MIOS_BUILD%\decoder.obj" /Fe"%MIOS_BUILD%\mios-decoder-test.exe" /link d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\lib" avcodec.lib avutil.lib ole32.lib user32.lib'
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /I"%MIOS_FFMPEG%\include" tests\decoder.cpp /Fo"%MIOS_BUILD%\decoder.obj" /Fe"%MIOS_BUILD%\mios-decoder-test.exe" /link d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX tests\transport_acceptance.cpp "%MIOS_BUILD%\transport.obj" "%MIOS_BUILD%\usb.obj" /Fo"%MIOS_BUILD%\transport_acceptance.obj" /Fe"%MIOS_BUILD%\mios-transport-test.exe" /link ole32.lib shlwapi.lib xmllite.lib ws2_32.lib d3d11.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
