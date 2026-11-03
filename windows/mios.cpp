@@ -212,13 +212,12 @@ static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
 }
 
 void App::stream(Preferences prefs) {
-    bool media = false, apartment = false;
+    bool apartment = false;
     std::thread controller;
     std::string lastError;
     std::mutex errorMutex;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
-        check(MFStartup(MF_VERSION), "Initialize Media Foundation"); media = true;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
@@ -368,13 +367,9 @@ void App::stream(Preferences prefs) {
                         continue;
                     }
                     video.configure(frame);
-                    ComPtr<IMFMediaBuffer> buffer;
-                    check(MFCreateMemoryBuffer(frame.bytes, &buffer), "Allocate coded input");
-                    BYTE *bytes;
-                    check(buffer->Lock(&bytes, nullptr, nullptr), "Map coded input");
-                    uint64_t payloadRead;
-                    try { ssh.read(bytes, frame.bytes); payloadRead = clockNS(); } catch (...) { buffer->Unlock(); throw; }
-                    check(buffer->Unlock(), "Unmap coded input"); check(buffer->SetCurrentLength(frame.bytes), "Set coded input size");
+                    auto *bytes = video.input(frame.bytes);
+                    ssh.read(bytes, frame.bytes);
+                    uint64_t payloadRead = clockNS();
                     finishReady();
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
                     pending[received % 2] = frame;
@@ -382,7 +377,7 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
                     ++received;
-                    video.submit(buffer.Get(), frame); consume();
+                    video.submit(frame); consume();
                     ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                     if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
                     encodeNS += frame.encode_end_ns - frame.encode_start_ns;
@@ -419,7 +414,6 @@ void App::stream(Preferences prefs) {
     SetEvent(workerDone.get());
     streaming = false;
     if (controller.joinable()) controller.join();
-    if (media) MFShutdown();
     if (apartment) winrt::uninit_apartment();
     PostMessageW(window, FinishedMessage, 0, 0);
 }

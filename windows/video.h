@@ -3,11 +3,12 @@
 #include <d3d10_1.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
-#include <mfapi.h>
-#include <mfidl.h>
-#include <mftransform.h>
-#include <mferror.h>
-#include <codecapi.h>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
+}
+#include <memory>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 #include <algorithm>
@@ -28,6 +29,19 @@ static void check(HRESULT status, const char *operation) {
         throw std::runtime_error(text);
     }
 }
+
+static void checkAV(int status, const char *operation) {
+    if (status < 0) {
+        char text[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(status, text, sizeof text);
+        throw std::runtime_error(std::string(operation) + ": " + text);
+    }
+}
+
+struct FreeCodec { void operator()(AVCodecContext *p) const { avcodec_free_context(&p); } };
+struct FreeFrame { void operator()(AVFrame *p) const { av_frame_free(&p); } };
+struct FreePacket { void operator()(AVPacket *p) const { av_packet_free(&p); } };
+struct FreeBuffer { void operator()(AVBufferRef *p) const { av_buffer_unref(&p); } };
 
 inline unsigned sourceRotation(uint64_t transform) {
     if (transform == 0) return 0;
@@ -56,8 +70,8 @@ class Video {
     ComPtr<ID3D11VideoContext1> videoContext;
     ComPtr<ID3D11DeviceContext4> fenceContext;
     ComPtr<ID3D11Fence> fence;
-    ComPtr<IMFDXGIDeviceManager> manager;
-    ComPtr<IMFTransform> decoder;
+    std::unique_ptr<AVBufferRef, FreeBuffer> hardware;
+    std::unique_ptr<AVCodecContext, FreeCodec> decoder;
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     ComPtr<ID3D11VideoProcessor> processor;
@@ -73,23 +87,9 @@ class Video {
     HWND window;
     HANDLE stop;
     DisplaySettings *display;
-    ComPtr<IMFSample> displayed;
+    std::unique_ptr<AVFrame, FreeFrame> displayed{av_frame_alloc()}, output{av_frame_alloc()};
+    std::unique_ptr<AVPacket, FreePacket> packet{av_packet_alloc()};
     uint64_t displayedTransform = 0;
-
-    void outputType() {
-        for (DWORD index = 0;; ++index) {
-            ComPtr<IMFMediaType> type;
-            HRESULT status = decoder->GetOutputAvailableType(0, index, &type);
-            if (status == MF_E_NO_MORE_TYPES) throw std::runtime_error("Decoder has no native NV12 output");
-            check(status, "Get decoder output type");
-            GUID format;
-            check(type->GetGUID(MF_MT_SUBTYPE, &format), "Get output subtype");
-            if (format == MFVideoFormat_NV12) {
-                check(decoder->SetOutputType(0, type.Get(), 0), "Set GPU NV12 output");
-                return;
-            }
-        }
-    }
 
     void resize(UINT w, UINT h) {
         destination.Reset(); inputViews.clear(); inputTexture.Reset();
@@ -147,9 +147,15 @@ public:
         check(fenceDevice->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "Create GPU completion fence");
         completed.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!completed.IsValid()) throw std::runtime_error("Create GPU completion event failed");
-        UINT token;
-        check(MFCreateDXGIDeviceManager(&token, &manager), "Create decoder device manager");
-        check(manager->ResetDevice(device.Get(), token), "Bind hardware decoder device");
+        if (!displayed || !output || !packet) throw std::bad_alloc();
+        av_log_set_level(AV_LOG_ERROR);
+        hardware.reset(av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA));
+        if (!hardware) throw std::bad_alloc();
+        auto *hw = reinterpret_cast<AVHWDeviceContext *>(hardware->data);
+        auto *d3d = static_cast<AVD3D11VADeviceContext *>(hw->hwctx);
+        d3d->device = device.Get();
+        d3d->device->AddRef();
+        checkAV(av_hwdevice_ctx_init(hardware.get()), "Initialize hardware decode device");
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
@@ -172,91 +178,77 @@ public:
     }
     void configure(const MIOSWireFrame &frame) {
         if (decoder && frame.codec == codec && frame.width == width && frame.height == height) {
-            if (draining) {
-                if (started) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Resume decoder stream");
-                draining = false;
-            }
+            if (draining) { avcodec_flush_buffers(decoder.get()); draining = false; started = false; }
             return;
         }
         if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
-        if (started) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0), "Release old decoder stream");
-        started = false;
-        displayed.Reset();
-        inputViews.clear(); inputTexture.Reset();
-        decoder.Reset();
+        av_frame_unref(displayed.get()); av_frame_unref(output.get());
+        inputViews.clear(); inputTexture.Reset(); decoder.reset();
         if (width != frame.width || height != frame.height) { processor.Reset(); enumerator.Reset(); }
         width = frame.width; height = frame.height; codec = frame.codec;
-        MFT_REGISTER_TYPE_INFO input = {MFMediaType_Video, frame.codec == 0x68766331 ? MFVideoFormat_HEVC : MFVideoFormat_H264};
-        IMFActivate **activations = nullptr;
-        UINT count = 0;
-        check(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            &input, nullptr, &activations, &count), "Discover native decoder");
-        for (UINT i = 0; i < count; ++i) {
-            ComPtr<IMFTransform> candidate;
-            ComPtr<IMFAttributes> attributes;
-            UINT32 aware = FALSE;
-            HRESULT status = activations[i]->ActivateObject(IID_PPV_ARGS(&candidate));
-            if (SUCCEEDED(status) && SUCCEEDED(candidate->GetAttributes(&attributes)) &&
-                SUCCEEDED(attributes->GetUINT32(MF_SA_D3D11_AWARE, &aware)) && aware && !decoder) decoder = candidate;
-            activations[i]->Release();
-        }
-        CoTaskMemFree(activations);
-        if (!decoder) throw std::runtime_error("No synchronous D3D11-aware decoder for this codec");
-        ComPtr<IMFAttributes> attributes;
-        check(decoder->GetAttributes(&attributes), "Get decoder attributes");
-        check(attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE), "Set native low-latency decoding");
-        check(decoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(manager.Get())), "Attach hardware decoder manager");
-        ComPtr<IMFMediaType> type;
-        check(MFCreateMediaType(&type), "Create decoder input type");
-        check(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "Set video input");
-        check(type->SetGUID(MF_MT_SUBTYPE, input.guidSubtype), "Set coded format");
-        check(MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height), "Set native dimensions");
-        check(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive), "Set progressive input");
-        check(MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1), "Set square pixels");
-        check(decoder->SetInputType(0, type.Get(), 0), "Configure hardware decoder input");
-        outputType();
-        draining = false;
+        D3D11_VIDEO_DECODER_DESC description{};
+        description.Guid = codec == MIOS_CODEC_HEVC ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
+        description.SampleWidth = width; description.SampleHeight = height; description.OutputFormat = DXGI_FORMAT_NV12;
+        UINT configurations = 0;
+        check(video->GetVideoDecoderConfigCount(&description, &configurations), "Inspect native hardware decoder capability");
+        if (!configurations) throw std::runtime_error("GPU does not support this codec and resolution");
+        const AVCodec *implementation = avcodec_find_decoder(codec == MIOS_CODEC_HEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+        if (!implementation) throw std::runtime_error("Required decoder is unavailable");
+        bool supported = false;
+        for (int i = 0; const auto *config = avcodec_get_hw_config(implementation, i); ++i)
+            supported |= config->pix_fmt == AV_PIX_FMT_D3D11 && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX);
+        if (!supported) throw std::runtime_error("Required D3D11VA decoder is unavailable");
+        decoder.reset(avcodec_alloc_context3(implementation));
+        if (!decoder) throw std::bad_alloc();
+        decoder->hw_device_ctx = av_buffer_ref(hardware.get());
+        if (!decoder->hw_device_ctx) throw std::bad_alloc();
+        decoder->get_format = [](AVCodecContext *, const AVPixelFormat *formats) {
+            for (; *formats != AV_PIX_FMT_NONE; ++formats) if (*formats == AV_PIX_FMT_D3D11) return *formats;
+            return AV_PIX_FMT_NONE;
+        };
+        decoder->width = static_cast<int>(width); decoder->height = static_cast<int>(height);
+        decoder->max_pixels = 2176LL * 2176;
+        decoder->thread_count = 1; decoder->thread_type = 0;
+        decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        decoder->pkt_timebase = {1, 1000000000};
+        checkAV(avcodec_open2(decoder.get(), implementation, nullptr), "Open hardware decoder");
+        draining = started = false;
     }
-    void submit(IMFMediaBuffer *buffer, const MIOSWireFrame &frame) {
-        if (!started) {
-            check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Start coded stream");
-            started = true;
-        }
-        ComPtr<IMFSample> sample;
-        check(MFCreateSample(&sample), "Create coded sample");
-        check(sample->AddBuffer(buffer), "Attach encoded bytes");
-        check(sample->SetSampleTime(frame.presentation_ns / 100), "Set source presentation timestamp");
-        if (frame.keyframe) check(sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE), "Mark keyframe");
-        check(decoder->ProcessInput(0, sample.Get(), 0), "Submit compressed frame");
+    uint8_t *input(uint32_t size) {
+        av_packet_unref(packet.get());
+        checkAV(av_new_packet(packet.get(), static_cast<int>(size)), "Allocate compressed packet");
+        return packet->data;
     }
-
+    void submit(const MIOSWireFrame &frame) {
+        packet->pts = packet->dts = frame.presentation_ns;
+        if (frame.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
+        checkAV(avcodec_send_packet(decoder.get(), packet.get()), "Submit compressed frame");
+        av_packet_unref(packet.get());
+        started = true;
+    }
     bool present(const MIOSWireFrame *expected) {
         if (!started) return false;
-        MFT_OUTPUT_DATA_BUFFER output{};
-        DWORD flags = 0;
-        HRESULT status = decoder->ProcessOutput(0, 1, &output, &flags);
-        if (output.pEvents) output.pEvents->Release();
-        ComPtr<IMFSample> sample;
-        sample.Attach(output.pSample);
-        if (status == MF_E_TRANSFORM_NEED_MORE_INPUT) return false;
-        if (status == MF_E_TRANSFORM_STREAM_CHANGE) { outputType(); return present(expected); }
-        check(status, "Receive hardware decoded frame");
-        if (!sample) throw std::runtime_error("Hardware decoder did not supply its output sample");
+        int status = avcodec_receive_frame(decoder.get(), output.get());
+        if (status == AVERROR(EAGAIN) || (status == AVERROR_EOF && draining)) return false;
+        checkAV(status, "Receive hardware decoded frame");
         if (!expected) throw std::runtime_error("Decoder returned an unexpected extra frame");
-        LONGLONG timestamp;
-        check(sample->GetSampleTime(&timestamp), "Read decoded frame timestamp");
-        if (timestamp != expected->presentation_ns / 100) throw std::runtime_error("Decoded frame does not match its source metadata");
+        if (output->format != AV_PIX_FMT_D3D11 || output->width != static_cast<int>(width) ||
+            output->height != static_cast<int>(height) || output->pts != expected->presentation_ns)
+            throw std::runtime_error("Decoded frame does not match its source metadata");
+        if (output->color_primaries != expected->color_primaries || output->color_trc != expected->transfer_function ||
+            output->colorspace != expected->ycbcr_matrix || output->color_range != AVCOL_RANGE_MPEG)
+            throw std::runtime_error("Decoded colour metadata does not match its source");
         auto colour = sourceColourSpace(*expected);
         if (inputColour != colour) {
             inputColour = colour;
             if (processor) videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, inputColour);
         }
-        displayed = sample;
+        av_frame_unref(displayed.get()); displayed.swap(output);
         displayedTransform = expected->transform_flags;
-        render(sample.Get(), displayedTransform);
+        render(displayed.get(), displayedTransform);
         return true;
     }
-    void redraw() { if (displayed) { waitForGPU(); render(displayed.Get(), displayedTransform); waitForGPU(); } }
+    void redraw() { if (displayed->buf[0]) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
     HANDLE completionEvent() const { return completed.Get(); }
     uint64_t completionDeadline() const { return fenceDeadline; }
     bool gpuComplete() const {
@@ -275,15 +267,9 @@ public:
             else if (waited != WAIT_OBJECT_0) throw std::runtime_error("GPU completion failed or timed out");
         }
     }
-    void render(IMFSample *sample, uint64_t transform) {
-        ComPtr<IMFMediaBuffer> buffer;
-        ComPtr<IMFDXGIBuffer> surface;
-        ComPtr<ID3D11Texture2D> texture;
-        UINT subresource = 0;
-        check(sample->GetBufferByIndex(0, &buffer), "Get decoded buffer");
-        check(buffer.As(&surface), "Require decoded GPU surface");
-        check(surface->GetResource(IID_PPV_ARGS(&texture)), "Get decoded texture");
-        check(surface->GetSubresourceIndex(&subresource), "Get decoded surface index");
+    void render(AVFrame *frame, uint64_t transform) {
+        auto *texture = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
+        UINT subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
         D3D11_TEXTURE2D_DESC layout;
         texture->GetDesc(&layout);
         if (!(layout.BindFlags & D3D11_BIND_DECODER) || layout.CPUAccessFlags || layout.Usage != D3D11_USAGE_DEFAULT)
@@ -295,7 +281,7 @@ public:
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
         if (!w || !h) return;
         if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
-        if (inputTexture.Get() != texture.Get()) {
+        if (inputTexture.Get() != texture) {
             inputViews.clear(); inputViews.resize(layout.ArraySize); inputTexture = texture;
         }
         auto &input = inputViews[subresource];
@@ -330,10 +316,7 @@ public:
     }
     void drain() {
         if (!decoder || draining) return;
-        if (started) {
-            check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0), "End coded stream");
-            check(decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0), "Drain native decoder");
-        }
+        if (started) checkAV(avcodec_send_packet(decoder.get(), nullptr), "Drain hardware decoder");
         draining = true;
     }
 };

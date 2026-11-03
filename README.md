@@ -2,11 +2,11 @@
 
 The capture path shares the writeback allocation with the encoder without an application frame copy. This does not intercept the existing physical scanout surface or eliminate the writeback operation. Retaining an IOSurface alone does not freeze producer pixels. Three producer buffers, two consumer credits, native encoder synchronization and GPU completion acknowledgements govern reuse. Capture skips new arrivals before encoding when credits are exhausted, preserving encoded dependencies.
 
-Source colour metadata accompanies every frame because the Windows decoders do not preserve all encoded colour tags. The supported capture format is video-range NV12 with BT.709 primaries/matrix and sRGB or BT.709 transfer. Capture rejects unsupported metadata or transfer changes within a stream; Windows validates the description before GPU conversion. This is an SDR path, without HDR tone mapping.
+Source colour metadata accompanies every frame for explicit validation against decoded colour tags. The supported capture format is video-range NV12 with BT.709 primaries/matrix and sRGB or BT.709 transfer. Capture rejects unsupported metadata or transfer changes within a stream; Windows validates the description before GPU conversion. This is an SDR path, without HDR tone mapping.
 
 ## Build
 
-The production build depends only on this checkout and the specified platform toolchains. Research, device configuration, credentials, captures, benchmarks and reports belong exclusively under `~/Downloads/mios` on the development host and are not build dependencies.
+The production build downloads hash-pinned FFmpeg and NASM sources/tools using the checked-in build scripts and specified platform toolchains. FFmpeg is dynamically linked under LGPL-2.1-or-later; see [third-party notices](THIRD-PARTY-NOTICES.txt). Research, device configuration, credentials, captures, benchmarks and reports belong exclusively under `~/Downloads/mios` on the development host and are not build dependencies.
 
 ## Development application
 

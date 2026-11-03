@@ -54,11 +54,8 @@ static DWORD WINAPI runViewer(void *argument) {
     Viewer &viewer = *static_cast<Viewer *>(argument);
     HANDLE input = INVALID_HANDLE_VALUE;
     HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool started = false;
     try {
         check(apartment, "Initialize decoder apartment");
-        check(MFStartup(MF_VERSION), "Initialize Media Foundation");
-        started = true;
         if (std::wcscmp(viewer.input, L"-") == 0) {
             if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_INPUT_HANDLE), GetCurrentProcess(), &input, 0, FALSE, DUPLICATE_SAME_ACCESS))
                 throw std::runtime_error("Open live input pipe failed");
@@ -94,19 +91,12 @@ static DWORD WINAPI runViewer(void *argument) {
                 }
                 validateFrame(header, received);
                 video.configure(header);
-                ComPtr<IMFMediaBuffer> buffer;
-                check(MFCreateMemoryBuffer(header.bytes, &buffer), "Allocate compressed input buffer");
-                BYTE *bytes = nullptr;
-                check(buffer->Lock(&bytes, nullptr, nullptr), "Map compressed input");
-                try { readAll(input, bytes, header.bytes); }
-                catch (...) { buffer->Unlock(); throw; }
-                check(buffer->Unlock(), "Unmap compressed input");
-                check(buffer->SetCurrentLength(header.bytes), "Set access unit length");
+                readAll(input, video.input(header.bytes), header.bytes);
                 LARGE_INTEGER begin, submitted, rendered;
                 QueryPerformanceCounter(&begin);
                 pending.push_back(header);
                 ++received;
-                video.submit(buffer.Get(), header);
+                video.submit(header);
                 QueryPerformanceCounter(&submitted);
                 while (video.present(pending.empty() ? nullptr : &pending.front())) {
                     video.waitForGPU();
@@ -141,7 +131,6 @@ static DWORD WINAPI runViewer(void *argument) {
         std::fprintf(stderr, "%s\n", error.what());
     }
     if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
-    if (started) MFShutdown();
     if (SUCCEEDED(apartment)) CoUninitialize();
     PostMessageW(viewer.window, WM_CLOSE, 0, 0);
     return 0;
@@ -155,6 +144,17 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 int wmain(int argc, wchar_t **argv) {
     if (argc == 2 && std::wcscmp(argv[1], L"--self-test") == 0) {
         try {
+            if (avcodec_version() != LIBAVCODEC_VERSION_INT || avutil_version() != LIBAVUTIL_VERSION_INT ||
+                std::string(avcodec_license()) != "LGPL version 2.1 or later")
+                throw std::runtime_error("Unexpected decoder dependency version or licence");
+            for (auto codec : {AV_CODEC_ID_H264, AV_CODEC_ID_HEVC}) {
+                const AVCodec *decoder = avcodec_find_decoder(codec);
+                bool supported = false;
+                if (decoder) for (int i = 0; const auto *config = avcodec_get_hw_config(decoder, i); ++i)
+                    supported |= config->pix_fmt == AV_PIX_FMT_D3D11 && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX);
+                if (!supported) throw std::runtime_error("Required hardware decoder missing");
+            }
+            std::puts("Pinned LGPL H.264/HEVC D3D11VA dependency passed");
             MIOSWireFrame frame{};
             frame.color_primaries = frame.ycbcr_matrix = 1;
             for (uint8_t transfer : {uint8_t{1}, uint8_t{13}}) {

@@ -1,0 +1,13 @@
+FFmpeg 9.0.2
+Copyright (c) the FFmpeg developers
+https://ffmpeg.org/
+
+mios dynamically links libavcodec and libavutil, built without GPL or nonfree
+components under LGPL version 2.1 or later. The licence is supplied in
+licenses/FFmpeg-LGPL-2.1.txt. Replacement compatible DLLs are permitted;
+reverse engineering for debugging modifications to these libraries is permitted.
+
+Exact unmodified source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+SHA-256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+The same source archive accompanies the release. The complete build configuration
+is windows/ffmpeg.sh, with verified downloads in windows/ffmpeg.ps1.
