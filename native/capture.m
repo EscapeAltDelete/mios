@@ -8,8 +8,10 @@
 #import <unistd.h>
 #import <sys/resource.h>
 #import <mach/mach.h>
+#import <sys/uio.h>
 
 extern int writeAll(const void *, size_t);
+extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 
@@ -58,8 +60,8 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     const uint8_t start[] = {0, 0, 0, 1};
     if (wire->keyframe) for (size_t i = 0; i < sets && !error; ++i) {
         if (parameterSet(format, i, &bytes, &length, NULL, NULL)) return EINVAL;
-        error = writeAll(start, sizeof start);
-        if (!error) error = writeAll(bytes, length);
+        struct iovec vectors[] = {{(void *)start, sizeof start}, {(void *)bytes, length}};
+        error = writeVectors(vectors, 2);
     }
     size_t offset = 0, encodedLength = CMBlockBufferGetDataLength(data);
     while (!error && offset < encodedLength) {
@@ -68,13 +70,15 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
         size_t remaining = CFSwapInt32BigToHost(nal);
         offset += 4;
         if (!remaining || remaining > encodedLength - offset) return EINVAL;
-        error = writeAll(start, sizeof start);
+        bool first = true;
         while (!error && remaining) {
             size_t contiguous = 0;
             char *pointer = NULL;
             if (CMBlockBufferGetDataPointer(data, offset, &contiguous, NULL, &pointer) || !pointer || !contiguous) return EINVAL;
             size_t count = MIN(contiguous, remaining);
-            error = writeAll(pointer, count);
+            struct iovec vectors[] = {{(void *)start, first ? sizeof start : 0}, {pointer, count}};
+            error = writeVectors(vectors, 2);
+            first = false;
             offset += count;
             remaining -= count;
         }

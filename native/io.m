@@ -7,6 +7,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <sys/uio.h>
 #import <CoreFoundation/CFByteOrder.h>
 #import "../common/protocol.h"
 
@@ -71,16 +72,21 @@ void cancelOutput(void) {
     if (result < 0) perror("Cancel host output");
 }
 
-int writeAll(const void *bytes, size_t length) {
+int writeVectors(struct iovec *vectors, int count) {
     initializeOutput();
     if (initializationError) return initializationError;
-    const uint8_t *cursor = bytes;
-    while (length) {
+    while (count) {
+        if (!vectors->iov_len) { ++vectors; --count; continue; }
         if (atomic_load_explicit(&cancelled, memory_order_relaxed)) return ECANCELED;
-        ssize_t count = write(STDOUT_FILENO, cursor, length);
-        if (count > 0) { cursor += count; length -= (size_t)count; continue; }
-        if (count < 0 && errno == EINTR) continue;
-        if (count >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return count < 0 ? errno : EIO;
+        ssize_t written = writev(STDOUT_FILENO, vectors, count);
+        if (written > 0) {
+            size_t remaining = (size_t)written;
+            while (count && remaining >= vectors->iov_len) { remaining -= vectors->iov_len; ++vectors; --count; }
+            if (remaining) { vectors->iov_base = (uint8_t *)vectors->iov_base + remaining; vectors->iov_len -= remaining; }
+            continue;
+        }
+        if (written < 0 && errno == EINTR) continue;
+        if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return written < 0 ? errno : EIO;
         struct kevent event;
         int ready;
         do { ready = kevent(readiness, NULL, 0, &event, 1, NULL); } while (ready < 0 && errno == EINTR);
@@ -90,4 +96,9 @@ int writeAll(const void *bytes, size_t length) {
         if (event.flags & EV_EOF) return EPIPE;
     }
     return 0;
+}
+
+int writeAll(const void *bytes, size_t length) {
+    struct iovec vector = {(void *)bytes, length};
+    return writeVectors(&vector, 1);
 }

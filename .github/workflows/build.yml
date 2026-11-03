@@ -24,6 +24,16 @@ jobs:
           cp README.md LICENSE "$HOME/Downloads/mios/build/"
           cd "$HOME/Downloads/mios/build"
           zip -X -9 mios-ipad.zip mios-capture capture.entitlements version.txt README.md LICENSE
+      - name: Test native output with real nonblocking pipes
+        run: |
+          xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation tests/native_io.m native/io.m -o "$HOME/Downloads/mios/build/mios-io-test"
+          python3 - <<'PY'
+          import os, subprocess, time
+          executable = os.path.expanduser('~/Downloads/mios/build/mios-io-test')
+          deadline = time.monotonic() + 15
+          for case in ('vectors', 'cancel', 'closed'):
+              subprocess.run([executable, case], check=True, timeout=max(.1, deadline - time.monotonic()))
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ipad-runtime
