@@ -15,6 +15,7 @@ typedef struct {
     unsigned height, fps, bitrate;
     bool hevc, reconfigure;
     uint64_t sequence;
+    // Parser state belongs to the connection, including bytes split across sessions.
     MIOSControlState control;
 } MIOSCaptureSettings;
 

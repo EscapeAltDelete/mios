@@ -695,6 +695,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         App app; app.preferences = load(); app.display.rotation = app.preferences.rotation; app.display.stretch = app.preferences.stretch;
         if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get()) throw std::runtime_error("Create application completion events failed");
         WNDCLASSW type{}; type.hInstance = instance; type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(104));
+        if (!type.hIcon) throw std::runtime_error("Load application icon failed");
         type.lpfnWndProc = mainProc; type.lpszClassName = L"mios";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register application window failed");
         type.lpfnWndProc = settingsProc; type.lpszClassName = L"mios.settings";

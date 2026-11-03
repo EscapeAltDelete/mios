@@ -21,6 +21,9 @@ jobs:
           cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
           xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64
           xcrun --sdk iphoneos otool -L "$HOME/Downloads/mios/build/mios-capture"
+          cp README.md LICENSE "$HOME/Downloads/mios/build/"
+          cd "$HOME/Downloads/mios/build"
+          zip -X -9 mios-ipad.zip mios-capture capture.entitlements version.txt README.md LICENSE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ipad-runtime
@@ -28,6 +31,7 @@ jobs:
             ~/Downloads/mios/build/mios-capture
             ~/Downloads/mios/build/capture.entitlements
             ~/Downloads/mios/build/version.txt
+            ~/Downloads/mios/build/mios-ipad.zip
           retention-days: 1
           if-no-files-found: error
   windows:
@@ -49,11 +53,38 @@ jobs:
           if (-not $env:MIOS_VS) { throw 'Required Visual Studio 18.11 installation with MSVC 14.44 is absent' }
           $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
           New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
+          & ./windows/assets.ps1 -OutputDirectory $env:MIOS_BUILD
+          $assetPath = $env:MIOS_BUILD.Replace('\', '/')
           $runtimePath = (Resolve-Path native-runtime).Path.Replace('\', '/')
           @"
           101 RCDATA "$runtimePath/mios-capture"
           102 RCDATA "$runtimePath/capture.entitlements"
           103 RCDATA "$runtimePath/version.txt"
+          104 ICON "$assetPath/mios.ico"
+          1 VERSIONINFO
+          FILEVERSION 0,1,0,0
+          PRODUCTVERSION 0,1,0,0
+          FILEFLAGS 0x2L
+          FILEOS 0x40004L
+          FILETYPE 0x1L
+          BEGIN
+            BLOCK "StringFileInfo"
+            BEGIN
+              BLOCK "040904B0"
+              BEGIN
+                VALUE "CompanyName", "escapealtdelete"
+                VALUE "FileDescription", "mios native iPad mirroring"
+                VALUE "FileVersion", "0.1 development"
+                VALUE "ProductName", "mios"
+                VALUE "ProductVersion", "0.1 development"
+                VALUE "OriginalFilename", "mios.exe"
+              END
+            END
+            BLOCK "VarFileInfo"
+            BEGIN
+              VALUE "Translation", 0x0409, 1200
+            END
+          END
           "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
           & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib mf.lib mfplat.lib mfuuid.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -66,11 +97,32 @@ jobs:
           $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/app-version.txt'
           $process = Start-Process -FilePath $exe -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $output
           if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA) { throw 'Application and embedded capture versions do not match the built commit' }
+          $information = (Get-Item $exe).VersionInfo
+          if ($information.ProductName -ne 'mios' -or $information.CompanyName -ne 'escapealtdelete') { throw 'Application identity resources are incorrect' }
+      - name: Package production binaries and checksums
+        shell: pwsh
+        run: |
+          $buildPath = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+          Copy-Item README.md, LICENSE -Destination $buildPath
+          Copy-Item native-runtime/mios-ipad.zip -Destination $buildPath
+          Compress-Archive -Path (Join-Path $buildPath 'mios.exe'), (Join-Path $buildPath 'README.md'), (Join-Path $buildPath 'LICENSE') -DestinationPath (Join-Path $buildPath 'mios-windows.zip')
+          $names = @('mios.exe', 'mios-windows.zip', 'mios-ipad.zip')
+          $checksums = foreach ($name in $names) { (Get-FileHash (Join-Path $buildPath $name) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $name }
+          $checksums | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $buildPath 'mios-windows.zip'))
+          try {
+            $actual = @($archive.Entries.FullName | Sort-Object)
+            if (($actual -join ',') -ne 'LICENSE,README.md,mios.exe') { throw 'Windows package includes unexpected files' }
+          } finally { $archive.Dispose() }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-app
           path: |
             ~/Downloads/mios/build/mios.exe
             ~/Downloads/mios/build/mios-decoder-test.exe
+            ~/Downloads/mios/build/mios-windows.zip
+            ~/Downloads/mios/build/mios-ipad.zip
+            ~/Downloads/mios/build/SHA256SUMS.txt
           retention-days: 1
           if-no-files-found: error
