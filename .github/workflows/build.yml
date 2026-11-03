@@ -1,4 +1,4 @@
-﻿name: Build mios
+name: Build mios
 on:
   workflow_dispatch:
 permissions:
@@ -134,10 +134,11 @@ jobs:
         run: |
           $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios-decoder-test.exe'
           $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/colour-contract.txt'
-          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output
+          $errors = Join-Path $env:USERPROFILE 'Downloads/mios/build/colour-contract-errors.txt'
+          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
           if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Colour contract test exceeded its 10-second execution budget' }
-          if ($process.ExitCode -ne 0) { throw 'Colour contract tests failed' }
-          Get-Content $output
+          Get-Content $output, $errors
+          if ($process.ExitCode -ne 0) { throw "Colour/decoder contract tests failed: $($process.ExitCode)" }
       - name: Validate embedded source version
         shell: pwsh
         run: |
