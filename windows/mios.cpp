@@ -12,6 +12,8 @@
 #include <filesystem>
 #include <memory>
 #include <set>
+#include <optional>
+#include <utility>
 
 using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
@@ -165,7 +167,7 @@ struct App {
         workerDone{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, redraw{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::thread worker;
     std::mutex mutex;
-    std::vector<MIOSWireMode> changes;
+    std::optional<MIOSWireMode> change;
     std::atomic<bool> disconnect{false};
     std::atomic<bool> streaming{false};
     std::atomic<bool> requestResources{false};
@@ -304,9 +306,10 @@ void App::stream(Preferences prefs) {
                                 uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true;
                                 continue;
                             }
-                            std::vector<MIOSWireMode> pending;
-                            { std::lock_guard lock(mutex); pending.swap(changes); }
-                            for (const auto &mode : pending) {
+                            std::optional<MIOSWireMode> pending;
+                            { std::lock_guard lock(mutex); pending = std::exchange(change, std::nullopt); }
+                            if (pending) {
+                                const auto &mode = *pending;
                                 uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
                                 ssh.write(packet, sizeof packet);
                             }
@@ -369,13 +372,14 @@ void App::stream(Preferences prefs) {
                     check(MFCreateMemoryBuffer(frame.bytes, &buffer), "Allocate coded input");
                     BYTE *bytes;
                     check(buffer->Lock(&bytes, nullptr, nullptr), "Map coded input");
-                    try { ssh.read(bytes, frame.bytes); } catch (...) { buffer->Unlock(); throw; }
+                    uint64_t payloadRead;
+                    try { ssh.read(bytes, frame.bytes); payloadRead = clockNS(); } catch (...) { buffer->Unlock(); throw; }
                     check(buffer->Unlock(), "Unmap coded input"); check(buffer->SetCurrentLength(frame.bytes), "Set coded input size");
                     finishReady();
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
                     pending[received % 2] = frame;
                     TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
-                        TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(clockNS(), "payload_ns"),
+                        TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
                     ++received;
                     video.submit(buffer.Get(), frame); consume();
@@ -428,7 +432,7 @@ void App::connect() {
     }
     if (worker.joinable()) worker.join();
     ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
-    { std::lock_guard lock(mutex); changes.clear(); }
+    { std::lock_guard lock(mutex); change.reset(); }
     disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
@@ -495,7 +499,7 @@ void App::apply() {
     bool connectionChanged = next.usb != preferences.usb || next.connection.host != preferences.connection.host ||
         next.connection.user != preferences.connection.user || next.connection.key != preferences.connection.key || next.connection.knownHosts != preferences.connection.knownHosts;
     if (running && streamChanged) {
-        { std::lock_guard lock(mutex); changes.push_back(next.mode.wire()); }
+        { std::lock_guard lock(mutex); change = next.mode.wire(); }
         SetEvent(command.get());
     }
     display.rotation = next.rotation; display.stretch = next.stretch;
