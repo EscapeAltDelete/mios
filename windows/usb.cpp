@@ -124,9 +124,12 @@ USB::USB(HANDLE stop, std::function<void(const std::string &)> failure):cancella
                 socketCheck(WSAEventSelect(local, nullptr, 0) == 0, "Detach USB accept notification");
                 u_long blocking = 0;
                 socketCheck(ioctlsocket(local, FIONBIO, &blocking) == 0, "Set USB stream socket mode");
-                auto relay = [](SOCKET from, SOCKET to) {
+                auto relay = [this](SOCKET from, SOCKET to) {
                     char bytes[65536]; int count;
                     while ((count = recv(from, bytes, sizeof bytes, 0)) > 0) sendBytes(to, bytes, count);
+                    int error = count == SOCKET_ERROR ? WSAGetLastError() : 0;
+                    if (error && WaitForSingleObject(cancellation, 0) != WAIT_OBJECT_0 && WaitForSingleObject(finished.get(), 0) != WAIT_OBJECT_0)
+                        throw std::runtime_error("Read USB stream: socket error " + std::to_string(error));
                     shutdown(to, SD_SEND);
                 };
                 std::thread upload([&, local, remote] { try { relay(local, remote); } catch (const std::exception &e) { failed(e.what()); shutdown(remote, SD_BOTH); shutdown(local, SD_BOTH); } });
