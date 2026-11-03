@@ -196,7 +196,6 @@ public:
     }
     void submit(IMFMediaBuffer *buffer, const MIOSWireFrame &frame) {
         if (!started) {
-            check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "Start decoder");
             check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Start coded stream");
             started = true;
         }
