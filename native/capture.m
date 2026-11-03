@@ -277,10 +277,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 }
 - (void)applyMode:(MIOSWireMode)mode {
     if (error) return;
-    if ((stopping && !settings->reconfigure) ||
-        (mode.codec != kCMVideoCodecType_H264 && mode.codec != kCMVideoCodecType_HEVC) ||
-        mode.height < 64 || mode.height > 2160 || mode.height % 8 || (mode.fps != 30 && mode.fps != 60) ||
-        mode.bitrate < 100000 || mode.bitrate > 200000000) { error = EPROTO; return; }
+    if ((stopping && !settings->reconfigure) || !MIOSModeIsValid(mode)) { error = EPROTO; return; }
     if (!stopping && mode.codec == codec && mode.height == outputHeight && mode.fps == expectedFPS) {
         [self applyBitrate:(unsigned)mode.bitrate];
         return;

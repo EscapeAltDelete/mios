@@ -171,6 +171,21 @@ int wmain(int argc, wchar_t **argv) {
                 if (!rejected) throw std::runtime_error("Unsupported colour metadata was accepted");
             }
             std::puts("Colour contract: 2 supported profiles and 4 unsupported profiles passed");
+            for (uint64_t codec : {uint64_t{MIOS_CODEC_H264}, uint64_t{MIOS_CODEC_HEVC}})
+                for (uint64_t height : {2160u, 1440u, 960u})
+                    for (uint64_t fps : {30u, 60u})
+                        for (uint64_t bitrate : {10000000u, 20000000u, 40000000u})
+                            if (!MIOSModeIsValid({codec, height, fps, bitrate}))
+                                throw std::runtime_error("A supported capture mode was rejected");
+            const MIOSWireMode invalidModes[] = {
+                {0, 2160, 60, 40000000}, {MIOS_CODEC_H264, UINT64_MAX, 60, 40000000},
+                {MIOS_CODEC_H264, 65, 60, 40000000}, {MIOS_CODEC_H264, 2168, 60, 40000000},
+                {MIOS_CODEC_H264, 2160, 0, 40000000}, {MIOS_CODEC_HEVC, 2160, 120, 40000000},
+                {MIOS_CODEC_HEVC, 2160, 60, 0}, {MIOS_CODEC_HEVC, 2160, 60, 200000001}
+            };
+            for (const auto &mode : invalidModes)
+                if (MIOSModeIsValid(mode)) throw std::runtime_error("An invalid capture mode was accepted");
+            std::puts("Mode contract: 36 supported modes and 8 invalid requests passed");
             return 0;
         } catch (const std::exception &error) {
             std::fprintf(stderr, "%s\n", error.what()); return 1;

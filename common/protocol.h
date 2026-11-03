@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 
 #define MIOS_FRAME_MAGIC UINT32_C(0x3230494d)
 #define MIOS_BOUNDARY_MAGIC UINT32_C(0x324f494d)
@@ -10,10 +11,18 @@
 #define MIOS_CONSUMER_MODE (UINT64_MAX - UINT64_C(3))
 #define MIOS_CONSUMER_CLOCK (UINT64_MAX - UINT64_C(4))
 #define MIOS_CONTROL_TIMEOUT_NS UINT64_C(15000000000)
+#define MIOS_CODEC_H264 UINT32_C(0x61766331)
+#define MIOS_CODEC_HEVC UINT32_C(0x68766331)
 
 typedef struct {
     uint64_t codec, height, fps, bitrate;
 } MIOSWireMode;
+
+static inline bool MIOSModeIsValid(MIOSWireMode mode) {
+    return (mode.codec == MIOS_CODEC_H264 || mode.codec == MIOS_CODEC_HEVC) &&
+        mode.height >= 64 && mode.height <= 2160 && mode.height % 8 == 0 &&
+        (mode.fps == 30 || mode.fps == 60) && mode.bitrate >= 100000 && mode.bitrate <= 200000000;
+}
 
 // Little-endian fixed headers: frame payload is one Annex B access unit.
 // A boundary uses only magic, zero bytes and the next frame sequence.

@@ -16,6 +16,8 @@ Open **Settings** and choose USB or local network, the device address, SSH accou
 
 Stream controls become available after capability discovery and Windows decoder negotiation. The hardware-validated target modes are H.264/HEVC, native/1440 x 1080/960 x 720, 30/60 fps and 10/20/40 Mbps. Bitrate changes update the current encoder; other stream changes cross an ordered consumption boundary within the existing connection. These are streaming dimensions, not physical display-mode changes. Connection changes take effect on reconnect.
 
+The capture service waits for the initial mode request before creating its encoder or starting display capture. The first control message must be a complete `MIOS_CONSUMER_MODE` request within the connection's 15-second liveness deadline.
+
 **F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. Protected-content behavior, extended USB/LAN lifecycle, repeated HEVC decoder cleanup, mixed-DPI/theme behavior and prolonged fixed-mode operation still require acceptance testing.
 
 ## Source and validation

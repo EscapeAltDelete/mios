@@ -7,6 +7,38 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <CoreFoundation/CFByteOrder.h>
+#import "../common/protocol.h"
+
+int readInitialMode(MIOSWireMode *mode) {
+    int queue = kqueue();
+    if (queue < 0) return errno;
+    struct kevent events[2];
+    EV_SET(&events[0], STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    EV_SET(&events[1], 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS, (intptr_t)MIOS_CONTROL_TIMEOUT_NS, NULL);
+    int ready;
+    do { ready = kevent(queue, events, 2, NULL, 0, NULL); } while (ready < 0 && errno == EINTR);
+    int error = ready < 0 ? errno : 0;
+    uint64_t words[5];
+    size_t used = 0;
+    while (!error && used < sizeof words) {
+        struct kevent event;
+        do { ready = kevent(queue, NULL, 0, &event, 1, NULL); } while (ready < 0 && errno == EINTR);
+        if (ready < 0) { error = errno; break; }
+        if (event.flags & EV_ERROR) { error = (int)event.data; break; }
+        if (event.filter == EVFILT_TIMER) { error = ETIMEDOUT; break; }
+        ssize_t count = read(STDIN_FILENO, (uint8_t *)words + used, sizeof words - used);
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (count <= 0) { error = count < 0 ? errno : used ? EPROTO : EPIPE; break; }
+        used += (size_t)count;
+        if (used >= sizeof words[0] && CFSwapInt64LittleToHost(words[0]) != MIOS_CONSUMER_MODE) error = EPROTO;
+    }
+    close(queue);
+    if (error) return error;
+    *mode = (MIOSWireMode){CFSwapInt64LittleToHost(words[1]), CFSwapInt64LittleToHost(words[2]),
+        CFSwapInt64LittleToHost(words[3]), CFSwapInt64LittleToHost(words[4])};
+    return MIOSModeIsValid(*mode) ? 0 : EPROTO;
+}
 
 static int readiness = -1, initializationError;
 static atomic_bool cancelled = false;
