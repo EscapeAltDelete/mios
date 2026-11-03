@@ -58,7 +58,7 @@ class Video {
     uint64_t fenceValue = 0;
     UINT width = 0, height = 0, outputWidth = 0, outputHeight = 0;
     uint32_t codec = 0;
-    bool draining = false, started = false;
+    bool draining = false;
     HWND window;
     HANDLE stop;
     DisplaySettings *display;
@@ -151,14 +151,13 @@ public:
     void configure(const MIOSWireFrame &frame) {
         if (decoder && frame.codec == codec && frame.width == width && frame.height == height) {
             if (draining) {
-                if (started) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Resume decoder stream");
+                check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Resume decoder stream");
                 draining = false;
             }
             return;
         }
         if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
-        if (started) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0), "Release old decoder stream");
-        started = false;
+        if (decoder) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0), "Release old decoder stream");
         displayed.Reset();
         decoder.Reset();
         if (width != frame.width || height != frame.height) { processor.Reset(); enumerator.Reset(); }
@@ -192,13 +191,10 @@ public:
         check(MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1), "Set square pixels");
         check(decoder->SetInputType(0, type.Get(), 0), "Configure hardware decoder input");
         outputType();
+        check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Start coded stream");
         draining = false;
     }
     void submit(IMFMediaBuffer *buffer, const MIOSWireFrame &frame) {
-        if (!started) {
-            check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "Start coded stream");
-            started = true;
-        }
         ComPtr<IMFSample> sample;
         check(MFCreateSample(&sample), "Create coded sample");
         check(sample->AddBuffer(buffer), "Attach encoded bytes");
@@ -208,7 +204,6 @@ public:
     }
 
     bool present(const MIOSWireFrame *expected) {
-        if (!started) return false;
         MFT_OUTPUT_DATA_BUFFER output{};
         DWORD flags = 0;
         HRESULT status = decoder->ProcessOutput(0, 1, &output, &flags);
@@ -289,10 +284,8 @@ public:
     }
     void drain() {
         if (!decoder || draining) return;
-        if (started) {
-            check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0), "End coded stream");
-            check(decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0), "Drain native decoder");
-        }
+        check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0), "End coded stream");
+        check(decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0), "Drain native decoder");
         draining = true;
     }
 };
