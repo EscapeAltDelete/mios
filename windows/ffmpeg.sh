@@ -3,6 +3,7 @@ set -euo pipefail
 root=$(cygpath -u "$MIOS_FFMPEG_ROOT")
 # MSYS also provides link.exe; use the selected MSVC linker explicitly.
 export PATH="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64:$root/nasm-3.01:/usr/bin:$PATH"
+/usr/bin/pacman -U --noconfirm "$root/make-4.4.1-3-x86_64.pkg.tar.zst"
 cd "$root/ffmpeg-9.0.2"
 ./configure --prefix="$root/install" --toolchain=msvc --arch=x86_64 --target-os=win64 \
     --ld=link.exe --disable-everything --disable-autodetect --disable-programs \

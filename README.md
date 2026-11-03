@@ -10,6 +10,8 @@ The production build downloads hash-pinned FFmpeg and NASM sources/tools using t
 
 ## Development application
 
+Extract the complete Windows ZIP and keep its decoder DLLs beside `mios.exe`. The application does not require the Microsoft Store HEVC extension.
+
 Windows 11, a hardware D3D11 decoder, Windows OpenSSH Client, and a previously enrolled SSH key with a trusted `known_hosts` entry are required. USB additionally requires Apple's device/mux service. The target bootstrap must provide SSH, `jbroot`, `ldid` and `fastPathSign`. Do not disable host-key verification or store passwords in configuration files.
 
 Open **Settings** and choose USB or local network, the device address, SSH account, enrolled private-key file and trusted-host file. These remain in the host's `~/Downloads/mios/settings.ini`; private-key contents are never stored there. Click **Connect**. The application installs its matching signed capture runtime under the device account's `Library/mios`, removes installation staging files, queries capabilities and opens the stream. Ordinary use requires no Python or manual SSH commands.
