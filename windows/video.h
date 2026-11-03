@@ -61,6 +61,9 @@ class Video {
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     ComPtr<ID3D11VideoProcessor> processor;
+    ComPtr<ID3D11VideoProcessorOutputView> destination;
+    ComPtr<ID3D11Texture2D> inputTexture;
+    std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputViews;
     DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0;
@@ -89,6 +92,7 @@ class Video {
     }
 
     void resize(UINT w, UINT h) {
+        destination.Reset(); inputViews.clear(); inputTexture.Reset();
         processor.Reset(); enumerator.Reset();
         if (w != outputWidth || h != outputHeight) {
             check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "Resize GPU output");
@@ -106,6 +110,14 @@ class Video {
         check(enumerator->GetVideoProcessorCaps(&capabilities), "Inspect hardware rotation capability");
         if (!(capabilities.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION)) throw std::runtime_error("GPU video processor does not support native rotation");
         check(video->CreateVideoProcessor(enumerator.Get(), 0, &processor), "Create native video processor");
+        ComPtr<ID3D11Texture2D> back;
+        check(swap->GetBuffer(0, IID_PPV_ARGS(&back)), "Get output GPU buffer");
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDescription{};
+        outputDescription.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        check(video->CreateVideoProcessorOutputView(back.Get(), enumerator.Get(), &outputDescription, &destination), "Create GPU output view");
+#ifdef MIOS_VIDEO_DIAGNOSTICS
+        ++outputViewCreations;
+#endif
         videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
         videoContext->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, inputColour);
@@ -117,6 +129,9 @@ class Video {
 
 public:
     uint64_t presentationCalls = 0;
+#ifdef MIOS_VIDEO_DIAGNOSTICS
+    uint64_t inputViewCreations = 0, outputViewCreations = 0;
+#endif
     Video(HWND target, HANDLE cancellation, DisplaySettings *settings = nullptr):window(target),stop(cancellation),display(settings) {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -167,6 +182,7 @@ public:
         if (started) check(decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0), "Release old decoder stream");
         started = false;
         displayed.Reset();
+        inputViews.clear(); inputTexture.Reset();
         decoder.Reset();
         if (width != frame.width || height != frame.height) { processor.Reset(); enumerator.Reset(); }
         width = frame.width; height = frame.height; codec = frame.codec;
@@ -261,17 +277,19 @@ public:
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
         if (!w || !h) return;
         if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
-        ComPtr<ID3D11VideoProcessorInputView> input;
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
-        inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        inputDescription.Texture2D.ArraySlice = subresource;
-        check(video->CreateVideoProcessorInputView(texture.Get(), enumerator.Get(), &inputDescription, &input), "Import decoded texture without readback");
-        ComPtr<ID3D11Texture2D> back;
-        ComPtr<ID3D11VideoProcessorOutputView> destination;
-        check(swap->GetBuffer(0, IID_PPV_ARGS(&back)), "Get output GPU buffer");
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDescription{};
-        outputDescription.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        check(video->CreateVideoProcessorOutputView(back.Get(), enumerator.Get(), &outputDescription, &destination), "Create GPU output view");
+        if (inputTexture.Get() != texture.Get()) {
+            inputViews.clear(); inputViews.resize(layout.ArraySize); inputTexture = texture;
+        }
+        auto &input = inputViews[subresource];
+        if (!input) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
+            inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            inputDescription.Texture2D.ArraySlice = subresource;
+            check(video->CreateVideoProcessorInputView(texture.Get(), enumerator.Get(), &inputDescription, &input), "Import decoded texture without readback");
+#ifdef MIOS_VIDEO_DIAGNOSTICS
+            ++inputViewCreations;
+#endif
+        }
         RECT source = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         unsigned rotation = (sourceRotation(transform) + (display ? display->rotation.load() : 0)) % 4;
         UINT orientedWidth = rotation % 2 ? height : width, orientedHeight = rotation % 2 ? width : height;

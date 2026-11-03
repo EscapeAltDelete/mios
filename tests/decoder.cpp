@@ -1,3 +1,4 @@
+#define MIOS_VIDEO_DIAGNOSTICS
 #include "../windows/video.h"
 #include <deque>
 struct Viewer {
@@ -71,7 +72,7 @@ static DWORD WINAPI runViewer(void *argument) {
         }
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
-        uint64_t received = 0, decoded = 0, presentations = 0;
+        uint64_t received = 0, decoded = 0, presentations = 0, inputViews = 0, outputViews = 0;
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
         {
@@ -123,10 +124,11 @@ static DWORD WINAPI runViewer(void *argument) {
                 pending.pop_front();
             }
             presentations = video.presentationCalls;
+            inputViews = video.inputViewCreations; outputViews = video.outputViewCreations;
         }
         FILE *report = nullptr;
         if (_wfopen_s(&report, viewer.report, L"wb") || !report) throw std::runtime_error("Create hardware decoder report failed");
-        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations));
+        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"input_views_created\":%llu,\"output_views_created\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations), static_cast<unsigned long long>(inputViews), static_cast<unsigned long long>(outputViews));
         for (size_t i = 0; i < decode.size(); ++i) std::fprintf(report, "%s{\"submit_ns\":%llu,\"receive_and_present_ns\":%llu}", i ? "," : "", static_cast<unsigned long long>(decode[i]), static_cast<unsigned long long>(present[i]));
         std::fprintf(report, "]}\n");
         std::fclose(report);
