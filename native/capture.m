@@ -20,9 +20,6 @@ typedef struct {
     bool finished;
 } MIOSEncodeFrame;
 
-typedef enum { MIOSReadCommand, MIOSReadBitrate, MIOSReadMode, MIOSReadClock } MIOSControlKind;
-typedef union { uint64_t word; MIOSWireMode mode; } MIOSControlData;
-
 static uint64_t nowNS(void) {
     static mach_timebase_info_data_t scale;
     static dispatch_once_t once;
@@ -329,7 +326,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (hardware) CFRelease(hardware);
     OSStatus hardwarePropertyStatus = status;
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
-    if (hardwarePropertyStatus) fprintf(stderr, "Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", hardwarePropertyStatus);
+    if (hardwarePropertyStatus) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", hardwarePropertyStatus);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = receiver->sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
@@ -353,50 +350,48 @@ int captureSession(MIOSCaptureSettings *settings) {
         inputClosed = dispatch_group_create();
         dispatch_group_enter(inputClosed);
         __weak dispatch_source_t weakInput = input;
-        __block MIOSControlData incoming = {0};
-        __block MIOSControlKind pending = MIOSReadCommand;
-        __block size_t used = 0;
+        MIOSControlState *control = &settings->control;
         __block uint64_t lastControl = nowNS();
         dispatch_source_set_event_handler(input, ^{
             for (;;) {
-                size_t size = pending == MIOSReadMode ? sizeof incoming.mode : sizeof incoming.word;
-                ssize_t bytes = read(descriptor, (uint8_t *)&incoming + used, size - used);
+                size_t size = control->pending == MIOSReadMode ? sizeof control->incoming.mode : sizeof control->incoming.word;
+                ssize_t bytes = read(descriptor, (uint8_t *)&control->incoming + control->used, size - control->used);
                 if (bytes < 0 && errno == EINTR) continue;
                 if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-                uint64_t received = pending == MIOSReadClock ? nowNS() : 0;
+                uint64_t received = control->pending == MIOSReadClock ? nowNS() : 0;
                 [receiver->condition lock];
                 if (bytes <= 0) {
-                    bool partial = used || pending != MIOSReadCommand;
+                    bool partial = control->used || control->pending != MIOSReadCommand;
                     bool incomplete = bytes < 0 || partial || (!receiver->stopping || settings->reconfigure);
                     if (incomplete) receiver->error = bytes < 0 ? errno : partial ? EPROTO : EPIPE;
                     [receiver->condition signal]; [receiver->condition unlock];
                     if (incomplete) cancelOutput();
                     dispatch_source_cancel(weakInput); return;
                 }
-                used += (size_t)bytes;
-                if (used == size) {
-                    uint64_t sequence = CFSwapInt64LittleToHost(incoming.word);
-                    if (pending == MIOSReadMode) {
-                        MIOSWireMode mode = {CFSwapInt64LittleToHost(incoming.mode.codec), CFSwapInt64LittleToHost(incoming.mode.height),
-                            CFSwapInt64LittleToHost(incoming.mode.fps), CFSwapInt64LittleToHost(incoming.mode.bitrate)};
-                        pending = MIOSReadCommand;
+                control->used += (size_t)bytes;
+                if (control->used == size) {
+                    uint64_t sequence = CFSwapInt64LittleToHost(control->incoming.word);
+                    if (control->pending == MIOSReadMode) {
+                        MIOSWireMode mode = {CFSwapInt64LittleToHost(control->incoming.mode.codec), CFSwapInt64LittleToHost(control->incoming.mode.height),
+                            CFSwapInt64LittleToHost(control->incoming.mode.fps), CFSwapInt64LittleToHost(control->incoming.mode.bitrate)};
+                        control->pending = MIOSReadCommand;
                         [receiver applyMode:mode];
                     }
-                    else if (pending == MIOSReadBitrate) {
-                        pending = MIOSReadCommand;
+                    else if (control->pending == MIOSReadBitrate) {
+                        control->pending = MIOSReadCommand;
                         if (sequence < 100000 || sequence > 200000000) receiver->error = EPROTO;
                         else [receiver applyBitrate:(unsigned)sequence];
                     }
-                    else if (pending == MIOSReadClock) {
-                        pending = MIOSReadCommand;
+                    else if (control->pending == MIOSReadClock) {
+                        control->pending = MIOSReadCommand;
                         dispatch_async(receiver->outputQueue, ^{
                             fprintf(stderr, "MIOS_CLOCK {\"client_ns\":%llu,\"receive_ns\":%llu,\"send_ns\":%llu}\n",
                                 (unsigned long long)sequence, (unsigned long long)received, (unsigned long long)nowNS());
                         });
                     }
-                    else if (sequence == MIOS_CONSUMER_BITRATE) pending = MIOSReadBitrate;
-                    else if (sequence == MIOS_CONSUMER_MODE) pending = MIOSReadMode;
-                    else if (sequence == MIOS_CONSUMER_CLOCK) pending = MIOSReadClock;
+                    else if (sequence == MIOS_CONSUMER_BITRATE) control->pending = MIOSReadBitrate;
+                    else if (sequence == MIOS_CONSUMER_MODE) control->pending = MIOSReadMode;
+                    else if (sequence == MIOS_CONSUMER_CLOCK) control->pending = MIOSReadClock;
                     else if (sequence == MIOS_CONSUMER_STOP) {
                         receiver->stopping = true;
                         settings->reconfigure = false;
@@ -408,8 +403,8 @@ int captureSession(MIOSCaptureSettings *settings) {
                         ++receiver->acknowledged;
                         receiver->inFlight = receiver->submitted - MIN(receiver->completed, receiver->acknowledged);
                     }
-                    used = 0;
-                    if (!receiver->error && pending == MIOSReadCommand) lastControl = nowNS();
+                    control->used = 0;
+                    if (!receiver->error && control->pending == MIOSReadCommand) lastControl = nowNS();
                     [receiver->condition signal];
                 }
                 bool failed = receiver->error != 0;

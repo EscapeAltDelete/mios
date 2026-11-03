@@ -211,16 +211,17 @@ static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
 void App::stream(Preferences prefs) {
     bool media = false, apartment = false;
     std::thread controller;
+    std::string lastError;
+    std::mutex errorMutex;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         check(MFStartup(MF_VERSION), "Initialize Media Foundation"); media = true;
-        std::string lastError;
-        std::mutex errorMutex;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
             }
+            if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
             if (!text.empty() && text.rfind("MIOS_", 0) != 0) lastError = text;
         };
         std::unique_ptr<USB> usb;
@@ -241,6 +242,7 @@ void App::stream(Preferences prefs) {
                 response = line(ssh, 64);
             }
             if (response != "READY") throw std::runtime_error("Unexpected capture startup response");
+            { std::lock_guard lock(errorMutex); lastError.clear(); }
             auto capabilities = JsonObject::Parse(widen(line(ssh)));
             std::vector<Mode> available;
             for (auto entry : capabilities.GetNamedArray(L"encoders")) {
@@ -370,12 +372,10 @@ void App::stream(Preferences prefs) {
             SetEvent(workerDone.get());
             SetEvent(cancel.get());
             if (controller.joinable()) controller.join();
-            std::lock_guard lock(errorMutex);
-            if (!lastError.empty()) post(widen(lastError));
             throw;
         }
-    } catch (const winrt::hresult_error &error) { post(L"Connection failed: " + std::wstring(error.message())); }
-      catch (const std::exception &error) { if (!disconnect.load()) post(L"Connection failed: " + widen(error.what())); }
+    } catch (const winrt::hresult_error &error) { if (!disconnect.load()) post(L"Connection failed: " + (lastError.empty() ? std::wstring(error.message()) : widen(lastError))); }
+      catch (const std::exception &error) { if (!disconnect.load()) post(L"Connection failed: " + widen(lastError.empty() ? error.what() : lastError)); }
     SetEvent(workerDone.get());
     streaming = false;
     if (controller.joinable()) controller.join();
