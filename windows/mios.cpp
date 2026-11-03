@@ -324,7 +324,7 @@ void App::stream(Preferences prefs) {
             uint64_t announcedTransform = UINT64_MAX;
             auto consume = [&]() {
                 uint64_t begin = clockNS();
-                while (video.present(pending[decoded % 2].transform_flags)) {
+                while (video.present(decoded < received ? &pending[decoded % 2] : nullptr)) {
                     const auto &source = pending[decoded % 2];
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
@@ -362,8 +362,9 @@ void App::stream(Preferences prefs) {
                 TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                     TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(clockNS(), "payload_ns"),
                     TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
+                ++received;
                 video.submit(buffer.Get(), frame); consume();
-                ++received; ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
+                ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                 if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
                 encodeNS += frame.encode_end_ns - frame.encode_start_ns;
                 uint64_t now = clockNS(), elapsed = now - intervalStart;

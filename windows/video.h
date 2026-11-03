@@ -204,7 +204,7 @@ public:
         check(decoder->ProcessInput(0, sample.Get(), 0), "Submit compressed frame");
     }
 
-    bool present(uint64_t transform) {
+    bool present(const MIOSWireFrame *expected) {
         MFT_OUTPUT_DATA_BUFFER output{};
         DWORD flags = 0;
         HRESULT status = decoder->ProcessOutput(0, 1, &output, &flags);
@@ -212,12 +212,16 @@ public:
         ComPtr<IMFSample> sample;
         sample.Attach(output.pSample);
         if (status == MF_E_TRANSFORM_NEED_MORE_INPUT) return false;
-        if (status == MF_E_TRANSFORM_STREAM_CHANGE) { outputType(); return present(transform); }
+        if (status == MF_E_TRANSFORM_STREAM_CHANGE) { outputType(); return present(expected); }
         check(status, "Receive hardware decoded frame");
         if (!sample) throw std::runtime_error("Hardware decoder did not supply its output sample");
+        if (!expected) throw std::runtime_error("Decoder returned an unexpected extra frame");
+        LONGLONG timestamp;
+        check(sample->GetSampleTime(&timestamp), "Read decoded frame timestamp");
+        if (timestamp != expected->presentation_ns / 100) throw std::runtime_error("Decoded frame does not match its source metadata");
         displayed = sample;
-        displayedTransform = transform;
-        render(sample.Get(), transform);
+        displayedTransform = expected->transform_flags;
+        render(sample.Get(), displayedTransform);
         return true;
     }
     void redraw() { if (displayed) render(displayed.Get(), displayedTransform); }

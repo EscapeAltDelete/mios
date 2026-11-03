@@ -1,4 +1,5 @@
 #include "../windows/video.h"
+#include <deque>
 struct Viewer {
     HWND window = nullptr;
     HANDLE stop = nullptr;
@@ -75,14 +76,15 @@ static DWORD WINAPI runViewer(void *argument) {
         QueryPerformanceFrequency(&frequency);
         {
             Video video(viewer.window, viewer.stop, header);
-            uint64_t transform = header.transform_flags;
+            std::deque<MIOSWireFrame> pending;
             for (;;) {
                 if (header.magic == MIOS_BOUNDARY_MAGIC) {
                     if (header.sequence != received) throw std::runtime_error("Stream boundary does not follow the received frames");
                     video.drain();
-                    while (video.present(transform)) {
+                    while (video.present(pending.empty() ? nullptr : &pending.front())) {
                         if (viewer.consumerACKs) acknowledge(decoded);
                         ++decoded;
+                        pending.pop_front();
                     }
                     if (decoded != received) throw std::runtime_error("Decoder did not consume the complete old stream");
                     if (!readHeader(input, header)) break;
@@ -100,23 +102,25 @@ static DWORD WINAPI runViewer(void *argument) {
                 check(buffer->SetCurrentLength(header.bytes), "Set access unit length");
                 LARGE_INTEGER begin, submitted, rendered;
                 QueryPerformanceCounter(&begin);
+                pending.push_back(header);
+                ++received;
                 video.submit(buffer.Get(), header);
                 QueryPerformanceCounter(&submitted);
-                while (video.present(header.transform_flags)) {
+                while (video.present(pending.empty() ? nullptr : &pending.front())) {
                     if (viewer.consumerACKs) acknowledge(decoded);
                     ++decoded;
+                    pending.pop_front();
                 }
                 QueryPerformanceCounter(&rendered);
                 decode.push_back(static_cast<uint64_t>((submitted.QuadPart - begin.QuadPart) * 1000000000 / frequency.QuadPart));
                 present.push_back(static_cast<uint64_t>((rendered.QuadPart - submitted.QuadPart) * 1000000000 / frequency.QuadPart));
-                ++received;
-                transform = header.transform_flags;
                 if (!readHeader(input, header)) break;
             }
             video.drain();
-            while (video.present(transform)) {
+            while (video.present(pending.empty() ? nullptr : &pending.front())) {
                 if (viewer.consumerACKs) acknowledge(decoded);
                 ++decoded;
+                pending.pop_front();
             }
             presentations = video.presentationCalls;
         }
