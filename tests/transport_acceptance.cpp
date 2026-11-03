@@ -7,6 +7,53 @@
 #include <memory>
 #include <objbase.h>
 #include <stdexcept>
+#include <d3d11_4.h>
+#include <wrl/client.h>
+
+static void completionCheck(HRESULT status) {
+    if (FAILED(status)) throw std::runtime_error("Native GPU completion acceptance setup failed: " + std::to_string(status));
+}
+
+static void verifyGPUCompletion(SSH &ssh) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    completionCheck(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context));
+    ComPtr<ID3D11Device5> device5;
+    ComPtr<ID3D11DeviceContext4> context4;
+    ComPtr<ID3D11Fence> fence;
+    completionCheck(device.As(&device5)); completionCheck(context.As(&context4));
+    completionCheck(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    Handle event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!event.get()) throw std::runtime_error("Create GPU completion acceptance event failed");
+    uint64_t probe = 2, echoed = 0;
+    bool callback = false;
+    try {
+        completionCheck(fence->SetEventOnCompletion(1, event.get()));
+        completionCheck(context4->Signal(fence.Get(), 1)); context->Flush();
+        ssh.setCompletion(event.get(), [&] {
+            if (fence->GetCompletedValue() != 1 || callback) throw std::runtime_error("Incorrect GPU completion callback");
+            callback = true; ssh.setCompletionDeadline(0); ssh.write(&probe, sizeof probe);
+        });
+        ssh.setCompletionDeadline(GetTickCount64() + 3000);
+        ssh.read(&echoed, sizeof echoed);
+        if (!callback || echoed != probe) throw std::runtime_error("GPU completion did not wake the pending authenticated read");
+
+        completionCheck(fence->SetEventOnCompletion(2, event.get()));
+        ssh.setCompletion(event.get(), [] { throw std::runtime_error("Expected unfulfilled-fence deadline"); });
+        ssh.setCompletionDeadline(GetTickCount64() + 25);
+        bool timedOut = false;
+        try { ssh.read(&echoed, sizeof echoed); }
+        catch (const std::runtime_error &error) { timedOut = std::strcmp(error.what(), "Expected unfulfilled-fence deadline") == 0; if (!timedOut) throw; }
+        if (!timedOut) throw std::runtime_error("Unfulfilled GPU fence did not cancel its pending stream read");
+        ssh.setCompletion(nullptr, {}); ssh.setCompletionDeadline(0);
+        completionCheck(context4->Signal(fence.Get(), 2)); context->Flush();
+        if (WaitForSingleObject(event.get(), 1000) != WAIT_OBJECT_0 || fence->GetCompletedValue() != 2)
+            throw std::runtime_error("GPU completion acceptance cleanup failed");
+        probe = 3; ssh.write(&probe, sizeof probe); ssh.read(&echoed, sizeof echoed);
+        if (echoed != probe) throw std::runtime_error("Cancelled read retained or lost subsequent stream bytes");
+    } catch (...) { ssh.setCompletion(nullptr, {}); ssh.setCompletionDeadline(0); throw; }
+}
 
 static void resetBridge(unsigned short port) {
     SOCKET peer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -32,8 +79,9 @@ static std::wstring setting(const wchar_t *path, const wchar_t *key) {
 }
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 4 || (std::wcscmp(argv[2], L"usb") && std::wcscmp(argv[2], L"lan") && std::wcscmp(argv[2], L"usb-reset"))) {
-        std::fputs("Usage: mios-transport-test settings.ini usb|lan|usb-reset report.json\n", stderr); return 2;
+    if (argc != 4 || (std::wcscmp(argv[2], L"usb") && std::wcscmp(argv[2], L"lan") && std::wcscmp(argv[2], L"usb-reset") &&
+        std::wcscmp(argv[2], L"usb-gpu") && std::wcscmp(argv[2], L"lan-gpu"))) {
+        std::fputs("Usage: mios-transport-test settings.ini usb|lan|usb-reset|usb-gpu|lan-gpu report.json\n", stderr); return 2;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
     WSADATA network;
@@ -53,7 +101,8 @@ int wmain(int argc, wchar_t **argv) {
             if (line == "Read USB stream: socket error " + std::to_string(WSAECONNRESET)) SetEvent(readFailure.get());
         };
         bool reset = std::wcscmp(argv[2], L"usb-reset") == 0;
-        bool usb = reset || std::wcscmp(argv[2], L"usb") == 0;
+        bool gpu = std::wcscmp(argv[2], L"usb-gpu") == 0 || std::wcscmp(argv[2], L"lan-gpu") == 0;
+        bool usb = std::wcsncmp(argv[2], L"usb", 3) == 0;
         std::unique_ptr<USB> bridge;
         if (usb) {
             bridge = std::make_unique<USB>(cancel.get(), errorLine);
@@ -75,6 +124,7 @@ int wmain(int argc, wchar_t **argv) {
             ssh.write(&probe, sizeof probe); ssh.read(&echoed, sizeof echoed);
             if (echoed != probe) throw std::runtime_error("Authenticated transport readiness echo mismatch");
             setupMS = (now() - setup) * 1000.0 / frequency.QuadPart;
+            if (gpu) verifyGPUCompletion(ssh);
             unsigned entry = 0;
             for (DWORD bytes : {8u, 16384u}) {
                 unsigned samples = bytes == 8 ? 32 : 16;
@@ -105,7 +155,8 @@ int wmain(int argc, wchar_t **argv) {
         if (reset) {
             std::fprintf(report, "{\"transport\":\"usb\",\"peer_reset_reported\":true,\"winsock_error\":%d,\"peer_connect_banner_reset_ms\":%.6f}\n", WSAECONNRESET, setupMS);
         } else {
-            std::fprintf(report, "{\"transport\":\"%s\",\"ssh_setup_echo_ms\":%.6f,\"cases\":[", usb ? "usb" : "lan", setupMS);
+            std::fprintf(report, "{\"transport\":\"%s\",\"ssh_setup_echo_ms\":%.6f,%s\"cases\":[", usb ? "usb" : "lan", setupMS,
+                gpu ? "\"gpu_completion_and_read_cancellation_verified\":true," : "");
             for (unsigned i = 0; i < 2; ++i) {
                 const auto &m = measurements[i];
                 std::fprintf(report, "%s{\"bytes\":%u,\"samples\":%u,\"rtt_median_ms\":%.6f,\"rtt_p95_ms\":%.6f,\"rtt_worst_ms\":%.6f,\"payload_echo_mib_s\":%.6f,\"parent_cpu_cycles\":%llu}",

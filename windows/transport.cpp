@@ -58,18 +58,21 @@ DWORD SSH::transfer(Pipe &pipe, void *bytes, DWORD size, bool writing, HANDLE ca
     BOOL ready = writing ? WriteFile(pipe.parent.get(), bytes, size, &transferred, &pending) :
         ReadFile(pipe.parent.get(), bytes, size, &transferred, &pending);
     if (!ready && GetLastError() == ERROR_IO_PENDING) {
-        bool renderEvents = &pipe == &output && activity;
-        HANDLE waits[] = {pending.hEvent, cancellation, renderEvents ? activity : nullptr, renderEvents ? completion : nullptr};
+        bool outputEvents = &pipe == &output;
+        HANDLE waits[4] = {pending.hEvent, cancellation};
+        DWORD count = 2;
+        if (outputEvents && activity) waits[count++] = activity;
+        if (outputEvents && completion) waits[count++] = completion;
         DWORD result;
         for (;;) {
             DWORD timeout = INFINITE;
-            if (renderEvents && completionDeadline) {
+            if (outputEvents && completion && completionDeadline) {
                 uint64_t now = GetTickCount64();
                 timeout = completionDeadline > now ? static_cast<DWORD>(completionDeadline - now) : 0;
             }
-            result = WaitForMultipleObjects(renderEvents ? (completion ? 4 : 3) : 2, waits, FALSE, timeout);
-            if (renderEvents && (result == WAIT_OBJECT_0 + 2 || result == WAIT_OBJECT_0 + 3 || result == WAIT_TIMEOUT)) {
-                try { if (result == WAIT_OBJECT_0 + 2) onActivity(); else onCompletion(); }
+            result = WaitForMultipleObjects(count, waits, FALSE, timeout);
+            if ((result >= WAIT_OBJECT_0 + 2 && result < WAIT_OBJECT_0 + count) || result == WAIT_TIMEOUT) {
+                try { if (activity && result == WAIT_OBJECT_0 + 2) onActivity(); else onCompletion(); }
                 catch (...) { CancelIoEx(pipe.parent.get(), &pending); GetOverlappedResult(pipe.parent.get(), &pending, &transferred, TRUE); throw; }
             } else break;
         }
