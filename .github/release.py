@@ -49,6 +49,9 @@ assert set(checksums) == names and checksums['mios.exe'] == expected
 provenance = json.loads((root / 'build-provenance.json').read_text(encoding='utf-8-sig'))
 assert provenance['commit'] == commit and provenance['run_id'] == os.environ['BUILD_RUN']
 assert provenance['exe_sha256'] == expected
+releases = request(prefix + 'releases?per_page=100')
+release = next((r for r in releases if r['tag_name'] == tag_name), None)
+assert release is None or release['draft'], 'Published releases and tags are immutable'
 try:
     ref = request(prefix + 'git/ref/tags/' + tag_name)
 except urllib.error.HTTPError as error:
@@ -61,10 +64,17 @@ except urllib.error.HTTPError as error:
     ref = request(prefix + 'git/refs', {'ref': 'refs/tags/' + tag_name, 'sha': tag['sha']})
 assert ref['object']['type'] == 'tag'
 tag = request(prefix + 'git/tags/' + ref['object']['sha'])
+if tag['object']['sha'] != commit:
+    assert release is None, 'Never move a published or drafted release tag'
+    assert ref['object']['sha'] == os.environ.get('EXPECTED_PENDING_TAG'), 'The unpublished tag was not explicitly identified'
+    assert tag['tagger']['name'] == 'escapealtdelete' and tag['object']['type'] == 'commit'
+    tag = request(prefix + 'git/tags', {'tag': tag_name, 'message': title, 'object': commit,
+        'type': 'commit', 'tagger': {'name': 'escapealtdelete',
+        'email': '96600150+EscapeAltDelete@users.noreply.github.com',
+        'date': datetime.now(timezone.utc).isoformat()}})
+    ref = request(prefix + 'git/refs/tags/' + tag_name, {'sha': tag['sha'], 'force': True}, method='PATCH')
 assert tag['object']['sha'] == commit and tag['object']['type'] == 'commit'
 assert tag['tagger']['name'] == 'escapealtdelete'
-releases = request(prefix + 'releases?per_page=100')
-release = next((r for r in releases if r['tag_name'] == tag_name), None)
 if release is None:
     release = request(prefix + 'releases', {'tag_name': tag_name, 'target_commitish': commit,
         'name': title, 'body': notes,

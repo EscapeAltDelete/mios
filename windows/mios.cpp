@@ -257,12 +257,14 @@ void App::stream(Preferences prefs) {
             if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
             if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
                 auto values = JsonObject::Parse(widen(text.substr(15)));
-                wchar_t details[512];
-                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\nConsumed by Windows: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
+                wchar_t details[768];
+                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\nConsumed by Windows: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
                     values.GetNamedNumber(L"footprint_bytes") / 1048576.0,
                     (values.GetNamedNumber(L"user_cpu_ns") + values.GetNamedNumber(L"system_cpu_ns")) / 1e9,
                     values.GetNamedNumber(L"submitted"), values.GetNamedNumber(L"completed"), values.GetNamedNumber(L"acknowledged"),
-                    values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"));
+                    values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"),
+                    values.GetNamedNumber(L"capture_callbacks"), values.GetNamedNumber(L"skipped_credits"),
+                    values.GetNamedNumber(L"skipped_submitting"), values.GetNamedNumber(L"encoder_dropped"));
                 auto message = std::make_unique<std::wstring>(details);
                 if (PostMessageW(window, PerformanceMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
             }
@@ -1127,7 +1129,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         app.theme(); app.layout(); ShowWindow(app.window, show);
         MSG message; BOOL result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.stopControl(); continue; }
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.stopControl(true); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
             if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;

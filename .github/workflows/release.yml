@@ -11,6 +11,9 @@ on:
       exe_sha256:
         description: SHA-256 of the hardware-tested executable
         required: true
+      expected_pending_tag:
+        description: Exact annotated tag object allowed to move only when no release exists
+        required: false
 permissions:
   contents: read
   actions: read
@@ -52,4 +55,5 @@ jobs:
           BUILD_RUN: ${{ inputs.build_run }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           EXE_SHA256: ${{ inputs.exe_sha256 }}
+          EXPECTED_PENDING_TAG: ${{ inputs.expected_pending_tag }}
         run: python3 .github/release.py

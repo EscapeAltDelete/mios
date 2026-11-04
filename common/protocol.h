@@ -20,6 +20,9 @@
 #define MIOS_INPUT_MAGIC UINT32_C(0x3349494d)
 #define MIOS_INPUT_TOUCH UINT32_C(1)
 #define MIOS_INPUT_RELEASE UINT32_C(3)
+#define MIOS_INPUT_KEEPALIVE UINT32_C(4)
+#define MIOS_INPUT_VERSION UINT32_C(2)
+#define MIOS_INPUT_TIMEOUT_NS UINT64_C(10000000000)
 
 typedef struct {
     uint64_t codec, height, fps, bitrate;

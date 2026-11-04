@@ -5,6 +5,8 @@
 #import <unistd.h>
 #import <errno.h>
 #import <string.h>
+#import <sys/event.h>
+#import <time.h>
 #import "../common/protocol.h"
 
 @interface MIOSCoordinateSpace : NSObject
@@ -17,9 +19,25 @@
 
 extern int writeAll(const void *, size_t);
 
-static int readInput(void *data, size_t size) {
+static uint64_t inputTimeNS(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_nsec;
+}
+
+static int readInput(int events, void *data, size_t size, uint64_t deadline) {
     size_t used = 0;
     while (used < size) {
+        uint64_t now = inputTimeNS();
+        if (now >= deadline) return -ETIMEDOUT;
+        uint64_t remaining = deadline - now;
+        struct timespec timeout = {(time_t)(remaining / 1000000000), (long)(remaining % 1000000000)};
+        struct kevent event;
+        int ready = kevent(events, NULL, 0, &event, 1, &timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) return -errno;
+        if (!ready) return -ETIMEDOUT;
+        if (event.flags & EV_ERROR) return -(int)event.data;
         ssize_t count = read(STDIN_FILENO, (uint8_t *)data + used, size - used);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) return -errno;
@@ -71,14 +89,22 @@ int serveInput(void) {
     };
     int result = ready(touch);
     if (result) { fprintf(stderr, "Publish native digitizer: %d\n", result); CFRelease(touch); return 1; }
+    int events = kqueue();
+    struct kevent inputEvent;
+    EV_SET(&inputEvent, STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (events < 0 || kevent(events, &inputEvent, 1, NULL, 0, NULL) < 0) {
+        int failure = errno;
+        if (events >= 0) close(events);
+        CFRelease(touch); fprintf(stderr, "Register native input readiness: %d\n", failure); return 1;
+    }
     uint8_t contacts[13] = {0};
     contacts[0] = contacts[6] = 4; contacts[1] = 1; contacts[7] = 2;
-    MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, 1, xMax + 1, yMax + 1, 2, 1};
+    MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, MIOS_INPUT_VERSION, xMax + 1, yMax + 1, 2, 1};
     result = writeAll(&format, sizeof format);
-    uint64_t sequence = 0;
+    uint64_t sequence = 0, deadline = inputTimeNS() + MIOS_INPUT_TIMEOUT_NS;
     while (!result) {
         MIOSWireInput input;
-        int received = readInput(&input, sizeof input);
+        int received = readInput(events, &input, sizeof input, deadline);
         if (received <= 0) { result = -received; break; }
         if (input.magic != MIOS_INPUT_MAGIC || input.sequence != sequence++ || input.reserved) { result = EPROTO; break; }
         if (input.type == MIOS_INPUT_TOUCH) {
@@ -93,14 +119,19 @@ int serveInput(void) {
             }
             contacts[12] = (input.active & 1) + ((input.active >> 1) & 1);
             result = report(touch, contacts, sizeof contacts);
-        } else if (input.type == MIOS_INPUT_RELEASE) {
+        } else if (input.type == MIOS_INPUT_RELEASE || input.type == MIOS_INPUT_KEEPALIVE) {
             if (input.active || input.x0 || input.y0 || input.x1 || input.y1 || input.key || input.down) { result = EPROTO; break; }
-            contacts[0] = contacts[6] = 4; contacts[12] = 0;
-            result = report(touch, contacts, sizeof contacts);
+            if (input.type == MIOS_INPUT_RELEASE) {
+                contacts[0] = contacts[6] = 4; contacts[12] = 0;
+                result = report(touch, contacts, sizeof contacts);
+            }
         } else { result = EPROTO; break; }
+        if (!result) deadline = inputTimeNS() + MIOS_INPUT_TIMEOUT_NS;
     }
+    close(events);
     contacts[0] = contacts[6] = 4; contacts[12] = 0;
     int released = report(touch, contacts, sizeof contacts);
+    if (released && result) fprintf(stderr, "Release native contacts: %d\n", released);
     if (!result) result = released;
     CFRelease(touch);
     if (result) fprintf(stderr, "Native remote input: %d\n", result);

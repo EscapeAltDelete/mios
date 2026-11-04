@@ -1,6 +1,7 @@
 #include "control.h"
 #include "trace.h"
 #include <memory>
+#include <cstring>
 #include <stdexcept>
 
 void RemoteInput::post(const std::wstring &text) {
@@ -58,15 +59,21 @@ void RemoteInput::run(Connection connection, bool usb) {
         SSH ssh(connection, L"exec \"$HOME/Library/mios/mios-capture\" --input", cancel.get(), status);
         ssh.setTimeout(5000);
         MIOSWireInputFormat format{}; ssh.read(&format, sizeof format);
-        if (format.magic != MIOS_INPUT_MAGIC || format.version != 1 || format.point_width < 2 || format.point_height < 2 ||
+        if (format.magic != MIOS_INPUT_MAGIC || format.version != MIOS_INPUT_VERSION || format.point_width < 2 || format.point_height < 2 ||
             format.point_width > 65536 || format.point_height > 65536 || format.contacts != 2 || format.capabilities != 1)
             throw std::runtime_error("Unsupported native remote input capabilities");
         uint64_t sequence = 0;
         connected = !stopping.load(); if (connected.load()) post(L"Control on");
         std::array<MIOSWireInput, 64> batch;
+        uint64_t nextKeepalive = GetTickCount64() + 3000;
         while (!stopping.load()) {
             HANDLE events[] = {cancel.get(), changed.get(), ssh.processEvent()};
-            DWORD event = WaitForMultipleObjects(3, events, FALSE, INFINITE);
+            uint64_t now = GetTickCount64();
+            DWORD event = WaitForMultipleObjects(3, events, FALSE, nextKeepalive > now ? static_cast<DWORD>(nextKeepalive - now) : 0);
+            if (event == WAIT_TIMEOUT) {
+                MIOSWireInput keepalive{}; keepalive.magic = MIOS_INPUT_MAGIC; keepalive.type = MIOS_INPUT_KEEPALIVE; keepalive.sequence = sequence++;
+                ssh.write(&keepalive, sizeof keepalive); nextKeepalive = GetTickCount64() + 3000; continue;
+            }
             if (event == WAIT_OBJECT_0) throw std::runtime_error("Remote input cancelled");
             if (event == WAIT_OBJECT_0 + 2) { ssh.wait(); throw std::runtime_error("The iPad ended remote input unexpectedly"); }
             if (event != WAIT_OBJECT_0 + 1) throw std::runtime_error("Wait for remote input failed");
@@ -86,6 +93,7 @@ void RemoteInput::run(Connection connection, bool usb) {
             if (count) {
                 uint64_t begin = measure ? clockNS() : 0;
                 ssh.write(batch.data(), static_cast<DWORD>(count * sizeof batch[0]));
+                nextKeepalive = GetTickCount64() + 3000;
                 TraceLoggingWrite(trace, "InputBatch", TraceLoggingLevel(5), TraceLoggingUInt64(batch[0].sequence, "sequence"),
                     TraceLoggingUInt32(count, "count"), TraceLoggingUInt64(oldest, "oldest_queued_ns"), TraceLoggingUInt64(newest, "newest_queued_ns"),
                     TraceLoggingUInt64(begin, "write_begin_ns"), TraceLoggingUInt64(clockNS(), "write_end_ns"),
