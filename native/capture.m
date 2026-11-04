@@ -93,7 +93,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     VTCompressionSessionRef session;
     MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, inFlight, bitrate, expectedFPS;
-    uint64_t submitted, completed, acknowledged, skipped, sequenceBase, callbacks, skippedCredits, encodingStarted, encoderDropped;
+    uint64_t submitted, completed, acknowledged, skipped, sequenceBase, callbacks, skippedCredits, encodingStarted, encodingReturned, encoderDropped;
     uint8_t transferFunction;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
@@ -206,7 +206,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         uint64_t returned = settings->diagnostics ? nowNS() : 0;
         CFRelease(sample);
         [condition lock];
-        submitting = false;
+        submitting = false; ++encodingReturned;
+        inFlight = submitted - MIN(completed, MIN(acknowledged, encodingReturned));
         if (settings->diagnostics) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
             (unsigned long long)frame->wire.sequence, (unsigned long long)returned);
         if (status || (information & kVTEncodeInfo_FrameDropped)) {
@@ -259,7 +260,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         uint64_t exportedSequence = frame->wire.sequence;
         uint32_t exportedBytes = frame->wire.bytes;
         frame->finished = true;
-        inFlight = submitted - MIN(completed, acknowledged);
+        inFlight = submitted - MIN(completed, MIN(acknowledged, encodingReturned));
         [condition signal];
         [condition unlock];
         if (exportBegin) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
@@ -453,7 +454,7 @@ int captureSession(MIOSCaptureSettings *settings) {
                         if (settings->diagnostics) fprintf(stderr, "MIOS_ACK {\"sequence\":%llu,\"native_ns\":%llu,\"inflight\":%u}\n",
                             (unsigned long long)sequence, (unsigned long long)nowNS(), receiver->inFlight);
                         ++receiver->acknowledged;
-                        receiver->inFlight = receiver->submitted - MIN(receiver->completed, receiver->acknowledged);
+                        receiver->inFlight = receiver->submitted - MIN(receiver->completed, MIN(receiver->acknowledged, receiver->encodingReturned));
                     }
                     control->used = 0;
                     if (!receiver->error && control->pending == MIOSReadCommand) lastControl = nowNS();
