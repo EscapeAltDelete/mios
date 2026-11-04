@@ -1,10 +1,20 @@
 #pragma once
 #include <windows.h>
 #include <evntrace.h>
+#include <TraceLoggingProvider.h>
 #include <filesystem>
 #include <vector>
 #include <cstring>
 #include <stdexcept>
+
+TRACELOGGING_DECLARE_PROVIDER(trace);
+
+inline uint64_t clockNS() {
+    static const auto frequency = [] { LARGE_INTEGER value; QueryPerformanceFrequency(&value); return value.QuadPart; }();
+    LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
+    return static_cast<uint64_t>(counter.QuadPart / frequency) * 1000000000 +
+        static_cast<uint64_t>(counter.QuadPart % frequency) * 1000000000 / frequency;
+}
 
 class TraceSession {
     TRACEHANDLE session = 0;

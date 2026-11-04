@@ -1,4 +1,5 @@
 #include "control.h"
+#include "trace.h"
 #include <memory>
 #include <stdexcept>
 
@@ -8,7 +9,7 @@ void RemoteInput::post(const std::wstring &text) {
 }
 
 RemoteInput::RemoteInput(HWND notify, Connection connection, bool usb):
-    cancel(CreateEventW(nullptr, TRUE, FALSE, nullptr)), changed(CreateEventW(nullptr, FALSE, FALSE, nullptr)), window(notify) {
+    cancel(CreateEventW(nullptr, TRUE, FALSE, nullptr)), changed(CreateEventW(nullptr, FALSE, FALSE, nullptr)), window(notify), measure(TraceLoggingProviderEnabled(trace, 5, 0)) {
     if (!cancel.get() || !changed.get()) throw std::runtime_error("Create remote input events failed");
     worker = std::thread([this, connection = std::move(connection), usb] { run(connection, usb); });
 }
@@ -19,10 +20,20 @@ bool RemoteInput::send(MIOSWireInput wire, bool movement) {
     if (!connected.load() || stopping.load()) return false;
     {
         std::lock_guard lock(mutex);
-        if (movement && head != tail && queue[(head - 1) % queue.size()].movement) queue[(head - 1) % queue.size()].wire = wire;
+        if (movement && haveTouch && !std::memcmp(&lastTouch, &wire, sizeof wire)) {
+            if (measure) ++duplicateMoves;
+            return true;
+        }
+        if (wire.type == MIOS_INPUT_TOUCH) { lastTouch = wire; haveTouch = true; }
+        else haveTouch = false;
+        uint64_t queuedNS = measure ? clockNS() : 0;
+        if (movement && head != tail && queue[(head - 1) % queue.size()].movement) {
+            queue[(head - 1) % queue.size()] = {wire, movement, queuedNS};
+            if (measure) ++coalesced;
+        }
         else {
             if (head - tail == queue.size()) throw std::runtime_error("Remote input exceeded its bounded command capacity");
-            queue[head++ % queue.size()] = {wire, movement};
+            queue[head++ % queue.size()] = {wire, movement, queuedNS};
         }
     }
     SetEvent(changed.get()); return true;
@@ -60,12 +71,26 @@ void RemoteInput::run(Connection connection, bool usb) {
             if (event == WAIT_OBJECT_0 + 2) { ssh.wait(); throw std::runtime_error("The iPad ended remote input unexpectedly"); }
             if (event != WAIT_OBJECT_0 + 1) throw std::runtime_error("Wait for remote input failed");
             if (stopping.load()) break;
-            unsigned count = 0;
+            unsigned count = 0, merged = 0, duplicates = 0;
+            uint64_t oldest = 0, newest = 0;
             {
                 std::lock_guard lock(mutex);
-                while (tail != head) { batch[count] = queue[tail++ % queue.size()].wire; batch[count].magic = MIOS_INPUT_MAGIC; batch[count++].sequence = sequence++; }
+                while (tail != head) {
+                    const auto &entry = queue[tail++ % queue.size()];
+                    if (!count) oldest = entry.queuedNS;
+                    newest = entry.queuedNS;
+                    batch[count] = entry.wire; batch[count].magic = MIOS_INPUT_MAGIC; batch[count++].sequence = sequence++;
+                }
+                merged = coalesced; duplicates = duplicateMoves; coalesced = duplicateMoves = 0;
             }
-            if (count) ssh.write(batch.data(), static_cast<DWORD>(count * sizeof batch[0]));
+            if (count) {
+                uint64_t begin = measure ? clockNS() : 0;
+                ssh.write(batch.data(), static_cast<DWORD>(count * sizeof batch[0]));
+                TraceLoggingWrite(trace, "InputBatch", TraceLoggingLevel(5), TraceLoggingUInt64(batch[0].sequence, "sequence"),
+                    TraceLoggingUInt32(count, "count"), TraceLoggingUInt64(oldest, "oldest_queued_ns"), TraceLoggingUInt64(newest, "newest_queued_ns"),
+                    TraceLoggingUInt64(begin, "write_begin_ns"), TraceLoggingUInt64(clockNS(), "write_end_ns"),
+                    TraceLoggingUInt32(merged, "coalesced_moves"), TraceLoggingUInt32(duplicates, "duplicate_moves"));
+            }
         }
         MIOSWireInput release{}; release.magic = MIOS_INPUT_MAGIC; release.type = MIOS_INPUT_RELEASE; release.sequence = sequence;
         ssh.write(&release, sizeof release); ssh.finishInput();

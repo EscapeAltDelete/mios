@@ -21,6 +21,7 @@ extern "C" {
 #include <vector>
 #include "../common/protocol.h"
 #include "display_geometry.h"
+#include "trace.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -57,13 +58,6 @@ inline bool prepareCompressedPacket(AVPacket *packet, uint32_t size) {
     }
     packet->flags = 0;
     return reused;
-}
-
-inline uint64_t clockNS() {
-    static const auto frequency = [] { LARGE_INTEGER value; QueryPerformanceFrequency(&value); return value.QuadPart; }();
-    LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
-    return static_cast<uint64_t>(counter.QuadPart / frequency) * 1000000000 +
-        static_cast<uint64_t>(counter.QuadPart % frequency) * 1000000000 / frequency;
 }
 
 inline unsigned sourceRotation(uint64_t transform) {

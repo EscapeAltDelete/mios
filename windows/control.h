@@ -7,7 +7,7 @@
 constexpr UINT InputStatusMessage = WM_APP + 8, InputFinishedMessage = WM_APP + 9;
 
 class RemoteInput {
-    struct Command { MIOSWireInput wire; bool movement; };
+    struct Command { MIOSWireInput wire; bool movement; uint64_t queuedNS; };
     std::array<Command, 64> queue;
     unsigned head = 0, tail = 0;
     std::mutex mutex;
@@ -15,6 +15,9 @@ class RemoteInput {
     std::thread worker;
     std::atomic<bool> stopping{false}, connected{false}, aborted{false};
     HWND window;
+    bool measure, haveTouch = false;
+    MIOSWireInput lastTouch{};
+    unsigned coalesced = 0, duplicateMoves = 0;
     void run(Connection, bool usb);
     void post(const std::wstring &);
 public:
