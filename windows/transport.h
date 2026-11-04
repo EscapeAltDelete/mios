@@ -33,6 +33,7 @@ class SSH {
         void open(bool input);
     } input, output, errors;
     Handle process, job, errorStop;
+    DWORD responseTimeout = 0;
     HANDLE stop;
     std::thread errorReader;
     std::mutex control;
@@ -49,6 +50,7 @@ public:
     bool read(void *, DWORD, bool allowEnd = false);
     void write(const void *, DWORD);
     void finishInput();
+    void setTimeout(DWORD milliseconds) { responseTimeout = milliseconds; }
     void setActivity(HANDLE event, std::function<void()> callback) { activity = event; onActivity = std::move(callback); }
     void setCompletion(HANDLE event, std::function<void()> callback) { completion = event; onCompletion = std::move(callback); }
     void setCompletionDeadline(uint64_t deadline) { completionDeadline = deadline; }

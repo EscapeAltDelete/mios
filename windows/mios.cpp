@@ -269,6 +269,7 @@ void App::stream(Preferences prefs) {
         }
         post(L"Connecting securely…");
         SSH ssh(connection, startupCommand(), cancel.get(), errorLine);
+        ssh.setTimeout(15000);
         try {
             std::string response = line(ssh, 64);
             if (response == "INSTALL") {
@@ -279,6 +280,7 @@ void App::stream(Preferences prefs) {
             if (response != "READY") throw std::runtime_error("Unexpected capture startup response");
             { std::lock_guard lock(errorMutex); lastError.clear(); }
             auto capabilities = JsonObject::Parse(widen(line(ssh)));
+            ssh.setTimeout(0);
             std::vector<Mode> available;
             for (auto entry : capabilities.GetNamedArray(L"encoders")) {
                 auto item = entry.GetObject();
@@ -492,12 +494,13 @@ void App::audioStream(Preferences prefs) {
             connection.hostKeyAlias = connection.host; connection.host = L"127.0.0.1"; connection.port = usb->port;
         }
         SSH ssh(connection, L"exec \"$HOME/Library/mios/mios-capture\" --audio", audioCancel.get(), errorLine);
+        ssh.setTimeout(15000);
         MIOSWireAudioFormat format{}; ssh.read(&format, sizeof format);
         AudioOutput output(format, prefs.audioDevice); output.setVolume(prefs.volume / 100.f, prefs.mute);
         bool stopping = false;
         auto commandAudio = [&] {
             if (audioStopRequested.load()) {
-                if (!stopping) { ssh.finishInput(); stopping = true; output.stop(); }
+                if (!stopping) { ssh.finishInput(); ssh.setTimeout(5000); stopping = true; output.stop(); }
                 return;
             }
             std::optional<std::pair<unsigned, bool>> change;
@@ -509,7 +512,7 @@ void App::audioStream(Preferences prefs) {
         audioActive = true; commandAudio();
         if (!stopping) post(L"Audio on - stereo 48 kHz PCM", AudioStatusMessage);
         for (;;) {
-            commandAudio();
+            if (audioStopRequested.load()) commandAudio();
             MIOSWireAudioBlock block{};
             if (!ssh.read(&block, sizeof block, true)) break;
             if (block.magic != MIOS_AUDIO_BLOCK_MAGIC || !block.bytes || block.bytes > 4096 || block.bytes % 8)
@@ -522,9 +525,10 @@ void App::audioStream(Preferences prefs) {
             output.pump();
             while (!output.available()) {
                 HANDLE waits[] = {audioCancel.get(), audioCommand.get(), output.event()};
-                DWORD signaled = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+                DWORD signaled = WaitForMultipleObjects(3, waits, FALSE, 1000);
                 if (signaled == WAIT_OBJECT_0 + 1) commandAudio();
                 else if (signaled == WAIT_OBJECT_0 + 2) output.pump();
+                else if (signaled == WAIT_TIMEOUT) throw std::runtime_error("The audio playback device stopped signaling");
                 else throw std::runtime_error("Audio connection cancelled");
                 if (stopping) break;
             }
@@ -535,7 +539,9 @@ void App::audioStream(Preferences prefs) {
                 continue;
             }
             ssh.read(output.buffer(), block.bytes);
-            if (!stopping) output.submit(block);
+            if (!stopping) {
+                output.submit(block);
+            }
         }
         ssh.setActivity(nullptr, {}); ssh.setCompletion(nullptr, {}); output.stop();
         if (ssh.wait()) throw std::runtime_error("The iPad audio service exited with an error");

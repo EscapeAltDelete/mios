@@ -35,7 +35,8 @@ typedef struct {
     atomic_uint head, tail;
     atomic_int outcome;
     atomic_bool overflow;
-    uint64_t sequence, dropped;
+    uint64_t sequence;
+    atomic_uint_fast64_t dropped;
     mach_timebase_info_data_t timebase;
     dispatch_semaphore_t ready;
     __typeof__(&AudioQueueEnqueueBuffer) enqueue;
@@ -65,7 +66,7 @@ static void audioReceived(void *context, AudioQueueRef queue, AudioQueueBufferRe
     unsigned tail = atomic_load_explicit(&capture->tail, memory_order_acquire);
     uint64_t sequence = capture->sequence++;
     if (head - tail == AudioSlots) {
-        capture->dropped += bytes / 8;
+        atomic_fetch_add_explicit(&capture->dropped, bytes / 8, memory_order_relaxed);
         atomic_store_explicit(&capture->overflow, true, memory_order_release);
     } else {
         AudioBlock *block = &capture->blocks[head % AudioSlots];
@@ -135,6 +136,9 @@ int serveAudio(void) {
         unsigned head = atomic_load_explicit(&capture->head, memory_order_acquire);
         if (atomic_exchange_explicit(&capture->overflow, false, memory_order_acq_rel)) {
             // Discard queued history after an overrun. The next sequence/sample-position gap exposes the discontinuity.
+            uint64_t discarded = 0;
+            for (unsigned position = tail; position != head; ++position) discarded += capture->blocks[position % AudioSlots].wire.bytes / 8;
+            atomic_fetch_add_explicit(&capture->dropped, discarded, memory_order_relaxed);
             atomic_store_explicit(&capture->tail, head, memory_order_release);
             continue;
         }
@@ -152,7 +156,7 @@ int serveAudio(void) {
     result = atomic_load_explicit(&capture->outcome, memory_order_acquire);
     if (!result) result = stopStatus ? stopStatus : disposeStatus;
     fprintf(stderr, "MIOS_AUDIO {\"callbacks\":%llu,\"dropped_frames\":%llu,\"status\":%d}\n",
-        (unsigned long long)capture->sequence, (unsigned long long)capture->dropped, result);
+        (unsigned long long)capture->sequence, (unsigned long long)atomic_load_explicit(&capture->dropped, memory_order_relaxed), result);
     capture->ready = nil; free(capture);
     return result ? 1 : 0;
 }

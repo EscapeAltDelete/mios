@@ -61,18 +61,34 @@ DWORD SSH::transfer(Pipe &pipe, void *bytes, DWORD size, bool writing, HANDLE ca
         bool outputEvents = &pipe == &output;
         HANDLE waits[4] = {pending.hEvent, cancellation};
         DWORD count = 2;
-        if (outputEvents && activity) waits[count++] = activity;
-        if (outputEvents && completion) waits[count++] = completion;
+        DWORD activityIndex = MAXDWORD, completionIndex = MAXDWORD;
+        if (outputEvents && activity) { activityIndex = count; waits[count++] = activity; }
+        if (outputEvents && completion) { completionIndex = count; waits[count++] = completion; }
         DWORD result;
+        DWORD configuredTimeout = 0;
+        uint64_t responseDeadline = 0;
         for (;;) {
             DWORD timeout = INFINITE;
+            DWORD requestedTimeout = &pipe == &errors ? 0 : responseTimeout;
+            uint64_t now = requestedTimeout || responseDeadline || (outputEvents && completion && completionDeadline) ? GetTickCount64() : 0;
+            if (configuredTimeout != requestedTimeout) {
+                configuredTimeout = requestedTimeout;
+                responseDeadline = configuredTimeout ? now + configuredTimeout : 0;
+            }
+            bool responseWait = responseDeadline != 0;
+            if (responseDeadline) timeout = responseDeadline > now ? static_cast<DWORD>(responseDeadline - now) : 0;
             if (outputEvents && completion && completionDeadline) {
-                uint64_t now = GetTickCount64();
-                timeout = completionDeadline > now ? static_cast<DWORD>(completionDeadline - now) : 0;
+                DWORD gpuTimeout = completionDeadline > now ? static_cast<DWORD>(completionDeadline - now) : 0;
+                if (gpuTimeout < timeout) { timeout = gpuTimeout; responseWait = false; }
             }
             result = WaitForMultipleObjects(count, waits, FALSE, timeout);
             if ((result >= WAIT_OBJECT_0 + 2 && result < WAIT_OBJECT_0 + count) || result == WAIT_TIMEOUT) {
-                try { if (activity && result == WAIT_OBJECT_0 + 2) onActivity(); else onCompletion(); }
+                try {
+                    if (result == WAIT_TIMEOUT && responseWait)
+                        throw std::runtime_error("Device response timed out");
+                    if (result == WAIT_OBJECT_0 + activityIndex) onActivity();
+                    else if (result == WAIT_OBJECT_0 + completionIndex || result == WAIT_TIMEOUT) onCompletion();
+                }
                 catch (...) { CancelIoEx(pipe.parent.get(), &pending); GetOverlappedResult(pipe.parent.get(), &pending, &transferred, TRUE); throw; }
             } else break;
         }

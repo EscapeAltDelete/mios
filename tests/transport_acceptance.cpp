@@ -14,6 +14,31 @@ static void completionCheck(HRESULT status) {
     if (FAILED(status)) throw std::runtime_error("Native GPU completion acceptance setup failed: " + std::to_string(status));
 }
 
+static void verifyResponseTimeout(SSH &ssh) {
+    Handle pulses(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    if (!pulses.get()) throw std::runtime_error("Create response deadline acceptance timer failed");
+    LARGE_INTEGER due; due.QuadPart = -10000;
+    if (!SetWaitableTimer(pulses.get(), &due, 5, nullptr, nullptr, FALSE)) throw std::runtime_error("Start response deadline acceptance events failed");
+    unsigned callbacks = 0;
+    uint64_t begin = GetTickCount64();
+    try {
+        ssh.setActivity(pulses.get(), [&] {
+            ++callbacks;
+            if (GetTickCount64() - begin > 1000) throw std::runtime_error("Completion activity postponed the response deadline");
+        });
+        ssh.setTimeout(50);
+        bool timedOut = false;
+        uint64_t echoed = 0;
+        try { ssh.read(&echoed, sizeof echoed); }
+        catch (const std::runtime_error &error) { timedOut = std::strcmp(error.what(), "Device response timed out") == 0; if (!timedOut) throw; }
+        if (!timedOut || !callbacks) throw std::runtime_error("Response deadline failed during independent completion activity");
+        ssh.setTimeout(0); ssh.setActivity(nullptr, {});
+        if (!CancelWaitableTimer(pulses.get())) throw std::runtime_error("Stop response acceptance events failed");
+        uint64_t probe = 4; ssh.write(&probe, sizeof probe); ssh.read(&echoed, sizeof echoed);
+        if (echoed != probe) throw std::runtime_error("Response timeout retained or lost stream bytes");
+    } catch (...) { ssh.setTimeout(0); ssh.setActivity(nullptr, {}); CancelWaitableTimer(pulses.get()); throw; }
+}
+
 static void verifyGPUCompletion(SSH &ssh) {
     using Microsoft::WRL::ComPtr;
     ComPtr<ID3D11Device> device;
@@ -124,7 +149,7 @@ int wmain(int argc, wchar_t **argv) {
             ssh.write(&probe, sizeof probe); ssh.read(&echoed, sizeof echoed);
             if (echoed != probe) throw std::runtime_error("Authenticated transport readiness echo mismatch");
             setupMS = (now() - setup) * 1000.0 / frequency.QuadPart;
-            if (gpu) verifyGPUCompletion(ssh);
+            if (gpu) { verifyGPUCompletion(ssh); verifyResponseTimeout(ssh); }
             unsigned entry = 0;
             for (DWORD bytes : {8u, 16384u}) {
                 unsigned samples = bytes == 8 ? 32 : 16;
@@ -156,7 +181,7 @@ int wmain(int argc, wchar_t **argv) {
             std::fprintf(report, "{\"transport\":\"usb\",\"peer_reset_reported\":true,\"winsock_error\":%d,\"peer_connect_banner_reset_ms\":%.6f}\n", WSAECONNRESET, setupMS);
         } else {
             std::fprintf(report, "{\"transport\":\"%s\",\"ssh_setup_echo_ms\":%.6f,%s\"cases\":[", usb ? "usb" : "lan", setupMS,
-                gpu ? "\"gpu_completion_and_read_cancellation_verified\":true," : "");
+                gpu ? "\"gpu_completion_and_read_cancellation_verified\":true,\"response_deadline_during_completion_activity_verified\":true," : "");
             for (unsigned i = 0; i < 2; ++i) {
                 const auto &m = measurements[i];
                 std::fprintf(report, "%s{\"bytes\":%u,\"samples\":%u,\"rtt_median_ms\":%.6f,\"rtt_p95_ms\":%.6f,\"rtt_worst_ms\":%.6f,\"payload_echo_mib_s\":%.6f,\"parent_cpu_cycles\":%llu}",
