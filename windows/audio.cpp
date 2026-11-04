@@ -44,23 +44,22 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
     audioCheck(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open audio endpoints");
     audioCheck(id.empty() ? enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device) : enumerator->GetDevice(id.c_str(), &device), "Open selected playback device");
-    audioCheck(device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(client.GetAddressOf())), "Activate native audio playback");
-    AudioClientProperties properties{}; properties.cbSize = sizeof properties; properties.eCategory = AudioCategory_Media;
-    audioCheck(client->SetClientProperties(&properties), "Set audio playback category");
+    audioCheck(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(client.GetAddressOf())), "Activate native audio playback");
     WAVEFORMATEXTENSIBLE wave{};
     wave.Format = {WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 8, 8, 32, 22};
     wave.Samples.wValidBitsPerSample = 32;
     wave.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     wave.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    UINT32 defaultPeriod, fundamental, minimum, maximum;
-    audioCheck(client->GetSharedModeEnginePeriod(&wave.Format, &defaultPeriod, &fundamental, &minimum, &maximum), "Query native audio periods");
-    enginePeriod = minimum;
-    audioCheck(client->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        minimum, &wave.Format, nullptr), "Initialize event-driven playback");
+    REFERENCE_TIME period = 0, minimum = 0;
+    audioCheck(client->GetDevicePeriod(&period, &minimum), "Query native audio period");
+    defaultPeriodFrames = static_cast<unsigned>((period * 48000 + 9999999) / 10000000);
+    audioCheck(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST |
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &wave.Format, nullptr), "Initialize event-driven playback");
     ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready.get()) throw std::runtime_error("Create audio playback event failed");
     audioCheck(client->SetEventHandle(ready.get()), "Set audio playback event");
     audioCheck(client->GetBufferSize(&bufferFrames), "Read native audio buffer capacity");
+    audioCheck(client->GetStreamLatency(&streamLatency), "Read native audio stream latency");
     audioCheck(client->GetService(IID_PPV_ARGS(&render)), "Open native audio render buffer");
     audioCheck(client->GetService(IID_PPV_ARGS(&volume)), "Open stream volume control");
 }
@@ -87,9 +86,9 @@ void AudioOutput::submit(const MIOSWireAudioBlock &wire) {
     ++head; pump();
 }
 
-void AudioOutput::pump() {
+void AudioOutput::pump(bool expectMore) {
     UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read audio playback padding");
-    if (!padding && started) { if (!starved) ++underruns; starved = true; }
+    if (!padding && started && expectMore) { if (!starved) ++emptyBufferObservations; starved = true; }
     unsigned free = bufferFrames - padding;
     while (free && tail != head) {
         Block &block = blocks[tail % blocks.size()];
@@ -104,7 +103,7 @@ void AudioOutput::pump() {
 }
 
 bool AudioOutput::drained() {
-    pump(); UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read final playback padding");
+    pump(false); UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read final playback padding");
     return tail == head && !padding;
 }
 

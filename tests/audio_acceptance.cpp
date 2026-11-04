@@ -52,8 +52,9 @@ int wmain(int argc, wchar_t **argv) {
             output.stop();
             std::ofstream report(argv[2]);
             report << "{\"blocks\":" << blocks << ",\"submitted_frames\":" << output.submittedFrames
-                << ",\"discontinuities\":" << output.discontinuities << ",\"underruns\":" << output.underruns
-                << ",\"engine_period_frames\":" << output.enginePeriod << "}";
+                << ",\"discontinuities\":" << output.discontinuities << ",\"empty_buffer_observations\":" << output.emptyBufferObservations
+                << ",\"device_default_period_frames\":" << output.defaultPeriodFrames << ",\"buffer_capacity_frames\":" << output.bufferFrames
+                << ",\"reported_stream_latency_100ns\":" << output.streamLatency << "}";
             if (!report) throw std::runtime_error("Write audio report failed");
         }
         CoUninitialize(); return 0;

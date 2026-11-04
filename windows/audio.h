@@ -10,17 +10,18 @@ struct AudioDevice { std::wstring id, name; };
 
 class AudioOutput {
     struct Block { MIOSWireAudioBlock wire{}; std::array<float, 1024> samples{}; unsigned offset = 0; };
-    Microsoft::WRL::ComPtr<IAudioClient3> client;
+    Microsoft::WRL::ComPtr<IAudioClient> client;
     Microsoft::WRL::ComPtr<IAudioRenderClient> render;
     Microsoft::WRL::ComPtr<ISimpleAudioVolume> volume;
     Handle ready;
     std::array<Block, 4> blocks;
-    unsigned head = 0, tail = 0, bufferFrames = 0;
+    unsigned head = 0, tail = 0;
     uint64_t lastSequence = 0, nextSample = 0;
     bool haveSequence = false, started = false, starved = false;
 public:
-    uint64_t submittedFrames = 0, discontinuities = 0, underruns = 0;
-    unsigned enginePeriod = 0;
+    uint64_t submittedFrames = 0, discontinuities = 0, emptyBufferObservations = 0;
+    unsigned defaultPeriodFrames = 0, bufferFrames = 0;
+    REFERENCE_TIME streamLatency = 0;
     static std::vector<AudioDevice> devices();
     AudioOutput(const MIOSWireAudioFormat &, const std::wstring &device);
     ~AudioOutput();
@@ -30,7 +31,7 @@ public:
     bool available() const { return head - tail < blocks.size(); }
     float *buffer();
     void submit(const MIOSWireAudioBlock &);
-    void pump();
+    void pump(bool expectMore = true);
     bool drained();
     void setVolume(float gain, bool muted);
     void stop();
