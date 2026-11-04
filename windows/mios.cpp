@@ -467,6 +467,7 @@ void App::startAudio() {
     { std::lock_guard lock(audioMutex); audioChange.reset(); }
     Preferences prefs = preferences; prefs.connection = sessionConnection; prefs.usb = sessionUSB;
     audioRunning = true;
+    post(L"Connecting audio...", AudioStatusMessage);
     audioWorker = std::thread([this, prefs] { audioStream(prefs); });
 }
 
@@ -488,7 +489,6 @@ void App::audioStream(Preferences prefs) {
         };
         Connection connection = prefs.connection;
         std::unique_ptr<USB> usb;
-        post(L"Connecting audio...", AudioStatusMessage);
         if (prefs.usb) {
             usb = std::make_unique<USB>(audioCancel.get(), errorLine);
             connection.hostKeyAlias = connection.host; connection.host = L"127.0.0.1"; connection.port = usb->port;

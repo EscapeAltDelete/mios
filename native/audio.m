@@ -118,6 +118,11 @@ int serveAudio(void) {
     }
     dispatch_queue_t control = dispatch_queue_create("mios.audio.control", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    dispatch_source_t startDeadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, control);
+    dispatch_source_set_timer(startDeadline, dispatch_time(DISPATCH_TIME_NOW, MIOS_CONTROL_TIMEOUT_NS), DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(startDeadline, ^{ finishAudio(capture, ETIMEDOUT); });
+    dispatch_source_set_cancel_handler(startDeadline, ^{ dispatch_semaphore_signal(stopped); });
+    dispatch_resume(startDeadline);
     __block struct { uint64_t words[2]; size_t used; } command = {0};
     dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, control);
     dispatch_source_set_event_handler(input, ^{
@@ -129,6 +134,7 @@ int serveAudio(void) {
         if (command.used < sizeof(uint64_t)) return;
         if (command.words[0] == MIOS_AUDIO_START && command.used == sizeof(uint64_t)) {
             if (atomic_exchange_explicit(&capture->startRequested, true, memory_order_acq_rel)) { finishAudio(capture, EPROTO); return; }
+            dispatch_source_cancel(startDeadline);
             command.used = 0; dispatch_semaphore_signal(capture->ready);
         } else if (command.words[0] == MIOS_CONSUMER_CLOCK) {
             if (command.used < sizeof command.words) return;
@@ -170,6 +176,8 @@ int serveAudio(void) {
         atomic_store_explicit(&capture->tail, tail + 1, memory_order_release);
     }
     dispatch_source_cancel(input);
+    dispatch_source_cancel(startDeadline);
+    dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
     dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
     OSStatus stopStatus = started ? stop(queue, true) : 0;
     OSStatus disposeStatus = queue ? dispose(queue, true) : 0;
