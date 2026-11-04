@@ -1,10 +1,10 @@
 # mios
 
-Native iPad-to-Windows mirroring. [Download the mios 0.2 preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.2). The [original 0.1 preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.1) remains available unchanged. Download only **mios.exe**; the other assets provide checksums, build provenance, licences and corresponding FFmpeg source.
+Native iPad-to-Windows mirroring. [Download the mios 0.3 control preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.3). The [0.2 audio preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.2) and [original 0.1 preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.1) remain available unchanged. Download only **mios.exe**; the other assets provide checksums, build provenance, licences and corresponding FFmpeg source.
 
-The 0.2 preview adds optional system/application playback audio under **Settings > Audio**, with independent enable, volume, mute and Windows playback-device selection. It uses a native processing-only system tap and event-driven WASAPI over a separate authenticated connection; it does not activate microphone recording or change the iPad's playback volume. Stereo 48 kHz float PCM preserves the captured samples and uses 3.072 Mbps before transport overhead; Windows performs native endpoint conversion where required. Capture starts only after playback initialization. A/V synchronization, protected-audio coverage and new USB audio operation are not release-accepted. Remote control is not implemented. This is an incremental preview, not the completed audio/video/control milestone.
+The 0.2 preview adds optional system/application playback audio under **Settings > Audio**, with independent enable, volume, mute and Windows playback-device selection. It uses a native processing-only system tap and event-driven WASAPI over a separate authenticated connection; it does not activate microphone recording or change the iPad's playback volume. Stereo 48 kHz float PCM preserves the captured samples and uses 3.072 Mbps before transport overhead; Windows performs native endpoint conversion where required. Capture starts only after playback initialization. A/V synchronization, protected-audio coverage and new USB audio operation are not release-accepted. The 0.3 preview adds explicitly enabled mouse control through a separate authenticated connection. This is an incremental preview, not the completed audio/video/control milestone.
 
-Development on `main` continues toward 0.3. Published preview assets and tags remain unchanged.
+Development continues on `main`. Published preview assets and tags remain unchanged.
 
 The capture path shares the writeback allocation with the encoder without an application frame copy. This does not intercept the existing physical scanout surface or eliminate the writeback operation. Retaining an IOSurface alone does not freeze producer pixels. Three producer buffers, two consumer credits, native encoder synchronization and GPU completion acknowledgements govern reuse. Capture skips new arrivals before encoding when credits are exhausted, preserving encoded dependencies.
 
@@ -31,6 +31,10 @@ Stream controls become available after capability discovery and Windows decoder 
 The capture service waits for the initial mode request before creating its encoder or starting display capture. The first control message must be a complete `MIOS_CONSUMER_MODE` request within the connection's 15-second liveness deadline.
 
 **F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. USB/LAN reconnect, transport failure recovery, repeated HEVC decoder reconfiguration and all advertised codec/resolution/FPS/bitrate combinations have passed targeted hardware tests. Protected-content behavior, mixed-DPI/theme coverage and behavior after restarting Windows remain unverified. Every individual hardware test is capped at 20 seconds, including cleanup. Short independent tests do not establish long-term memory stability or endurance.
+
+## Mouse control preview
+
+Connect video, enable **Control**, then click the mirrored image to tap. Hold the left button for a long press; drag to swipe or scroll. Control is disabled by default and is not restored automatically after reconnect. **Ctrl+Alt+Escape** disables control immediately. Focus loss, capture loss, display reconfiguration and disconnect release this session's injected contacts. Control has its own authenticated connection, bounded event queue and native virtual digitizer; it does not wait for video acknowledgements.
 
 ## Source and validation
 

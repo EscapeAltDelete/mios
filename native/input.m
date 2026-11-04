@@ -61,7 +61,7 @@ int serveInput(void) {
     [descriptor appendBytes:suffix length:sizeof suffix];
     NSDictionary *properties = @{@"ReportDescriptor":descriptor, @"Product":@"mios remote touch", @"Transport":@"Virtual",
         @"Built-In":@YES, @"DisplayIntegrated":@YES, @"DigitizerCollectionDispatch":@YES};
-    CFTypeRef touch = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)properties), keyboard = NULL;
+    CFTypeRef touch = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)properties);
     if (!touch) { fprintf(stderr, "Create native remote digitizer failed\n"); return 1; }
     int (^ready)(CFTypeRef) = ^int(CFTypeRef device) {
         uint32_t service = copyService(device);
@@ -71,9 +71,9 @@ int serveInput(void) {
     };
     int result = ready(touch);
     if (result) { fprintf(stderr, "Publish native digitizer: %d\n", result); CFRelease(touch); return 1; }
-    uint8_t contacts[13] = {0}, keys[29] = {0};
+    uint8_t contacts[13] = {0};
     contacts[0] = contacts[6] = 4; contacts[1] = 1; contacts[7] = 2;
-    MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, 1, xMax + 1, yMax + 1, 2, 3};
+    MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, 1, xMax + 1, yMax + 1, 2, 1};
     result = writeAll(&format, sizeof format);
     uint64_t sequence = 0;
     while (!result) {
@@ -93,32 +93,15 @@ int serveInput(void) {
             }
             contacts[12] = (input.active & 1) + ((input.active >> 1) & 1);
             result = report(touch, contacts, sizeof contacts);
-        } else if (input.type == MIOS_INPUT_KEY) {
-            if (input.active || input.x0 || input.y0 || input.x1 || input.y1 || input.key < 4 || input.key > 231 || input.down > 1) { result = EPROTO; break; }
-            if (!keyboard && input.down) {
-                const uint8_t keyDescriptor[] = {0x05,0x01,0x09,0x06,0xa1,0x01,0x05,0x07,0x19,0x00,0x29,0xe7,
-                    0x15,0x00,0x25,0x01,0x75,0x01,0x95,0xe8,0x81,0x02,0xc0};
-                NSDictionary *keyProperties = @{@"ReportDescriptor":[NSData dataWithBytes:keyDescriptor length:sizeof keyDescriptor],
-                    @"Product":@"mios remote keyboard", @"Transport":@"Virtual", @"Built-In":@YES};
-                keyboard = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)keyProperties);
-                if (!keyboard) { result = ENODEV; break; }
-                result = ready(keyboard);
-                if (result) break;
-            }
-            uint8_t mask = (uint8_t)(1u << (input.key % 8));
-            if (input.down) keys[input.key / 8] |= mask; else keys[input.key / 8] &= (uint8_t)~mask;
-            if (keyboard) result = report(keyboard, keys, sizeof keys);
         } else if (input.type == MIOS_INPUT_RELEASE) {
             if (input.active || input.x0 || input.y0 || input.x1 || input.y1 || input.key || input.down) { result = EPROTO; break; }
-            contacts[0] = contacts[6] = 4; contacts[12] = 0; memset(keys, 0, sizeof keys);
+            contacts[0] = contacts[6] = 4; contacts[12] = 0;
             result = report(touch, contacts, sizeof contacts);
-            if (!result && keyboard) result = report(keyboard, keys, sizeof keys);
         } else { result = EPROTO; break; }
     }
-    contacts[0] = contacts[6] = 4; contacts[12] = 0; memset(keys, 0, sizeof keys);
+    contacts[0] = contacts[6] = 4; contacts[12] = 0;
     int released = report(touch, contacts, sizeof contacts);
     if (!result) result = released;
-    if (keyboard) { released = report(keyboard, keys, sizeof keys); if (!result) result = released; CFRelease(keyboard); }
     CFRelease(touch);
     if (result) fprintf(stderr, "Native remote input: %d\n", result);
     return result ? 1 : 0;

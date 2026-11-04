@@ -217,8 +217,6 @@ struct App {
     void stopControl(bool abort = false);
     void releaseInput();
     bool touch(LONG, LONG, bool down, bool move = false);
-    void key(unsigned, bool);
-    void shortcut(unsigned);
     void updateStatus() { SetWindowTextW(status, controlStatus.empty() ? videoStatus.c_str() : (videoStatus + L" · " + controlStatus).c_str()); }
     void stop() {
         if (!running) return;
@@ -509,16 +507,6 @@ bool App::touch(LONG x, LONG y, bool down, bool move) {
     return input->send(packet, move);
 }
 
-void App::key(unsigned usage, bool down) {
-    if (!input || !input->active()) return;
-    MIOSWireInput packet{}; packet.type = MIOS_INPUT_KEY; packet.key = static_cast<uint16_t>(usage); packet.down = down;
-    input->send(packet);
-}
-
-void App::shortcut(unsigned usage) {
-    releaseInput(); key(0xe3, true); key(usage, true); key(usage, false); key(0xe3, false);
-}
-
 void App::startAudio() {
     if (audioRunning || !preferences.audio || !streaming.load()) return;
     if (audioWorker.joinable()) audioWorker.join();
@@ -805,29 +793,6 @@ static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *lab
     return window;
 }
 
-static unsigned hidKey(WPARAM key, LPARAM flags) {
-    if (key >= 'A' && key <= 'Z') return static_cast<unsigned>(key - 'A' + 4);
-    if (key >= '1' && key <= '9') return static_cast<unsigned>(key - '1' + 0x1e);
-    if (key >= VK_F1 && key <= VK_F12) return static_cast<unsigned>(key - VK_F1 + 0x3a);
-    bool extended = (flags & (1L << 24)) != 0;
-    switch (key) {
-        case '0': return 0x27; case VK_RETURN: return 0x28; case VK_ESCAPE: return 0x29;
-        case VK_BACK: return 0x2a; case VK_TAB: return 0x2b; case VK_SPACE: return 0x2c;
-        case VK_OEM_MINUS: return 0x2d; case VK_OEM_PLUS: return 0x2e; case VK_OEM_4: return 0x2f;
-        case VK_OEM_6: return 0x30; case VK_OEM_5: return 0x31; case VK_OEM_1: return 0x33;
-        case VK_OEM_7: return 0x34; case VK_OEM_3: return 0x35; case VK_OEM_COMMA: return 0x36;
-        case VK_OEM_PERIOD: return 0x37; case VK_OEM_2: return 0x38; case VK_CAPITAL: return 0x39;
-        case VK_INSERT: return 0x49; case VK_HOME: return 0x4a; case VK_PRIOR: return 0x4b;
-        case VK_DELETE: return 0x4c; case VK_END: return 0x4d; case VK_NEXT: return 0x4e;
-        case VK_RIGHT: return 0x4f; case VK_LEFT: return 0x50; case VK_DOWN: return 0x51; case VK_UP: return 0x52;
-        case VK_CONTROL: return extended ? 0xe4 : 0xe0;
-        case VK_SHIFT: return ((flags >> 16) & 0xff) == 0x36 ? 0xe5 : 0xe1;
-        case VK_MENU: return extended ? 0xe6 : 0xe2;
-        case VK_LWIN: return 0xe3; case VK_RWIN: return 0xe7;
-    }
-    return 0;
-}
-
 static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
@@ -842,18 +807,6 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
             app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); app->touching = false; app->pinching = false; ReleaseCapture(); return 0;
         }
         if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && app->touching)) { app->releaseInput(); return 0; }
-        if (app->input && app->input->active() && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_KEYUP || message == WM_SYSKEYUP)) {
-            bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-            if (down && (l & (1L << 30))) return 0;
-            if (down && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
-                if (w == VK_ESCAPE) { app->stopControl(); return 0; }
-                if (w == 'H' || w == 'A') { app->shortcut(w == 'H' ? 0x0b : 0x2b); return 0; }
-            }
-            unsigned usage = hidKey(w, l);
-            if (usage) app->key(usage, down);
-            return 0;
-        }
-        if (message == WM_CHAR && app->input && app->input->active()) return 0;
     } catch (const std::exception &error) { app->stopControl(); app->post(L"Control failed: " + widen(error.what()), InputStatusMessage); return 0; }
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT && app) {
@@ -1152,9 +1105,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.stopControl(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
-            if (message.hwnd == app.videoWindow && app.input && app.input->active() && message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST) {
-                TranslateMessage(&message); DispatchMessageW(&message); continue;
-            }
             if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;
             if (IsDialogMessageW(app.window, &message)) continue;
             TranslateMessage(&message); DispatchMessageW(&message);
