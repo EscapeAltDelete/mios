@@ -37,6 +37,11 @@ typedef struct {
     uint32_t magic, bytes;
     uint64_t sequence, host_time_ns, sample_position;
 } MIOSWireAudioBlock;
+
+static inline bool MIOSAudioFormatIsValid(MIOSWireAudioFormat format) {
+    return format.magic == MIOS_AUDIO_MAGIC && format.sample_rate == 48000 && format.channels == 2 &&
+        format.bits_per_sample == 32 && format.floating_point == 1 && format.frames_per_block == 512;
+}
 typedef struct {
     uint32_t magic, bytes;
     uint64_t sequence;

@@ -205,17 +205,21 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\transport_acceptance.obj" "$env:MIOS_BUILD\transport.obj" "$env:MIOS_BUILD\usb.obj" ole32.lib shlwapi.lib xmllite.lib ws2_32.lib d3d11.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio.obj" ole32.lib uuid.lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item (Join-Path $env:MIOS_FFMPEG 'bin/avcodec-63.dll'), (Join-Path $env:MIOS_FFMPEG 'bin/avutil-61.dll') -Destination $env:MIOS_BUILD
-      - name: Test colour and mode contracts without a GPU
+      - name: Test audio, colour and mode contracts without devices
         shell: pwsh
         run: |
-          $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios-decoder-test.exe'
-          $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/colour-contract.txt'
-          $errors = Join-Path $env:USERPROFILE 'Downloads/mios/build/colour-contract-errors.txt'
-          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
-          if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Colour contract test exceeded its 10-second execution budget' }
-          Get-Content $output, $errors
-          if ($process.ExitCode -ne 0) { throw "Colour/decoder contract tests failed: $($process.ExitCode)" }
+          foreach ($name in @('mios-decoder-test', 'mios-audio-test')) {
+            $exe = Join-Path $env:USERPROFILE "Downloads/mios/build/$name.exe"
+            $output = Join-Path $env:USERPROFILE "Downloads/mios/build/$name-contract.txt"
+            $errors = Join-Path $env:USERPROFILE "Downloads/mios/build/$name-contract-errors.txt"
+            $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
+            if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw "$name contract test exceeded its 10-second execution budget" }
+            Get-Content $output, $errors
+            if ($process.ExitCode -ne 0) { throw "$name contract tests failed: $($process.ExitCode)" }
+          }
       - name: Test standalone runtime extraction and library ownership
         shell: pwsh
         run: |
@@ -259,6 +263,7 @@ jobs:
             ~/Downloads/mios/build/mios.exe
             ~/Downloads/mios/build/mios-decoder-test.exe
             ~/Downloads/mios/build/mios-transport-test.exe
+            ~/Downloads/mios/build/mios-audio-test.exe
             ~/Downloads/mios/build/mios-licenses.zip
             ~/Downloads/mios/build/build-provenance.json
             ~/Downloads/mios/build/mios-ipad.zip

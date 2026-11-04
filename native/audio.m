@@ -44,7 +44,7 @@ typedef struct {
 static void finishAudio(AudioCapture *capture, int error) {
     int running = INT_MAX;
     if (atomic_compare_exchange_strong_explicit(&capture->outcome, &running, error, memory_order_acq_rel, memory_order_relaxed)) {
-        cancelOutput();
+        if (error) cancelOutput();
         dispatch_semaphore_signal(capture->ready);
     }
 }
