@@ -13,6 +13,8 @@
 #define MIOS_CONTROL_TIMEOUT_NS UINT64_C(15000000000)
 #define MIOS_CODEC_H264 UINT32_C(0x61766331)
 #define MIOS_CODEC_HEVC UINT32_C(0x68766331)
+#define MIOS_AUDIO_MAGIC UINT32_C(0x3241494d)
+#define MIOS_AUDIO_BLOCK_MAGIC UINT32_C(0x3242494d)
 
 typedef struct {
     uint64_t codec, height, fps, bitrate;
@@ -27,6 +29,14 @@ static inline bool MIOSModeIsValid(MIOSWireMode mode) {
 // Little-endian fixed headers: frame payload is one Annex B access unit.
 // A boundary uses only magic, zero bytes and the next frame sequence.
 #pragma pack(push, 1)
+typedef struct {
+    uint32_t magic, sample_rate, channels, bits_per_sample, frames_per_block, floating_point;
+} MIOSWireAudioFormat;
+
+typedef struct {
+    uint32_t magic, bytes;
+    uint64_t sequence, host_time_ns, sample_position;
+} MIOSWireAudioBlock;
 typedef struct {
     uint32_t magic, bytes;
     uint64_t sequence;
@@ -43,6 +53,8 @@ typedef struct {
 
 #ifdef __cplusplus
 static_assert(sizeof(MIOSWireFrame) == 72);
+static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32);
 #else
 _Static_assert(sizeof(MIOSWireFrame) == 72, "Unexpected wire layout");
+_Static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32, "Unexpected audio layout");
 #endif

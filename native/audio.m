@@ -1,0 +1,158 @@
+#import <Foundation/Foundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <dlfcn.h>
+#import <mach/mach_time.h>
+#import <stdatomic.h>
+#import <limits.h>
+#import <math.h>
+#import <unistd.h>
+#import <sys/uio.h>
+#import "../common/protocol.h"
+
+@interface AVAudioFormat : NSObject
+- (instancetype)initWithCommonFormat:(NSUInteger)format sampleRate:(double)rate channels:(uint32_t)channels interleaved:(BOOL)interleaved;
+- (const AudioStreamBasicDescription *)streamDescription;
+@end
+@interface ATAudioTapDescription : NSObject
+- (instancetype)initSystemTapWithFormat:(AVAudioFormat *)format;
+@end
+@interface ATAudioTap : NSObject
+- (instancetype)initWithTapDescription:(ATAudioTapDescription *)description;
+@end
+
+extern int writeAll(const void *, size_t);
+extern int writeVectors(struct iovec *, int);
+extern void cancelOutput(void);
+
+enum { AudioFrames = 512, AudioSlots = 4 };
+typedef struct {
+    MIOSWireAudioBlock wire;
+    float samples[AudioFrames * 2];
+} AudioBlock;
+
+typedef struct {
+    AudioBlock blocks[AudioSlots];
+    atomic_uint head, tail;
+    atomic_int outcome;
+    atomic_bool overflow;
+    uint64_t sequence, dropped;
+    mach_timebase_info_data_t timebase;
+    dispatch_semaphore_t ready;
+    __typeof__(&AudioQueueEnqueueBuffer) enqueue;
+} AudioCapture;
+
+static void finishAudio(AudioCapture *capture, int error) {
+    int running = INT_MAX;
+    if (atomic_compare_exchange_strong_explicit(&capture->outcome, &running, error, memory_order_acq_rel, memory_order_relaxed)) {
+        cancelOutput();
+        dispatch_semaphore_signal(capture->ready);
+    }
+}
+
+static void audioReceived(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer,
+                          const AudioTimeStamp *time, UInt32 packets, const AudioStreamPacketDescription *descriptions) {
+    (void)packets; (void)descriptions;
+    AudioCapture *capture = context;
+    if (atomic_load_explicit(&capture->outcome, memory_order_acquire) != INT_MAX) return;
+    unsigned bytes = buffer->mAudioDataByteSize;
+    if (!bytes || bytes > sizeof capture->blocks[0].samples || bytes % 8 ||
+        (time->mFlags & (kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid)) !=
+        (kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid) ||
+        !isfinite(time->mSampleTime) || time->mSampleTime < 0 || time->mSampleTime >= (double)UINT64_MAX) {
+        finishAudio(capture, EPROTO); return;
+    }
+    unsigned head = atomic_load_explicit(&capture->head, memory_order_relaxed);
+    unsigned tail = atomic_load_explicit(&capture->tail, memory_order_acquire);
+    uint64_t sequence = capture->sequence++;
+    if (head - tail == AudioSlots) {
+        capture->dropped += bytes / 8;
+        atomic_store_explicit(&capture->overflow, true, memory_order_release);
+    } else {
+        AudioBlock *block = &capture->blocks[head % AudioSlots];
+        block->wire = (MIOSWireAudioBlock){MIOS_AUDIO_BLOCK_MAGIC, bytes, sequence,
+            (uint64_t)((__uint128_t)time->mHostTime * capture->timebase.numer / capture->timebase.denom),
+            (uint64_t)time->mSampleTime};
+        memcpy(block->samples, buffer->mAudioData, bytes);
+        atomic_store_explicit(&capture->head, head + 1, memory_order_release);
+        if (head == tail) dispatch_semaphore_signal(capture->ready);
+    }
+    OSStatus status = capture->enqueue(queue, buffer, 0, NULL);
+    if (status) finishAudio(capture, status);
+}
+
+int serveAudio(void) {
+    void *library = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW | RTLD_GLOBAL);
+    void *audio = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW | RTLD_GLOBAL);
+    if (!library || !audio) { fprintf(stderr, "Load native audio frameworks failed\n"); return 1; }
+    __typeof__(&AudioQueueNewInput) create = dlsym(library, "AudioQueueNewInput");
+    __typeof__(&AudioQueueSetProperty) property = dlsym(library, "AudioQueueSetProperty");
+    __typeof__(&AudioQueueAllocateBuffer) allocate = dlsym(library, "AudioQueueAllocateBuffer");
+    __typeof__(&AudioQueueEnqueueBuffer) enqueue = dlsym(library, "AudioQueueEnqueueBuffer");
+    __typeof__(&AudioQueueStart) start = dlsym(library, "AudioQueueStart");
+    __typeof__(&AudioQueueStop) stop = dlsym(library, "AudioQueueStop");
+    __typeof__(&AudioQueueDispose) dispose = dlsym(library, "AudioQueueDispose");
+    if (!create || !property || !allocate || !enqueue || !start || !stop || !dispose) {
+        fprintf(stderr, "Required native audio functions are unavailable\n"); return 1;
+    }
+    AVAudioFormat *format = [[NSClassFromString(@"AVAudioFormat") alloc] initWithCommonFormat:1 sampleRate:48000 channels:2 interleaved:YES];
+    ATAudioTapDescription *description = [[NSClassFromString(@"ATAudioTapDescription") alloc] initSystemTapWithFormat:format];
+    ATAudioTap *tap = [[NSClassFromString(@"ATAudioTap") alloc] initWithTapDescription:description];
+    if (!format || !description || !tap) { fprintf(stderr, "System audio tap is unavailable\n"); return 1; }
+    AudioCapture *capture = calloc(1, sizeof(*capture));
+    if (!capture) { perror("Allocate audio capture"); return 1; }
+    atomic_init(&capture->outcome, INT_MAX);
+    capture->ready = dispatch_semaphore_create(0); capture->enqueue = enqueue;
+    mach_timebase_info(&capture->timebase);
+    AudioQueueRef queue = NULL;
+    OSStatus result = create(format.streamDescription, audioReceived, capture, NULL, NULL, 0x800, &queue);
+    // Processing-only input; install the system tap before any queue can start. No microphone session is activated.
+    if (!result) result = property(queue, 'qtob', (__bridge void *)tap, sizeof(void *));
+    for (unsigned i = 0; !result && i < 3; ++i) {
+        AudioQueueBufferRef buffer = NULL;
+        result = allocate(queue, AudioFrames * 8, &buffer);
+        if (!result) result = enqueue(queue, buffer, 0, NULL);
+    }
+    dispatch_queue_t control = dispatch_queue_create("mios.audio.control", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, control);
+    dispatch_source_set_event_handler(input, ^{
+        uint8_t unexpected;
+        ssize_t count = read(STDIN_FILENO, &unexpected, 1);
+        if (count >= 0) finishAudio(capture, count ? EPROTO : 0);
+        else if (errno != EINTR && errno != EAGAIN) finishAudio(capture, errno);
+    });
+    dispatch_source_set_cancel_handler(input, ^{ dispatch_semaphore_signal(stopped); });
+    dispatch_resume(input);
+    MIOSWireAudioFormat wire = {MIOS_AUDIO_MAGIC, 48000, 2, 32, AudioFrames, 1};
+    if (!result) result = writeAll(&wire, sizeof wire);
+    bool started = false;
+    if (!result && atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX) {
+        result = start(queue, NULL); started = result == 0;
+    }
+    if (result) finishAudio(capture, result);
+    while (atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX) {
+        unsigned tail = atomic_load_explicit(&capture->tail, memory_order_relaxed);
+        unsigned head = atomic_load_explicit(&capture->head, memory_order_acquire);
+        if (atomic_exchange_explicit(&capture->overflow, false, memory_order_acq_rel)) {
+            // Discard queued history after an overrun. The next sequence/sample-position gap exposes the discontinuity.
+            atomic_store_explicit(&capture->tail, head, memory_order_release);
+            continue;
+        }
+        if (head == tail) { dispatch_semaphore_wait(capture->ready, DISPATCH_TIME_FOREVER); continue; }
+        AudioBlock *block = &capture->blocks[tail % AudioSlots];
+        struct iovec vectors[] = {{&block->wire, sizeof block->wire}, {block->samples, block->wire.bytes}};
+        result = writeVectors(vectors, 2);
+        if (result) { finishAudio(capture, result); break; }
+        atomic_store_explicit(&capture->tail, tail + 1, memory_order_release);
+    }
+    dispatch_source_cancel(input);
+    dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
+    OSStatus stopStatus = started ? stop(queue, true) : 0;
+    OSStatus disposeStatus = queue ? dispose(queue, true) : 0;
+    result = atomic_load_explicit(&capture->outcome, memory_order_acquire);
+    if (!result) result = stopStatus ? stopStatus : disposeStatus;
+    fprintf(stderr, "MIOS_AUDIO {\"callbacks\":%llu,\"dropped_frames\":%llu,\"status\":%d}\n",
+        (unsigned long long)capture->sequence, (unsigned long long)capture->dropped, result);
+    capture->ready = nil; free(capture);
+    return result ? 1 : 0;
+}

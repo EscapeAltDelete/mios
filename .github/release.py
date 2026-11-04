@@ -12,6 +12,12 @@ token = os.environ['MIOS_RELEASE_TOKEN']
 repository = os.environ['GITHUB_REPOSITORY']
 commit = os.environ['SOURCE_COMMIT']
 expected = os.environ['EXE_SHA256']
+version = Path('VERSION').read_text().strip()
+assert re.fullmatch(r'0\.[1-9][0-9]*', version) and version != '0.1'
+tag_name = 'v' + version
+title = 'mios ' + version
+notes = Path('RELEASE_NOTES.md').read_text()
+assert notes.startswith('# ' + title + '\n'), 'Release notes must describe the selected version'
 assert repository == 'EscapeAltDelete/mios'
 assert re.fullmatch(r'[0-9a-f]{40}', commit) and re.fullmatch(r'[0-9a-f]{64}', expected)
 
@@ -44,24 +50,24 @@ provenance = json.loads((root / 'build-provenance.json').read_text(encoding='utf
 assert provenance['commit'] == commit and provenance['run_id'] == os.environ['BUILD_RUN']
 assert provenance['exe_sha256'] == expected
 try:
-    ref = request(prefix + 'git/ref/tags/v0.1')
+    ref = request(prefix + 'git/ref/tags/' + tag_name)
 except urllib.error.HTTPError as error:
     if error.code != 404:
         raise
-    tag = request(prefix + 'git/tags', {'tag': 'v0.1', 'message': 'mios 0.1', 'object': commit,
+    tag = request(prefix + 'git/tags', {'tag': tag_name, 'message': title, 'object': commit,
         'type': 'commit', 'tagger': {'name': 'escapealtdelete',
         'email': '96600150+EscapeAltDelete@users.noreply.github.com',
         'date': datetime.now(timezone.utc).isoformat()}})
-    ref = request(prefix + 'git/refs', {'ref': 'refs/tags/v0.1', 'sha': tag['sha']})
+    ref = request(prefix + 'git/refs', {'ref': 'refs/tags/' + tag_name, 'sha': tag['sha']})
 assert ref['object']['type'] == 'tag'
 tag = request(prefix + 'git/tags/' + ref['object']['sha'])
 assert tag['object']['sha'] == commit and tag['object']['type'] == 'commit'
 assert tag['tagger']['name'] == 'escapealtdelete'
 releases = request(prefix + 'releases?per_page=100')
-release = next((r for r in releases if r['tag_name'] == 'v0.1'), None)
+release = next((r for r in releases if r['tag_name'] == tag_name), None)
 if release is None:
-    release = request(prefix + 'releases', {'tag_name': 'v0.1', 'target_commitish': commit,
-        'name': 'mios 0.1', 'body': Path('RELEASE_NOTES.md').read_text(),
+    release = request(prefix + 'releases', {'tag_name': tag_name, 'target_commitish': commit,
+        'name': title, 'body': notes,
         'draft': True, 'prerelease': True})
 assert release['draft'], 'Release is already published; never replace public assets'
 assert release['author']['login'].casefold() == 'escapealtdelete'

@@ -15,7 +15,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: publish-v0.1
+  group: publish-mios
   cancel-in-progress: false
 jobs:
   release:

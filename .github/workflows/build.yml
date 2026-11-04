@@ -17,7 +17,7 @@ jobs:
       - name: Build iPad runtime
         run: |
           mkdir -p "$HOME/Downloads/mios/build"
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m -o "$HOME/Downloads/mios/build/mios-capture"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m native/audio.m -o "$HOME/Downloads/mios/build/mios-capture"
           printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
           cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
           xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64
@@ -143,6 +143,10 @@ jobs:
         run: |
           $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
           New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^0\.[1-9][0-9]*$') { throw 'Invalid application version' }
+          $resourceVersion = $version.Replace('.', ',') + ',0,0'
+          (Get-Content windows/mios.manifest -Raw).Replace('@MIOS_VERSION@', "$version.0.0") | Set-Content -Encoding utf8 (Join-Path $env:MIOS_BUILD 'mios.manifest')
           & ./windows/assets.ps1 -OutputDirectory $env:MIOS_BUILD
           $assetPath = $env:MIOS_BUILD.Replace('\', '/')
           $libraryPath = $env:MIOS_FFMPEG.Replace('\', '/') + '/bin'
@@ -171,8 +175,8 @@ jobs:
           204 RCDATA "$licencePath"
           205 RCDATA "$applicationLicencePath"
           1 VERSIONINFO
-          FILEVERSION 0,1,0,0
-          PRODUCTVERSION 0,1,0,0
+          FILEVERSION $resourceVersion
+          PRODUCTVERSION $resourceVersion
           FILEFLAGS 0x0L
           FILEOS 0x40004L
           FILETYPE 0x1L
@@ -183,9 +187,9 @@ jobs:
               BEGIN
                 VALUE "CompanyName", "escapealtdelete"
                 VALUE "FileDescription", "mios native iPad mirroring"
-                VALUE "FileVersion", "0.1"
+                VALUE "FileVersion", "$version"
                 VALUE "ProductName", "mios"
-                VALUE "ProductVersion", "0.1"
+                VALUE "ProductVersion", "$version"
                 VALUE "OriginalFilename", "mios.exe"
               END
             END
@@ -195,7 +199,7 @@ jobs:
             END
           END
           "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
-          & cmd.exe /d /c 'rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 /I"%MIOS_BUILD%" windows\runtime.cpp "%MIOS_BUILD%\mios.obj" "%MIOS_BUILD%\transport.obj" "%MIOS_BUILD%\usb.obj" "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:avutil-61.dll /DELAYLOAD:avcodec-63.dll /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib bcrypt.lib delayimp.lib'
+          & cmd.exe /d /c 'rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 /I"%MIOS_BUILD%" windows\runtime.cpp "%MIOS_BUILD%\mios.obj" "%MIOS_BUILD%\transport.obj" "%MIOS_BUILD%\usb.obj" "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:avutil-61.dll /DELAYLOAD:avcodec-63.dll /MANIFEST:EMBED /MANIFESTINPUT:"%MIOS_BUILD%\mios.manifest" d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib bcrypt.lib delayimp.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-decoder-test.exe" "$env:MIOS_BUILD\decoder.obj" d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
