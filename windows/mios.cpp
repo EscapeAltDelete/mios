@@ -491,7 +491,7 @@ void App::stopControl(bool abort) {
 
 void App::releaseInput() {
     touching = false; pinching = false;
-    if (input) { MIOSWireInput command{}; command.type = MIOS_INPUT_RELEASE; input->send(command); }
+    if (input) { MIOSWireInput packet{}; packet.type = MIOS_INPUT_RELEASE; input->send(packet); }
     if (GetCapture() == videoWindow) ReleaseCapture();
 }
 
@@ -502,17 +502,17 @@ bool App::touch(LONG x, LONG y, bool down, bool move) {
     RECT client;
     if (!GetClientRect(videoWindow, &client)) throw std::runtime_error("Read touch presentation dimensions failed");
     RECT rect = displayRect(width, height, static_cast<unsigned>(client.right), static_cast<unsigned>(client.bottom), rotation, display.stretch.load());
-    MIOSWireInput command{}; command.type = MIOS_INPUT_TOUCH;
-    if (!displayPoint(rect, rotation, x, y, command.x0, command.y0, touching)) return false;
-    command.active = down ? (pinching ? 3 : 1) : 0;
-    command.x1 = static_cast<uint16_t>(65535 - command.x0); command.y1 = static_cast<uint16_t>(65535 - command.y0);
-    return input->send(command, move);
+    MIOSWireInput packet{}; packet.type = MIOS_INPUT_TOUCH;
+    if (!displayPoint(rect, rotation, x, y, packet.x0, packet.y0, touching)) return false;
+    packet.active = down ? (pinching ? 3 : 1) : 0;
+    packet.x1 = static_cast<uint16_t>(65535 - packet.x0); packet.y1 = static_cast<uint16_t>(65535 - packet.y0);
+    return input->send(packet, move);
 }
 
 void App::key(unsigned usage, bool down) {
     if (!input || !input->active()) return;
-    MIOSWireInput command{}; command.type = MIOS_INPUT_KEY; command.key = static_cast<uint16_t>(usage); command.down = down;
-    input->send(command);
+    MIOSWireInput packet{}; packet.type = MIOS_INPUT_KEY; packet.key = static_cast<uint16_t>(usage); packet.down = down;
+    input->send(packet);
 }
 
 void App::shortcut(unsigned usage) {
