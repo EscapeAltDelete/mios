@@ -79,10 +79,10 @@ BY_HANDLE_FILE_INFORMATION information(HANDLE file, bool directory = false) {
         throw std::runtime_error("Application cache contains a reparse point, hard link or unexpected object");
     return value;
 }
-Handle directory(const std::filesystem::path &path, bool privateDirectory = true, bool deleting = false) {
-    if (!deleting && !CreateDirectoryW(path.c_str(), privateDirectory ? const_cast<SECURITY_ATTRIBUTES *>(&security().attributes) : nullptr))
+Handle directory(const std::filesystem::path &path, bool privateDirectory = true) {
+    if (!CreateDirectoryW(path.c_str(), privateDirectory ? const_cast<SECURITY_ATTRIBUTES *>(&security().attributes) : nullptr))
         required(GetLastError() == ERROR_ALREADY_EXISTS, "Create application directory");
-    Handle file(CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | (deleting ? DELETE : 0),
+    Handle file(CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     required(file.get() != INVALID_HANDLE_VALUE, "Open application directory");
     information(file.get(), true); if (privateDirectory) security().verify(file.get(), SE_FILE_OBJECT, true);
@@ -227,6 +227,7 @@ void RuntimeLibraries::load() {
     directories.push_back(directory(root.parent_path(), false)); directories.push_back(directory(root));
     auto mutex = extractionMutex();
     std::unique_ptr<void, decltype(&ReleaseMutex)> unlock(mutex.get(), ReleaseMutex);
+    auto pending = readFile(root / L"decoder.pending", true, true); if (pending.get()) { remove(pending.get()); pending.reset(); }
     auto settings = readFile(root / L"settings.ini");
     if (!settings.get()) {
         auto previous = readFile(root.parent_path() / L"settings.ini", false);

@@ -14,10 +14,12 @@
 #include <memory>
 #include <set>
 #include <optional>
+#include <charconv>
 #include <utility>
 
 using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
+constexpr UINT AboutCommand = 0x1ff0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton };
 enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
@@ -200,12 +202,21 @@ void App::stream(Preferences prefs) {
     std::thread controller;
     std::string lastError;
     std::mutex errorMutex;
+    std::atomic<uint64_t> clockPending{0};
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
+            }
+            constexpr std::string_view clockPrefix = "MIOS_CLOCK {\"client_ns\":";
+            if (text.starts_with(clockPrefix)) {
+                uint64_t echoed = 0;
+                auto parsed = std::from_chars(text.data() + clockPrefix.size(), text.data() + text.size(), echoed);
+                if (parsed.ec != std::errc{} || parsed.ptr == text.data() + text.size() || *parsed.ptr != ',')
+                    throw std::runtime_error("Malformed native heartbeat reply");
+                clockPending.compare_exchange_strong(echoed, 0);
             }
             if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
             if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
@@ -280,8 +291,12 @@ void App::stream(Preferences prefs) {
                     try {
                         HANDLE waits[] = {workerDone.get(), command.get()};
                         bool stopped = false;
+                        unsigned missed = 0;
+                        uint64_t nextHeartbeat = GetTickCount64() + 5000;
                         for (;;) {
-                            DWORD result = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                            uint64_t now = GetTickCount64();
+                            DWORD result = WaitForMultipleObjects(2, waits, FALSE,
+                                nextHeartbeat > now ? static_cast<DWORD>(nextHeartbeat - now) : 0);
                             if (result == WAIT_OBJECT_0) return;
                             if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
                             if (stopped) { SetEvent(cancel.get()); return; }
@@ -299,7 +314,17 @@ void App::stream(Preferences prefs) {
                             if (requestResources.exchange(false)) {
                                 uint64_t request = MIOS_CONSUMER_RESOURCES; ssh.write(&request, sizeof request);
                             }
-                            if (result == WAIT_TIMEOUT) { uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(heartbeat, sizeof heartbeat); }
+                            now = GetTickCount64();
+                            if (now >= nextHeartbeat) {
+                                if (clockPending.load()) {
+                                    if (++missed == 2) throw std::runtime_error("The iPad capture service did not answer its connection heartbeat");
+                                } else {
+                                    missed = 0;
+                                    uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()};
+                                    clockPending = heartbeat[1]; ssh.write(heartbeat, sizeof heartbeat);
+                                }
+                                nextHeartbeat = now + 5000;
+                            }
                         }
                     } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
                 });
@@ -645,6 +670,12 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             limits->ptMinTrackSize = {MulDiv(600, static_cast<int>(GetDpiForWindow(window)), 96), MulDiv(400, static_cast<int>(GetDpiForWindow(window)), 96)};
             return 0;
         }
+        case WM_SYSCOMMAND:
+            if ((w & 0xfff0) == AboutCommand) {
+                MessageBoxW(window, L"mios native iPad mirroring\nDeveloped by escapealtdelete.\n\nUses FFmpeg libraries under LGPL version 2.1 or later.\nSource, licences and compatible-library replacement instructions:\ngithub.com/EscapeAltDelete/mios", L"About mios", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            break;
         case WM_COMMAND:
             switch (LOWORD(w)) {
             case ConnectButton: if (app->running) app->stop(); else app->connect(); break;
@@ -757,6 +788,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", L"mios", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
         if (!app.window) throw std::runtime_error("Create application window failed");
+        HMENU systemMenu = GetSystemMenu(app.window, FALSE);
+        if (!systemMenu || !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
+            throw std::runtime_error("Create application information menu failed");
         app.font = windowFont(app.window);
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
         for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
