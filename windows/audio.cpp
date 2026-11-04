@@ -42,7 +42,7 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     audioCheck(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open audio endpoints");
     audioCheck(id.empty() ? enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device) : enumerator->GetDevice(id.c_str(), &device), "Open selected playback device");
     audioCheck(device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(client.GetAddressOf())), "Activate native audio playback");
-    AudioClientProperties properties{}; properties.cbSize = sizeof properties; properties.eCategory = AudioCategoryMedia;
+    AudioClientProperties properties{}; properties.cbSize = sizeof properties; properties.eCategory = AudioCategory_Media;
     audioCheck(client->SetClientProperties(&properties), "Set audio playback category");
     WAVEFORMATEX wave{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0};
     WAVEFORMATEX *closest = nullptr;
@@ -70,7 +70,8 @@ float *AudioOutput::buffer() {
 }
 
 void AudioOutput::submit(const MIOSWireAudioBlock &wire) {
-    if (!available() || wire.magic != MIOS_AUDIO_BLOCK_MAGIC || !wire.bytes || wire.bytes > sizeof blocks[0].samples || wire.bytes % 8)
+    if (!available() || wire.magic != MIOS_AUDIO_BLOCK_MAGIC || !wire.bytes || wire.bytes > sizeof blocks[0].samples || wire.bytes % 8 ||
+        wire.sample_position > UINT64_MAX - wire.bytes / 8)
         throw std::runtime_error("Invalid system audio block");
     if (haveSequence && (wire.sequence <= lastSequence || wire.sample_position < nextSample))
         throw std::runtime_error("System audio moved backwards");
