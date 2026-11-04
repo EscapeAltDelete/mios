@@ -19,7 +19,7 @@ typedef struct {
     MIOSWireFrame wire;
     CMSampleBufferRef source;
     CMSampleBufferRef encoded;
-    bool finished;
+    bool finished, dropped;
 } MIOSEncodeFrame;
 
 static uint64_t nowNS(void) {
@@ -93,7 +93,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     VTCompressionSessionRef session;
     MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, inFlight, bitrate, expectedFPS;
-    uint64_t submitted, completed, acknowledged, skipped, sequenceBase;
+    uint64_t submitted, completed, acknowledged, skipped, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
     OSType sourceFormat;
@@ -133,6 +133,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         uint64_t arrival = nowNS();
         [condition lock];
         if (error || stopping) { [condition unlock]; return; }
+        ++callbacks;
         CVPixelBufferRef image = sample ? CMSampleBufferGetImageBuffer(sample) : NULL;
         CMTime pts = sample ? CMSampleBufferGetPresentationTimeStamp(sample) : kCMTimeInvalid;
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
@@ -143,7 +144,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             fprintf(stderr, "Unexpected encoder source: cv=0x%08x surface=0x%08x\n", image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0);
             [condition signal]; [condition unlock]; return;
         }
-        if (inFlight == 2 || submitting) { ++skipped; [condition unlock]; return; }
+        if (inFlight == 2 || submitting) {
+            ++skipped;
+            if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
+            [condition unlock]; return;
+        }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;
         if (submitted && timestamp <= frames[(submitted - 1) % 2].wire.presentation_ns) {
             error = kCMSampleBufferError_InvalidMediaFormat;
@@ -183,9 +188,13 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         frame->wire.encode_start_ns = nowNS();
         VTEncodeInfoFlags information = 0;
         OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, NULL, frame, &information);
+        uint64_t returned = settings->diagnostics ? nowNS() : 0;
         [condition lock];
         submitting = false;
+        if (settings->diagnostics) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
+            (unsigned long long)frame->wire.sequence, (unsigned long long)returned);
         if (status || (information & kVTEncodeInfo_FrameDropped)) {
+            if ((information & kVTEncodeInfo_FrameDropped) && !frame->dropped) { frame->dropped = true; ++encoderDropped; }
             error = status ? status : kCMSampleBufferError_DataFailed;
             if (frame->source) { CFRelease(frame->source); frame->source = NULL; }
             if (!frame->finished) { frame->finished = true; --inFlight; }
@@ -202,6 +211,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     bool cancelled = frame->finished;
     if (!cancelled) {
         if (status || (flags & kVTEncodeInfo_FrameDropped) || !sample) {
+            if ((flags & kVTEncodeInfo_FrameDropped) && !frame->dropped) { frame->dropped = true; ++encoderDropped; }
             error = status ? status : kCMSampleBufferError_DataFailed;
             frame->finished = true;
             --inFlight;
@@ -221,17 +231,24 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         CMSampleBufferRef sample = frame->encoded;
         frame->encoded = NULL;
         [condition unlock];
+        uint64_t exportBegin = settings->diagnostics ? nowNS() : 0;
         int exportError = exportAccessUnit(sample, &frame->wire);
+        uint64_t exportEnd = settings->diagnostics ? nowNS() : 0;
         CFRelease(sample);
         [condition lock];
         if (exportError) {
             if (!error) error = exportError;
             fprintf(stderr, "Access-unit export failed: %d\n", exportError);
         } else ++completed;
+        uint64_t exportedSequence = frame->wire.sequence;
+        uint32_t exportedBytes = frame->wire.bytes;
         frame->finished = true;
         inFlight = submitted - MIN(completed, acknowledged);
         [condition signal];
         [condition unlock];
+        if (settings->diagnostics) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
+            (unsigned long long)exportedSequence,
+            (unsigned long long)exportBegin, (unsigned long long)exportEnd, exportedBytes);
         if (exportError) return;
     }
 }
@@ -251,6 +268,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         (unsigned long long)usage.ru_utime.tv_sec * 1000000000 + (unsigned long long)usage.ru_utime.tv_usec * 1000,
         (unsigned long long)usage.ru_stime.tv_sec * 1000000000 + (unsigned long long)usage.ru_stime.tv_usec * 1000,
         (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged, (unsigned long long)skipped, inFlight);
+    fprintf(stderr, "MIOS_CAPTURE_COUNTS {\"callbacks\":%llu,\"skipped_credits\":%llu,\"skipped_submitting\":%llu,\"encoder_dropped\":%llu}\n",
+        (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)skippedSubmitting, (unsigned long long)encoderDropped);
     return 0;
 }
 // Control methods hold condition, releasing it only while a VT API call is active.
@@ -406,6 +425,7 @@ int captureSession(MIOSCaptureSettings *settings) {
                     else if (sequence == MIOS_CONSUMER_BITRATE) control->pending = MIOSReadBitrate;
                     else if (sequence == MIOS_CONSUMER_MODE) control->pending = MIOSReadMode;
                     else if (sequence == MIOS_CONSUMER_CLOCK) control->pending = MIOSReadClock;
+                    else if (sequence == MIOS_CONSUMER_DIAGNOSTICS) settings->diagnostics = true;
                     else if (sequence == MIOS_CONSUMER_STOP) {
                         receiver->stopping = true;
                         settings->reconfigure = false;
@@ -414,6 +434,8 @@ int captureSession(MIOSCaptureSettings *settings) {
                     else if (sequence < receiver->sequenceBase || sequence - receiver->sequenceBase != receiver->acknowledged ||
                              sequence - receiver->sequenceBase >= receiver->submitted) receiver->error = EPROTO;
                     else {
+                        if (settings->diagnostics) fprintf(stderr, "MIOS_ACK {\"sequence\":%llu,\"native_ns\":%llu,\"inflight\":%u}\n",
+                            (unsigned long long)sequence, (unsigned long long)nowNS(), receiver->inFlight);
                         ++receiver->acknowledged;
                         receiver->inFlight = receiver->submitted - MIN(receiver->completed, receiver->acknowledged);
                     }

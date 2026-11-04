@@ -211,6 +211,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio.obj" ole32.lib uuid.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-trace-test.exe" "$env:MIOS_BUILD\trace.obj" advapi32.lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item (Join-Path $env:MIOS_FFMPEG 'bin/avcodec-63.dll'), (Join-Path $env:MIOS_FFMPEG 'bin/avutil-61.dll') -Destination $env:MIOS_BUILD
       - name: Test audio, colour and mode contracts without devices
         shell: pwsh
@@ -234,6 +236,14 @@ jobs:
             Get-Content (Join-Path $build "runtime-$case.txt"), (Join-Path $build "runtime-$case-errors.txt")
             if ($process.ExitCode -ne 0) { throw "Portable runtime $case failed" }
           }
+      - name: Test private in-process trace integrity
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+          $process = Start-Process -FilePath (Join-Path $build 'mios-trace-test.exe') -ArgumentList (Join-Path $build 'trace-acceptance.etl') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $build 'trace-acceptance.txt') -RedirectStandardError (Join-Path $build 'trace-acceptance-errors.txt')
+          if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Private trace acceptance exceeded its execution budget' }
+          Get-Content (Join-Path $build 'trace-acceptance.txt'), (Join-Path $build 'trace-acceptance-errors.txt')
+          if ($process.ExitCode -ne 0) { throw 'Private trace event integrity failed' }
       - name: Validate embedded source version
         shell: pwsh
         run: |
@@ -268,6 +278,7 @@ jobs:
             ~/Downloads/mios/build/mios-decoder-test.exe
             ~/Downloads/mios/build/mios-transport-test.exe
             ~/Downloads/mios/build/mios-audio-test.exe
+            ~/Downloads/mios/build/mios-trace-test.exe
             ~/Downloads/mios/build/mios-licenses.zip
             ~/Downloads/mios/build/build-provenance.json
             ~/Downloads/mios/build/mios-ipad.zip

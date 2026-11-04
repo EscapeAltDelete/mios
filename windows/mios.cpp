@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "audio.h"
 #include "control.h"
+#include "trace.h"
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -330,6 +331,14 @@ void App::stream(Preferences prefs) {
                     throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 ssh.write(modeMessage, sizeof modeMessage);
+                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
+                video.measure = diagnostics;
+                if (diagnostics) {
+                    uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; ssh.write(&request, sizeof request);
+                    for (unsigned i = 0; i < 5; ++i) {
+                        uint64_t clockRequest[] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(clockRequest, sizeof clockRequest);
+                    }
+                }
                 controller = std::thread([&, this] {
                     try {
                         HANDLE waits[] = {workerDone.get(), command.get()};
@@ -392,7 +401,10 @@ void App::stream(Preferences prefs) {
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
+                    uint64_t ackBegin = diagnostics ? clockNS() : 0;
                     if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
+                    TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
                     ++decoded;
                     ++outputFrames;
                     outputNS += clockNS() - outputBegin;
@@ -403,6 +415,11 @@ void App::stream(Preferences prefs) {
                     while (!gpuPending) {
                         uint64_t begin = clockNS();
                         if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
+                        const auto &timing = video.timing;
+                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                            TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
+                            TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
+                            TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"));
                         gpuPending = true; outputBegin = begin;
                         ssh.setCompletionDeadline(video.completionDeadline());
                         if (video.gpuComplete()) finish();
@@ -413,7 +430,7 @@ void App::stream(Preferences prefs) {
                 ssh.setCompletion(video.completionEvent(), [&] { finish(); consume(); });
                 MIOSWireFrame frame;
                 while (ssh.read(&frame, sizeof frame, true)) {
-                    uint64_t headerRead = clockNS();
+                    uint64_t headerRead = diagnostics ? clockNS() : 0;
                     validate(frame, received);
                     if (frame.magic == MIOS_BOUNDARY_MAGIC) {
                         finishReady(); video.drain(); consume(); finishReady();
@@ -424,15 +441,21 @@ void App::stream(Preferences prefs) {
                     video.configure(frame);
                     auto *bytes = video.input(frame.bytes);
                     ssh.read(bytes, frame.bytes);
-                    uint64_t payloadRead = clockNS();
+                    uint64_t payloadRead = diagnostics ? clockNS() : 0;
+                    uint64_t waitBegin = diagnostics ? clockNS() : 0;
                     finishReady();
+                    uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
                     pending[received % 2] = frame;
                     TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
                     ++received;
-                    video.submit(frame); consume();
+                    video.submit(frame);
+                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                        TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
+                        TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
+                    consume();
                     ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                     if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
                     encodeNS += frame.encode_end_ns - frame.encode_start_ns;
@@ -1052,24 +1075,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             }
             return 0;
         }
-        if (argc > 1 && !(argc == 2 && std::wcscmp(rawArguments[1], L"--runtime-check") == 0)) throw std::runtime_error("Unknown application arguments");
+        bool traceRequested = argc == 2 && std::wcscmp(rawArguments[1], L"--trace") == 0;
+        bool runtimeCheck = argc == 2 && std::wcscmp(rawArguments[1], L"--runtime-check") == 0;
+        if (argc > 1 && !runtimeCheck && !traceRequested) throw std::runtime_error("Unknown application arguments");
         Handle instanceLock;
-        if (argc == 1) {
+        if (!runtimeCheck) {
             instanceLock.reset(CreateMutexW(nullptr, FALSE, L"Local\\mios"));
             if (!instanceLock.get()) throw std::runtime_error("Create application instance lock failed");
             if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                if (traceRequested) throw std::runtime_error("Close the running instance before starting a private trace");
                 HWND existing = FindWindowW(L"mios", nullptr);
                 if (existing) { ShowWindow(existing, SW_RESTORE); SetForegroundWindow(existing); }
                 return 0;
             }
         }
         libraries.load();
-        if (argc == 2) {
+        if (runtimeCheck) {
             if ((avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR || (avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR) throw std::runtime_error("Bundled decoder version mismatch");
             std::puts("Private decoder cache, SHA-256, secure loading and required ABI passed"); return 0;
         }
         ULONG tracing = TraceLoggingRegister(trace);
         if (tracing != ERROR_SUCCESS) throw std::runtime_error("Register native application events failed");
+        std::optional<TraceSession> recording;
+        if (traceRequested) {
+            GUID id;
+            if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");
+            wchar_t name[40];
+            if (!StringFromGUID2(id, name, static_cast<int>(std::size(name)))) throw std::runtime_error("Format private trace identifier failed");
+            recording.emplace(applicationDirectory() / (std::wstring(L"trace-") + name + L".etl"), TraceLoggingProviderId(trace));
+        }
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         WSADATA network; if (WSAStartup(MAKEWORD(2, 2), &network)) throw std::runtime_error("Initialize USB network I/O failed");
         INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES};
@@ -1110,6 +1144,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             TranslateMessage(&message); DispatchMessageW(&message);
         }
         if (app.worker.joinable()) { SetEvent(app.cancel.get()); app.worker.join(); }
+        if (recording) recording->stop();
         TraceLoggingUnregister(trace);
         WSACleanup(); winrt::uninit_apartment();
         if (result < 0) throw std::runtime_error("Process application messages failed");
