@@ -2,6 +2,8 @@
 #include "video.h"
 #include "runtime.h"
 #include "audio.h"
+#include "control.h"
+#include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -23,7 +25,8 @@ TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0
 constexpr UINT AboutCommand = 0x1ff0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
-enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton };
+constexpr UINT GeometryMessage = WM_APP + 10;
+enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, ControlButton };
 enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton, KeyBrowse, TrustBrowse };
 enum { AudioField = 214, VolumeField, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
@@ -177,8 +180,13 @@ struct App {
     std::optional<std::pair<unsigned, bool>> audioChange;
     std::vector<AudioDevice> audioDevices;
     std::wstring audioStatus = L"Audio off";
+    std::unique_ptr<RemoteInput> input;
+    uint64_t sourceGeometry = 0;
+    bool touching = false, pinching = false, controlRestart = false;
+    std::wstring videoStatus, controlStatus;
 
     ~App() {
+        input.reset();
         if (audioCancel.get()) SetEvent(audioCancel.get());
         SetEvent(cancel.get());
         if (audioWorker.joinable()) audioWorker.join();
@@ -205,9 +213,17 @@ struct App {
     void audioStream(Preferences);
     void applyAudio();
     void listAudioDevices();
+    void startControl();
+    void stopControl(bool abort = false);
+    void releaseInput();
+    bool touch(LONG, LONG, bool down, bool move = false);
+    void key(unsigned, bool);
+    void shortcut(unsigned);
+    void updateStatus() { SetWindowTextW(status, controlStatus.empty() ? videoStatus.c_str() : (videoStatus + L" · " + controlStatus).c_str()); }
     void stop() {
         if (!running) return;
         stopAudio(true);
+        stopControl(true);
         disconnect = true;
         SetEvent(streaming.load() ? command.get() : cancel.get());
         SetWindowTextW(status, L"Disconnecting…");
@@ -372,6 +388,8 @@ void App::stream(Preferences prefs) {
                         post(std::wstring(prefs.usb ? L"USB" : L"LAN") + L" · " + (source.codec == 0x61766331 ? L"H.264 " : L"HEVC ") +
                             std::to_wstring(rotation % 2 ? source.height : source.width) + L" × " + std::to_wstring(rotation % 2 ? source.width : source.height) + L" · Connected");
                         announceFrame = false; announcedTransform = source.transform_flags;
+                        uint64_t geometry = source.width | static_cast<uint64_t>(source.height) << 16 | static_cast<uint64_t>(rotation) << 32;
+                        PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
                     }
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
@@ -455,6 +473,50 @@ void App::stream(Preferences prefs) {
     if (controller.joinable()) controller.join();
     if (apartment) winrt::uninit_apartment();
     PostMessageW(window, FinishedMessage, 0, 0);
+}
+
+void App::startControl() {
+    if (!streaming.load()) { SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_UNCHECKED, 0); return; }
+    if (input) { controlRestart = true; return; }
+    controlRestart = false; controlStatus = L"Connecting control..."; updateStatus();
+    input = std::make_unique<RemoteInput>(window, sessionConnection, sessionUSB);
+}
+
+void App::stopControl(bool abort) {
+    controlRestart = false; touching = false; pinching = false;
+    if (GetCapture() == videoWindow) ReleaseCapture();
+    SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_UNCHECKED, 0);
+    if (input) input->stop(abort);
+}
+
+void App::releaseInput() {
+    touching = false; pinching = false;
+    if (input) { MIOSWireInput command{}; command.type = MIOS_INPUT_RELEASE; input->send(command); }
+    if (GetCapture() == videoWindow) ReleaseCapture();
+}
+
+bool App::touch(LONG x, LONG y, bool down, bool move) {
+    if (!input || !input->active() || !sourceGeometry) return false;
+    unsigned width = static_cast<unsigned>(sourceGeometry & 0xffff), height = static_cast<unsigned>((sourceGeometry >> 16) & 0xffff);
+    unsigned rotation = (static_cast<unsigned>(sourceGeometry >> 32) + display.rotation.load()) % 4;
+    RECT client;
+    if (!GetClientRect(videoWindow, &client)) throw std::runtime_error("Read touch presentation dimensions failed");
+    RECT rect = displayRect(width, height, static_cast<unsigned>(client.right), static_cast<unsigned>(client.bottom), rotation, display.stretch.load());
+    MIOSWireInput command{}; command.type = MIOS_INPUT_TOUCH;
+    if (!displayPoint(rect, rotation, x, y, command.x0, command.y0, touching)) return false;
+    command.active = down ? (pinching ? 3 : 1) : 0;
+    command.x1 = static_cast<uint16_t>(65535 - command.x0); command.y1 = static_cast<uint16_t>(65535 - command.y0);
+    return input->send(command, move);
+}
+
+void App::key(unsigned usage, bool down) {
+    if (!input || !input->active()) return;
+    MIOSWireInput command{}; command.type = MIOS_INPUT_KEY; command.key = static_cast<uint16_t>(usage); command.down = down;
+    input->send(command);
+}
+
+void App::shortcut(unsigned usage) {
+    releaseInput(); key(0xe3, true); key(usage, true); key(usage, false); key(0xe3, false);
 }
 
 void App::startAudio() {
@@ -708,10 +770,11 @@ void App::layout() {
     RECT rect; GetClientRect(window, &rect);
     int dpi = static_cast<int>(GetDpiForWindow(window));
     auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
-    for (int i = 0; i < 5; ++i) {
+    int stride = (std::min)(scale(116), static_cast<int>((std::max)(1L, rect.right - scale(24)) / 6));
+    for (int i = 0; i < 6; ++i) {
         HWND button = GetDlgItem(window, ConnectButton + i);
         ShowWindow(button, fullscreen ? SW_HIDE : SW_SHOW);
-        MoveWindow(button, scale(12 + i * 116), scale(10), scale(106), scale(30), TRUE);
+        MoveWindow(button, scale(12) + i * stride, scale(10), (std::max)(1, stride - scale(10)), scale(30), TRUE);
     }
     ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(status, scale(12), rect.bottom - scale(28), (std::max)(1L, rect.right - scale(24)), scale(24), TRUE);
@@ -742,9 +805,56 @@ static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *lab
     return window;
 }
 
+static unsigned hidKey(WPARAM key, LPARAM flags) {
+    if (key >= 'A' && key <= 'Z') return static_cast<unsigned>(key - 'A' + 4);
+    if (key >= '1' && key <= '9') return static_cast<unsigned>(key - '1' + 0x1e);
+    if (key >= VK_F1 && key <= VK_F12) return static_cast<unsigned>(key - VK_F1 + 0x3a);
+    bool extended = (flags & (1L << 24)) != 0;
+    switch (key) {
+        case '0': return 0x27; case VK_RETURN: return 0x28; case VK_ESCAPE: return 0x29;
+        case VK_BACK: return 0x2a; case VK_TAB: return 0x2b; case VK_SPACE: return 0x2c;
+        case VK_OEM_MINUS: return 0x2d; case VK_OEM_PLUS: return 0x2e; case VK_OEM_4: return 0x2f;
+        case VK_OEM_6: return 0x30; case VK_OEM_5: return 0x31; case VK_OEM_1: return 0x33;
+        case VK_OEM_7: return 0x34; case VK_OEM_3: return 0x35; case VK_OEM_COMMA: return 0x36;
+        case VK_OEM_PERIOD: return 0x37; case VK_OEM_2: return 0x38; case VK_CAPITAL: return 0x39;
+        case VK_INSERT: return 0x49; case VK_HOME: return 0x4a; case VK_PRIOR: return 0x4b;
+        case VK_DELETE: return 0x4c; case VK_END: return 0x4d; case VK_NEXT: return 0x4e;
+        case VK_RIGHT: return 0x4f; case VK_LEFT: return 0x50; case VK_DOWN: return 0x51; case VK_UP: return 0x52;
+        case VK_CONTROL: return extended ? 0xe4 : 0xe0;
+        case VK_SHIFT: return ((flags >> 16) & 0xff) == 0x36 ? 0xe5 : 0xe1;
+        case VK_MENU: return extended ? 0xe6 : 0xe2;
+        case VK_LWIN: return 0xe3; case VK_RWIN: return 0xe7;
+    }
+    return 0;
+}
+
 static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
+    if (app) try {
+        if (message == WM_LBUTTONDOWN && app->input && app->input->active()) {
+            app->pinching = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true)) { app->touching = true; SetFocus(window); SetCapture(window); }
+            return 0;
+        }
+        if (message == WM_MOUSEMOVE && app->touching) { app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true, true); return 0; }
+        if (message == WM_LBUTTONUP && app->touching) {
+            app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); app->touching = false; app->pinching = false; ReleaseCapture(); return 0;
+        }
+        if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && app->touching)) { app->releaseInput(); return 0; }
+        if (app->input && app->input->active() && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_KEYUP || message == WM_SYSKEYUP)) {
+            bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            if (down && (l & (1L << 30))) return 0;
+            if (down && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
+                if (w == VK_ESCAPE) { app->stopControl(); return 0; }
+                if (w == 'H' || w == 'A') { app->shortcut(w == 'H' ? 0x0b : 0x2b); return 0; }
+            }
+            unsigned usage = hidKey(w, l);
+            if (usage) app->key(usage, down);
+            return 0;
+        }
+        if (message == WM_CHAR && app->input && app->input->active()) return 0;
+    } catch (const std::exception &error) { app->stopControl(); app->post(L"Control failed: " + widen(error.what()), InputStatusMessage); return 0; }
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT && app) {
         PAINTSTRUCT paint;
@@ -894,9 +1004,25 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 if (app->streaming.load()) { app->requestResources = true; SetEvent(app->command.get()); }
                 else SetWindowTextW(app->status, L"Connect to view capture statistics.");
                 break;
+            case ControlButton:
+                if (SendMessageW(GetDlgItem(window, ControlButton), BM_GETCHECK, 0, 0) == BST_CHECKED) app->startControl();
+                else app->stopControl();
+                break;
             }
             return 0;
-        case StreamStartedMessage: app->startAudio(); return 0;
+        case StreamStartedMessage: EnableWindow(GetDlgItem(window, ControlButton), TRUE); app->startAudio(); return 0;
+        case GeometryMessage:
+            if (app->sourceGeometry != w) { app->releaseInput(); app->sourceGeometry = w; }
+            return 0;
+        case InputStatusMessage: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l));
+            app->controlStatus = *text; app->updateStatus(); return 0;
+        }
+        case InputFinishedMessage:
+            app->input.reset();
+            if (app->controlRestart && app->streaming.load()) app->startControl();
+            else SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_UNCHECKED, 0);
+            return 0;
         case AudioStatusMessage: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->audioStatus = *text;
             if (app->settings) SetWindowTextW(app->field(AudioStatusField), text->c_str());
@@ -921,7 +1047,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case WM_ERASEBKGND: { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
         case StatusMessage: {
-            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); SetWindowTextW(app->status, text->c_str()); return 0;
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->videoStatus = *text; app->updateStatus(); return 0;
         }
         case ModesMessage: {
             std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes); app->fillModes(); return 0;
@@ -932,6 +1058,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case FinishedMessage:
             app->stopAudio(true);
+            app->stopControl(true); app->sourceGeometry = 0; EnableWindow(GetDlgItem(window, ControlButton), FALSE);
             if (app->worker.joinable()) app->worker.join();
             app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
             InvalidateRect(app->videoWindow, nullptr, TRUE);
@@ -1014,14 +1141,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         app.font = windowFont(app.window);
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
         for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
+          control(app.window, ControlButton, L"BUTTON", L"Control", WS_TABSTOP | BS_AUTOCHECKBOX, app.font);
+          EnableWindow(GetDlgItem(app.window, ControlButton), FALSE);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
         app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
         if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
         app.theme(); app.layout(); ShowWindow(app.window, show);
         MSG message; BOOL result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.stopControl(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
+            if (message.hwnd == app.videoWindow && app.input && app.input->active() && message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST) {
+                TranslateMessage(&message); DispatchMessageW(&message); continue;
+            }
             if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;
             if (IsDialogMessageW(app.window, &message)) continue;
             TranslateMessage(&message); DispatchMessageW(&message);

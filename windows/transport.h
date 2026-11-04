@@ -55,6 +55,7 @@ public:
     void setCompletion(HANDLE event, std::function<void()> callback) { completion = event; onCompletion = std::move(callback); }
     void setCompletionDeadline(uint64_t deadline) { completionDeadline = deadline; }
     DWORD wait();
+    HANDLE processEvent() const { return process.get(); }
 };
 
 std::wstring shellQuote(const std::wstring &);

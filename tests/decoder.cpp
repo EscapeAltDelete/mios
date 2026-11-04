@@ -232,6 +232,24 @@ int wmain(int argc, wchar_t **argv) {
             for (const auto &mode : invalidModes)
                 if (MIOSModeIsValid(mode)) throw std::runtime_error("An invalid capture mode was accepted");
             std::puts("Mode contract: 36 supported modes and 8 invalid requests passed");
+              const uint16_t corners[4][4] = {{0,0,65535,65535},{0,65535,65535,0},{65535,65535,0,0},{65535,0,0,65535}};
+              RECT rect{10, 20, 111, 221};
+              for (unsigned rotation = 0; rotation < 4; ++rotation) {
+                  uint16_t u = 0, v = 0;
+                  if (!displayPoint(rect, rotation, 10, 20, u, v, false) || u != corners[rotation][0] || v != corners[rotation][1] ||
+                      !displayPoint(rect, rotation, 110, 220, u, v, false) || u != corners[rotation][2] || v != corners[rotation][3] ||
+                      displayPoint(rect, rotation, 9, 20, u, v, false) ||
+                      !displayPoint(rect, rotation, 9, 20, u, v, true) || u != corners[rotation][0] || v != corners[rotation][1])
+                      throw std::runtime_error("Rotated touch coordinate or edge contract failed");
+              }
+              auto fit = displayRect(1620, 2160, 1200, 900, 0, false);
+              auto landscape = displayRect(1620, 2160, 1200, 900, 1, false);
+              auto fill = displayRect(1620, 2160, 1200, 900, 0, true);
+              if (fit.left != 262 || fit.right != 937 || fit.top || fit.bottom != 900 ||
+                  landscape.left || landscape.top || landscape.right != 1200 || landscape.bottom != 900 ||
+                  fill.left || fill.top || fill.right != 1200 || fill.bottom != 900)
+                  throw std::runtime_error("Touch and GPU presentation aspect contracts differ");
+              std::puts("Touch coordinate contract: four rotations, fitted edges, clamping and fill passed");
             return 0;
         } catch (const std::exception &error) {
             std::fprintf(stderr, "%s\n", error.what()); return 1;

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$sources = @('windows/mios.cpp', 'windows/transport.cpp', 'windows/usb.cpp', 'windows/audio.cpp',
+$sources = @('windows/mios.cpp', 'windows/transport.cpp', 'windows/usb.cpp', 'windows/audio.cpp', 'windows/control.cpp',
     'tests/decoder.cpp', 'tests/transport_acceptance.cpp', 'tests/audio_acceptance.cpp')
 $inputs = @('windows/compile.ps1', 'windows/ffmpeg.ps1', 'windows/ffmpeg.sh') + @(
     Get-ChildItem windows, common, tests -File -Recurse -Filter '*.h' | ForEach-Object { [IO.Path]::GetRelativePath($PWD.Path, $_.FullName) }

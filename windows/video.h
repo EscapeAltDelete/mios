@@ -19,6 +19,7 @@ extern "C" {
 #include <string>
 #include <vector>
 #include "../common/protocol.h"
+#include "display_geometry.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -300,12 +301,7 @@ public:
         }
         RECT source = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         unsigned rotation = (sourceRotation(transform) + (display ? display->rotation.load() : 0)) % 4;
-        UINT orientedWidth = rotation % 2 ? height : width, orientedHeight = rotation % 2 ? width : height;
-        double scale = (std::min)(static_cast<double>(w) / orientedWidth, static_cast<double>(h) / orientedHeight);
-        LONG dw = static_cast<LONG>(orientedWidth * scale), dh = static_cast<LONG>(orientedHeight * scale);
-        if (display && display->stretch.load()) { dw = static_cast<LONG>(w); dh = static_cast<LONG>(h); }
-        RECT target = {(static_cast<LONG>(w) - dw) / 2, (static_cast<LONG>(h) - dh) / 2, 0, 0};
-        target.right = target.left + dw; target.bottom = target.top + dh;
+        RECT target = displayRect(width, height, w, h, rotation, display && display->stretch.load());
         videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source);
         videoContext->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &target);
         videoContext->VideoProcessorSetStreamRotation(processor.Get(), 0, TRUE, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(rotation));
