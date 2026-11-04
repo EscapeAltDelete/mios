@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CGGeometry.h>
+#import <mach/mach.h>
 #import <dlfcn.h>
 #import <unistd.h>
 #import <errno.h>
@@ -32,7 +33,10 @@ int serveInput(void) {
     void *library = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_GLOBAL);
     CFTypeRef (*create)(CFAllocatorRef,CFDictionaryRef) = library ? dlsym(library, "IOHIDUserDeviceCreate") : NULL;
     int (*report)(CFTypeRef,const uint8_t *,CFIndex) = library ? dlsym(library, "IOHIDUserDeviceHandleReport") : NULL;
-    if (!create || !report || !dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW | RTLD_GLOBAL)) {
+    uint32_t (*copyService)(CFTypeRef) = library ? dlsym(library, "IOHIDUserDeviceCopyService") : NULL;
+    kern_return_t (*waitQuiet)(uint32_t,mach_timespec_t *) = library ? dlsym(library, "IOServiceWaitQuiet") : NULL;
+    kern_return_t (*releaseService)(uint32_t) = library ? dlsym(library, "IOObjectRelease") : NULL;
+    if (!create || !report || !copyService || !waitQuiet || !releaseService || !dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW | RTLD_GLOBAL)) {
         fprintf(stderr, "Required native input interfaces are unavailable\n"); return 1;
     }
     MIOSScreen *screen = [NSClassFromString(@"UIScreen") mainScreen];
@@ -59,10 +63,18 @@ int serveInput(void) {
         @"Built-In":@YES, @"DisplayIntegrated":@YES, @"DigitizerCollectionDispatch":@YES};
     CFTypeRef touch = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)properties), keyboard = NULL;
     if (!touch) { fprintf(stderr, "Create native remote digitizer failed\n"); return 1; }
+    int (^ready)(CFTypeRef) = ^int(CFTypeRef device) {
+        uint32_t service = copyService(device);
+        if (!service) return ENODEV;
+        mach_timespec_t timeout = {1, 0};
+        int status = waitQuiet(service, &timeout); releaseService(service); return status;
+    };
+    int result = ready(touch);
+    if (result) { fprintf(stderr, "Publish native digitizer: %d\n", result); CFRelease(touch); return 1; }
     uint8_t contacts[13] = {0}, keys[29] = {0};
     contacts[0] = contacts[6] = 4; contacts[1] = 1; contacts[7] = 2;
     MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, 1, xMax + 1, yMax + 1, 2, 3};
-    int result = writeAll(&format, sizeof format);
+    result = writeAll(&format, sizeof format);
     uint64_t sequence = 0;
     while (!result) {
         MIOSWireInput input;
@@ -90,6 +102,8 @@ int serveInput(void) {
                     @"Product":@"mios remote keyboard", @"Transport":@"Virtual", @"Built-In":@YES};
                 keyboard = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)keyProperties);
                 if (!keyboard) { result = ENODEV; break; }
+                result = ready(keyboard);
+                if (result) break;
             }
             uint8_t mask = (uint8_t)(1u << (input.key % 8));
             if (input.down) keys[input.key / 8] |= mask; else keys[input.key / 8] &= (uint8_t)~mask;
