@@ -89,11 +89,12 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
 @interface MIOSVideoEncoder : NSObject {
 @public
     NSCondition *condition;
-    dispatch_queue_t outputQueue;
+    dispatch_queue_t outputQueue, encodeQueue;
     VTCompressionSessionRef session;
     MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, inFlight, bitrate, expectedFPS;
-    uint64_t submitted, completed, acknowledged, skipped, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
+    uint64_t submitted, completed, acknowledged, skipped, sequenceBase, callbacks, skippedCredits, encodingStarted, encoderDropped;
+    uint8_t transferFunction;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
     OSType sourceFormat;
@@ -102,6 +103,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame;
 - (void)drainOutput;
+- (void)encodeFrame:(MIOSEncodeFrame *)frame;
 - (int)reportResources;
 - (void)applyBitrate:(unsigned)value;
 - (void)applyMode:(MIOSWireMode)mode;
@@ -117,6 +119,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     if (self) {
         condition = [NSCondition new];
         outputQueue = dispatch_queue_create("mios.encoded-output", DISPATCH_QUEUE_SERIAL);
+        encodeQueue = dispatch_queue_create("mios.encoder-input", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -144,9 +147,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             fprintf(stderr, "Unexpected encoder source: cv=0x%08x surface=0x%08x\n", image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0);
             [condition signal]; [condition unlock]; return;
         }
-        if (inFlight == 2 || submitting) {
-            ++skipped;
-            if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
+        if (inFlight == 2) {
+            ++skipped; ++skippedCredits;
             [condition unlock]; return;
         }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;
@@ -160,7 +162,19 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         frame->wire = (MIOSWireFrame){.magic=MIOS_FRAME_MAGIC, .sequence=sequenceBase + submitted - 1, .presentation_ns=timestamp,
             .arrival_ns=arrival, .codec=codec, .width=(uint16_t)outputWidth, .height=(uint16_t)outputHeight, .transform_flags=flags};
         ++inFlight;
-        submitting = true;
+        dispatch_async(encodeQueue, ^{ [self encodeFrame:frame]; });
+        [condition unlock];
+    }
+}
+- (void)encodeFrame:(MIOSEncodeFrame *)frame {
+    @autoreleasepool {
+        [condition lock];
+        while (submitting && !error) [condition wait];
+        if (error) { [condition unlock]; return; }
+        submitting = true; ++encodingStarted;
+        CMSampleBufferRef sample = (CMSampleBufferRef)CFRetain(frame->source);
+        CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
         [condition unlock];
         OSStatus colorStatus = noErr;
         CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sample);
@@ -180,7 +194,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
                 colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
                 if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, transfer);
                 if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
-            } else if (frame->wire.transfer_function != frames[(submitted - 2) % 2].wire.transfer_function) {
+                if (!colorStatus) transferFunction = frame->wire.transfer_function;
+            } else if (frame->wire.transfer_function != transferFunction) {
                 fprintf(stderr, "Display transfer function changed inside the encoded stream\n");
                 colorStatus = kCMSampleBufferError_InvalidMediaFormat;
             }
@@ -189,6 +204,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         VTEncodeInfoFlags information = 0;
         OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, NULL, frame, &information);
         uint64_t returned = settings->diagnostics ? nowNS() : 0;
+        CFRelease(sample);
         [condition lock];
         submitting = false;
         if (settings->diagnostics) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
@@ -268,8 +284,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         (unsigned long long)usage.ru_utime.tv_sec * 1000000000 + (unsigned long long)usage.ru_utime.tv_usec * 1000,
         (unsigned long long)usage.ru_stime.tv_sec * 1000000000 + (unsigned long long)usage.ru_stime.tv_usec * 1000,
         (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged, (unsigned long long)skipped, inFlight);
-    fprintf(stderr, "MIOS_CAPTURE_COUNTS {\"callbacks\":%llu,\"skipped_credits\":%llu,\"skipped_submitting\":%llu,\"encoder_dropped\":%llu}\n",
-        (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)skippedSubmitting, (unsigned long long)encoderDropped);
+    fprintf(stderr, "MIOS_CAPTURE_COUNTS {\"callbacks\":%llu,\"skipped_credits\":%llu,\"queued_for_encoder\":%llu,\"encoder_dropped\":%llu}\n",
+        (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)(submitted - encodingStarted), (unsigned long long)encoderDropped);
     return 0;
 }
 // Control methods hold condition, releasing it only while a VT API call is active.
@@ -479,6 +495,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (receiver->error) cancelOutput();
     controller.delegate = nil;
     [controller stopCapture];
+    dispatch_sync(receiver->encodeQueue, ^{});
     status = VTCompressionSessionCompleteFrames(receiver->session, kCMTimeInvalid);
     if (status) cancelOutput();
     dispatch_sync(receiver->outputQueue, ^{});
