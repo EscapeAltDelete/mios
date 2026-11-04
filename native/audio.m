@@ -35,6 +35,7 @@ typedef struct {
     atomic_uint head, tail;
     atomic_int outcome;
     atomic_bool overflow;
+    atomic_bool startRequested;
     uint64_t sequence;
     atomic_uint_fast64_t dropped;
     mach_timebase_info_data_t timebase;
@@ -102,6 +103,8 @@ int serveAudio(void) {
     AudioCapture *capture = calloc(1, sizeof(*capture));
     if (!capture) { perror("Allocate audio capture"); return 1; }
     atomic_init(&capture->outcome, INT_MAX);
+    atomic_init(&capture->head, 0); atomic_init(&capture->tail, 0); atomic_init(&capture->dropped, 0);
+    atomic_init(&capture->overflow, false); atomic_init(&capture->startRequested, false);
     capture->ready = dispatch_semaphore_create(0); capture->enqueue = enqueue;
     mach_timebase_info(&capture->timebase);
     AudioQueueRef queue = NULL;
@@ -115,18 +118,35 @@ int serveAudio(void) {
     }
     dispatch_queue_t control = dispatch_queue_create("mios.audio.control", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    __block struct { uint64_t words[2]; size_t used; } command = {0};
     dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, control);
     dispatch_source_set_event_handler(input, ^{
-        uint8_t unexpected;
-        ssize_t count = read(STDIN_FILENO, &unexpected, 1);
-        if (count >= 0) finishAudio(capture, count ? EPROTO : 0);
-        else if (errno != EINTR && errno != EAGAIN) finishAudio(capture, errno);
+        size_t required = command.used < sizeof(uint64_t) ? sizeof(uint64_t) : sizeof command.words;
+        ssize_t count = read(STDIN_FILENO, (uint8_t *)command.words + command.used, required - command.used);
+        if (!count) { finishAudio(capture, command.used ? EPROTO : 0); return; }
+        if (count < 0) { if (errno != EINTR && errno != EAGAIN) finishAudio(capture, errno); return; }
+        command.used += (size_t)count;
+        if (command.used < sizeof(uint64_t)) return;
+        if (command.words[0] == MIOS_AUDIO_START && command.used == sizeof(uint64_t)) {
+            if (atomic_exchange_explicit(&capture->startRequested, true, memory_order_acq_rel)) { finishAudio(capture, EPROTO); return; }
+            command.used = 0; dispatch_semaphore_signal(capture->ready);
+        } else if (command.words[0] == MIOS_CONSUMER_CLOCK) {
+            if (command.used < sizeof command.words) return;
+            uint64_t received = (uint64_t)((__uint128_t)mach_absolute_time() * capture->timebase.numer / capture->timebase.denom);
+            uint64_t sent = (uint64_t)((__uint128_t)mach_absolute_time() * capture->timebase.numer / capture->timebase.denom);
+            fprintf(stderr, "MIOS_CLOCK {\"client_ns\":%llu,\"receive_ns\":%llu,\"send_ns\":%llu}\n",
+                (unsigned long long)command.words[1], (unsigned long long)received, (unsigned long long)sent);
+            command.used = 0;
+        } else finishAudio(capture, EPROTO);
     });
     dispatch_source_set_cancel_handler(input, ^{ dispatch_semaphore_signal(stopped); });
     dispatch_resume(input);
     MIOSWireAudioFormat wire = {MIOS_AUDIO_MAGIC, 48000, 2, 32, AudioFrames, 1};
     if (!result) result = writeAll(&wire, sizeof wire);
     bool started = false;
+    while (!result && atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX &&
+           !atomic_load_explicit(&capture->startRequested, memory_order_acquire))
+        dispatch_semaphore_wait(capture->ready, DISPATCH_TIME_FOREVER);
     if (!result && atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX) {
         result = start(queue, NULL); started = result == 0;
     }
@@ -153,7 +173,7 @@ int serveAudio(void) {
     dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
     OSStatus stopStatus = started ? stop(queue, true) : 0;
     OSStatus disposeStatus = queue ? dispose(queue, true) : 0;
-    result = atomic_load_explicit(&capture->outcome, memory_order_acquire);
+    if (!result) result = atomic_load_explicit(&capture->outcome, memory_order_acquire);
     if (!result) result = stopStatus ? stopStatus : disposeStatus;
     fprintf(stderr, "MIOS_AUDIO {\"callbacks\":%llu,\"dropped_frames\":%llu,\"status\":%d}\n",
         (unsigned long long)capture->sequence, (unsigned long long)atomic_load_explicit(&capture->dropped, memory_order_relaxed), result);

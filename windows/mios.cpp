@@ -510,6 +510,7 @@ void App::audioStream(Preferences prefs) {
         ssh.setActivity(audioCommand.get(), commandAudio);
         ssh.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
         audioActive = true; commandAudio();
+        if (!stopping) { uint64_t start = MIOS_AUDIO_START; ssh.write(&start, sizeof start); }
         for (;;) {
             if (audioStopRequested.load()) commandAudio();
             MIOSWireAudioBlock block{};

@@ -15,6 +15,7 @@
 #define MIOS_CODEC_HEVC UINT32_C(0x68766331)
 #define MIOS_AUDIO_MAGIC UINT32_C(0x3241494d)
 #define MIOS_AUDIO_BLOCK_MAGIC UINT32_C(0x3242494d)
+#define MIOS_AUDIO_START (UINT64_MAX - UINT64_C(5))
 
 typedef struct {
     uint64_t codec, height, fps, bitrate;
