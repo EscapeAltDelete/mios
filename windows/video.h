@@ -44,7 +44,7 @@ struct FreeFrame { void operator()(AVFrame *p) const { av_frame_free(&p); } };
 struct FreePacket { void operator()(AVPacket *p) const { av_packet_free(&p); } };
 struct FreeBuffer { void operator()(AVBufferRef *p) const { av_buffer_unref(&p); } };
 
-inline uint64_t videoTimeNS() {
+inline uint64_t clockNS() {
     static const auto frequency = [] { LARGE_INTEGER value; QueryPerformanceFrequency(&value); return value.QuadPart; }();
     LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
     return static_cast<uint64_t>(counter.QuadPart / frequency) * 1000000000 +
@@ -242,9 +242,9 @@ public:
     }
     bool present(const MIOSWireFrame *expected) {
         if (!started) return false;
-        if (measure) timing.receiveBegin = videoTimeNS();
+        if (measure) timing.receiveBegin = clockNS();
         int status = avcodec_receive_frame(decoder.get(), output.get());
-        if (measure) timing.receiveEnd = videoTimeNS();
+        if (measure) timing.receiveEnd = clockNS();
         if (status == AVERROR(EAGAIN) || (status == AVERROR_EOF && draining)) return false;
         checkAV(status, "Receive hardware decoded frame");
         if (!expected) throw std::runtime_error("Decoder returned an unexpected extra frame");
@@ -284,7 +284,7 @@ public:
         }
     }
     void render(AVFrame *frame, uint64_t transform) {
-        if (measure) timing.renderBegin = videoTimeNS();
+        if (measure) timing.renderBegin = clockNS();
         auto *texture = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
         UINT subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
         D3D11_TEXTURE2D_DESC layout;
@@ -320,12 +320,12 @@ public:
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = input.Get();
         check(videoContext->VideoProcessorBlt(processor.Get(), destination.Get(), 0, 1, &stream), "Present native decoded pixels through the GPU");
-        if (measure) timing.bltEnd = videoTimeNS();
+        if (measure) timing.bltEnd = clockNS();
         fenceDeadline = GetTickCount64() + 5000;
         check(fenceContext->Signal(fence.Get(), ++fenceValue), "Signal decoded texture consumption");
-        if (measure) timing.signalEnd = videoTimeNS();
+        if (measure) timing.signalEnd = clockNS();
         check(swap->Present(0, 0), "Present completed frame");
-        if (measure) timing.presentEnd = videoTimeNS();
+        if (measure) timing.presentEnd = clockNS();
         ++presentationCalls;
         if (!gpuComplete()) check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
     }

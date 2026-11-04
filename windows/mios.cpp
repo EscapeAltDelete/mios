@@ -50,12 +50,6 @@ struct Preferences {
     std::wstring audioDevice;
 };
 
-static uint64_t clockNS() {
-    static const uint64_t frequency = [] { LARGE_INTEGER value; QueryPerformanceFrequency(&value); return static_cast<uint64_t>(value.QuadPart); }();
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    return static_cast<uint64_t>(now.QuadPart) / frequency * 1000000000 + static_cast<uint64_t>(now.QuadPart) % frequency * 1000000000 / frequency;
-}
-
 static std::wstring widen(const std::string &text) {
     if (text.empty()) return {};
     int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);

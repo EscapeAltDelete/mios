@@ -233,7 +233,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         [condition unlock];
         uint64_t exportBegin = settings->diagnostics ? nowNS() : 0;
         int exportError = exportAccessUnit(sample, &frame->wire);
-        uint64_t exportEnd = settings->diagnostics ? nowNS() : 0;
+        uint64_t exportEnd = exportBegin ? nowNS() : 0;
         CFRelease(sample);
         [condition lock];
         if (exportError) {
@@ -246,7 +246,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         inFlight = submitted - MIN(completed, acknowledged);
         [condition signal];
         [condition unlock];
-        if (settings->diagnostics) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
+        if (exportBegin) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
             (unsigned long long)exportedSequence,
             (unsigned long long)exportBegin, (unsigned long long)exportEnd, exportedBytes);
         if (exportError) return;

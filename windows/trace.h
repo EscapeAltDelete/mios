@@ -17,7 +17,7 @@ public:
     TraceSession(const std::filesystem::path &file, const GUID &provider) {
         std::wstring name = L"mios-" + std::to_wstring(GetCurrentProcessId());
         size_t bytes = sizeof(EVENT_TRACE_PROPERTIES) + (name.size() + file.native().size() + 2) * sizeof(wchar_t);
-        if (bytes > MAXULONG) throw std::runtime_error("Trace path is too long");
+        if (bytes > MAXDWORD) throw std::runtime_error("Trace path is too long");
         storage.resize(bytes);
         auto *config = properties();
         config->Wnode.BufferSize = static_cast<ULONG>(bytes);
