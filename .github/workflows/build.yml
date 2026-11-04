@@ -107,16 +107,20 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: objects
         with:
-          path: ~/Downloads/mios/build/*.obj
-          key: windows-msvc14.44-sdk26100-objects-${{ hashFiles('windows/*.h', 'windows/*.cpp', 'windows/compile.cmd', 'windows/ffmpeg.*', 'common/**', 'tests/*.cpp') }}
+          path: |
+            ~/Downloads/mios/build/*.obj
+            ~/Downloads/mios/build/objects.json
+          key: windows-msvc14.44-sdk26100-objects-v2-${{ hashFiles('windows/*.h', 'windows/*.cpp', 'windows/compile.ps1', 'windows/ffmpeg.*', 'common/**', 'tests/*.cpp', 'tests/*.h') }}
+          restore-keys: windows-msvc14.44-sdk26100-objects-v2-
       - name: Compile independent Windows sources in parallel
-        if: steps.objects.outputs.cache-hit != 'true'
-        shell: cmd
-        run: windows\compile.cmd
+        shell: pwsh
+        run: ./windows/compile.ps1
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.objects.outputs.cache-hit != 'true'
         with:
-          path: ~/Downloads/mios/build/*.obj
+          path: |
+            ~/Downloads/mios/build/*.obj
+            ~/Downloads/mios/build/objects.json
           key: ${{ steps.objects.outputs.cache-primary-key }}
       - name: Await matching native artifact
         shell: pwsh
