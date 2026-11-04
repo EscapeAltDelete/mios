@@ -795,7 +795,7 @@ void App::layoutSettings() {
         MoveWindow(field(TransportField + i), scale(166), scale(64 + 42 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
     }
     for (int id : {KeyBrowse, TrustBrowse, ApplyButton}) ShowWindow(field(id), audioPage ? SW_HIDE : SW_SHOW);
-    for (int id : {AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413}) ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
+    for (int id : std::array<int, 7>{AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413}) ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
     MoveWindow(field(KeyBrowse), scale(546), scale(190), scale(70), scale(28), TRUE);
     MoveWindow(field(TrustBrowse), scale(546), scale(232), scale(70), scale(28), TRUE);
     MoveWindow(field(AudioField), scale(30), scale(72), scale(566), scale(28), TRUE);
