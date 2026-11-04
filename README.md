@@ -1,6 +1,8 @@
 # mios
 
-Native iPad-to-Windows mirroring. [Download mios 0.1](https://github.com/EscapeAltDelete/mios/releases/tag/v0.1), the first preview release. Download only **mios.exe**; the other assets provide checksums, build provenance, licences and corresponding FFmpeg source.
+Native iPad-to-Windows mirroring. [Download the mios 0.2 preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.2). The [original 0.1 preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.1) remains available unchanged. Download only **mios.exe**; the other assets provide checksums, build provenance, licences and corresponding FFmpeg source.
+
+The 0.2 preview adds optional system/application playback audio under **Settings > Audio**, with independent enable, volume, mute and Windows playback-device selection. It uses a native processing-only system tap and event-driven WASAPI over a separate authenticated connection; it does not activate microphone recording or change the iPad's playback volume. Stereo 48 kHz float PCM preserves the captured samples and uses 3.072 Mbps before transport overhead; Windows performs native endpoint conversion where required. Capture starts only after playback initialization. A/V synchronization, protected-audio coverage and new USB audio operation are not release-accepted. Remote control is not implemented. This is an incremental preview, not the completed audio/video/control milestone.
 
 The capture path shares the writeback allocation with the encoder without an application frame copy. This does not intercept the existing physical scanout surface or eliminate the writeback operation. Retaining an IOSurface alone does not freeze producer pixels. Three producer buffers, two consumer credits, native encoder synchronization and GPU completion acknowledgements govern reuse. Capture skips new arrivals before encoding when credits are exhausted, preserving encoded dependencies.
 
