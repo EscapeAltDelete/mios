@@ -52,20 +52,10 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     wave.Samples.wValidBitsPerSample = 32;
     wave.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     wave.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    WAVEFORMATEX *closest = nullptr;
-    HRESULT supported = client->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &wave.Format, &closest);
-    CoTaskMemFree(closest);
-    if (supported != S_OK) {
-        WAVEFORMATEX *mix = nullptr;
-        audioCheck(client->GetMixFormat(&mix), "Read playback device mix format");
-        char message[256]; std::snprintf(message, sizeof message, "Playback format mismatch: requested Float32 stereo 48000 Hz; endpoint mix tag=%u, channels=%u, rate=%lu, bits=%u, status=0x%08lx",
-            mix->wFormatTag, mix->nChannels, mix->nSamplesPerSec, mix->wBitsPerSample, static_cast<unsigned long>(supported));
-        CoTaskMemFree(mix); throw std::runtime_error(message);
-    }
     UINT32 defaultPeriod, fundamental, minimum, maximum;
     audioCheck(client->GetSharedModeEnginePeriod(&wave.Format, &defaultPeriod, &fundamental, &minimum, &maximum), "Query native audio periods");
     enginePeriod = minimum;
-    audioCheck(client->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    audioCheck(client->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
         minimum, &wave.Format, nullptr), "Initialize event-driven playback");
     ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready.get()) throw std::runtime_error("Create audio playback event failed");
