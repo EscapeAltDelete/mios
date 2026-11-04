@@ -329,9 +329,6 @@ void App::stream(Preferences prefs) {
                 video.measure = diagnostics;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; ssh.write(&request, sizeof request);
-                    for (unsigned i = 0; i < 5; ++i) {
-                        uint64_t clockRequest[] = {MIOS_CONSUMER_CLOCK, clockNS()}; ssh.write(clockRequest, sizeof clockRequest);
-                    }
                 }
                 controller = std::thread([&, this] {
                     try {
@@ -443,7 +440,7 @@ void App::stream(Preferences prefs) {
                     pending[received % 2] = frame;
                     TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
-                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"));
+                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
                     ++received;
                     video.submit(frame);
                     TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),

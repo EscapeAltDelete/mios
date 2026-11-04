@@ -107,7 +107,7 @@ static DWORD WINAPI runViewer(void *argument) {
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
         std::vector<std::string> hashes;
-        uint64_t received = 0, decoded = 0, presentations = 0, inputViews = 0, outputViews = 0;
+        uint64_t received = 0, decoded = 0, presentations = 0, inputViews = 0, outputViews = 0, packetAllocations = 0, packetReuses = 0;
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
         {
@@ -159,10 +159,11 @@ static DWORD WINAPI runViewer(void *argument) {
             }
             presentations = video.presentationCalls;
             inputViews = video.inputViewCreations; outputViews = video.outputViewCreations;
+            packetAllocations = video.packetAllocations; packetReuses = video.packetReuses;
         }
         FILE *report = nullptr;
         if (_wfopen_s(&report, viewer.report, L"wb") || !report) throw std::runtime_error("Create hardware decoder report failed");
-        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"input_views_created\":%llu,\"output_views_created\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations), static_cast<unsigned long long>(inputViews), static_cast<unsigned long long>(outputViews));
+        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"input_views_created\":%llu,\"output_views_created\":%llu,\"packet_allocations\":%llu,\"packet_reuses\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations), static_cast<unsigned long long>(inputViews), static_cast<unsigned long long>(outputViews), static_cast<unsigned long long>(packetAllocations), static_cast<unsigned long long>(packetReuses));
         for (size_t i = 0; i < decode.size(); ++i) std::fprintf(report, "%s{\"submit_ns\":%llu,\"receive_and_present_ns\":%llu}", i ? "," : "", static_cast<unsigned long long>(decode[i]), static_cast<unsigned long long>(present[i]));
         std::fprintf(report, "],\"visible_nv12_sha256\":[");
         for (size_t i = 0; i < hashes.size(); ++i) std::fprintf(report, "%s\"%s\"", i ? "," : "", hashes[i].c_str());
@@ -198,6 +199,24 @@ int wmain(int argc, wchar_t **argv) {
                 if (!supported) throw std::runtime_error("Required hardware decoder missing");
             }
             std::puts("Pinned LGPL H.264/HEVC D3D11VA dependency passed");
+            std::unique_ptr<AVPacket, FreePacket> packet{av_packet_alloc()};
+            if (!packet) throw std::bad_alloc();
+            if (prepareCompressedPacket(packet.get(), 1024)) throw std::runtime_error("An empty packet was reused");
+            AVBuffer *original = packet->buf->buffer;
+            std::memset(packet->data, 0x5a, 1024); packet->flags = AV_PKT_FLAG_KEY;
+            if (!prepareCompressedPacket(packet.get(), 64) || packet->buf->buffer != original || packet->size != 64 || packet->flags)
+                throw std::runtime_error("Writable compressed storage was not reused or reset");
+            for (unsigned i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; ++i)
+                if (packet->data[64 + i]) throw std::runtime_error("Reused packet padding contains old payload bytes");
+            std::unique_ptr<AVBufferRef, FreeBuffer> retained{av_buffer_ref(packet->buf)};
+            if (!retained) throw std::bad_alloc();
+            if (prepareCompressedPacket(packet.get(), 128) || packet->buf->buffer == retained->buffer)
+                throw std::runtime_error("Decoder-owned compressed storage was overwritten");
+            for (unsigned i = 0; i < 64; ++i)
+                if (retained->data[i] != 0x5a) throw std::runtime_error("Retained decoder input was modified");
+            if (prepareCompressedPacket(packet.get(), 8192) || packet->buf->size < 8192 + AV_INPUT_BUFFER_PADDING_SIZE)
+                throw std::runtime_error("Compressed packet growth failed");
+            std::puts("Compressed storage reuse, padding, shared ownership and growth passed");
             MIOSWireFrame frame{};
             frame.color_primaries = frame.ycbcr_matrix = 1;
             for (uint8_t transfer : {uint8_t{1}, uint8_t{13}}) {

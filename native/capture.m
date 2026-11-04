@@ -319,7 +319,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 
 int captureSession(MIOSCaptureSettings *settings) {
     unsigned height = settings->height, fps = settings->fps, bitrate = settings->bitrate;
-    bool hevc = settings->hevc;
+    bool hevc = settings->hevc, lowLatency = !hevc;
     MIOSVideoEncoder *receiver = [MIOSVideoEncoder new];
     receiver->bitrate = bitrate;
     receiver->expectedFPS = fps;
@@ -333,6 +333,11 @@ int captureSession(MIOSCaptureSettings *settings) {
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (!requireHardware || !usingHardware) { fprintf(stderr, "Required native hardware encoder controls absent\n"); return 1; }
     NSMutableDictionary *specification = [@{(__bridge NSString *)*requireHardware:@YES} mutableCopy];
+    if (lowLatency) {
+        const CFStringRef *lowLatencyKey = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
+        if (!lowLatencyKey) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
+        specification[(__bridge NSString *)*lowLatencyKey] = @YES;
+    }
     NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(receiver->sourceFormat),
         (__bridge NSString *)kCVPixelBufferWidthKey:@1620, (__bridge NSString *)kCVPixelBufferHeightKey:@2160,
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
@@ -352,7 +357,9 @@ int captureSession(MIOSCaptureSettings *settings) {
     status = VTSessionCopyProperty(receiver->session, *usingHardware, kCFAllocatorDefault, &hardware);
     bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
     if (hardware) CFRelease(hardware);
-    if (status || !accelerated) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
+    OSStatus hardwarePropertyStatus = status;
+    if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
+    if (hardwarePropertyStatus) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", hardwarePropertyStatus);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = (CGSize){1620, 2160}; configuration.pixelFormat = receiver->sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.

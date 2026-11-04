@@ -14,6 +14,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,20 @@ struct FreeCodec { void operator()(AVCodecContext *p) const { avcodec_free_conte
 struct FreeFrame { void operator()(AVFrame *p) const { av_frame_free(&p); } };
 struct FreePacket { void operator()(AVPacket *p) const { av_packet_free(&p); } };
 struct FreeBuffer { void operator()(AVBufferRef *p) const { av_buffer_unref(&p); } };
+
+inline bool prepareCompressedPacket(AVPacket *packet, uint32_t size) {
+    size_t required = static_cast<size_t>(size) + AV_INPUT_BUFFER_PADDING_SIZE;
+    bool reused = packet->buf && av_buffer_is_writable(packet->buf) && packet->buf->size >= required;
+    if (reused) {
+        packet->size = static_cast<int>(size);
+        std::memset(packet->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    } else {
+        av_packet_unref(packet);
+        checkAV(av_new_packet(packet, static_cast<int>(size)), "Allocate compressed packet");
+    }
+    packet->flags = 0;
+    return reused;
+}
 
 inline uint64_t clockNS() {
     static const auto frequency = [] { LARGE_INTEGER value; QueryPerformanceFrequency(&value); return value.QuadPart; }();
@@ -140,7 +155,7 @@ public:
     struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; } timing;
     uint64_t presentationCalls = 0;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
-    uint64_t inputViewCreations = 0, outputViewCreations = 0;
+    uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0;
     ID3D11Texture2D *decodedTexture(UINT &slice) const {
         slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(displayed->data[1]));
         return reinterpret_cast<ID3D11Texture2D *>(displayed->data[0]);
@@ -229,15 +244,16 @@ public:
         draining = started = false;
     }
     uint8_t *input(uint32_t size) {
-        av_packet_unref(packet.get());
-        checkAV(av_new_packet(packet.get(), static_cast<int>(size)), "Allocate compressed packet");
+        [[maybe_unused]] bool reused = prepareCompressedPacket(packet.get(), size);
+#ifdef MIOS_VIDEO_DIAGNOSTICS
+        packetReuses += reused; packetAllocations += !reused;
+#endif
         return packet->data;
     }
     void submit(const MIOSWireFrame &frame) {
         packet->pts = packet->dts = frame.presentation_ns;
         if (frame.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
         checkAV(avcodec_send_packet(decoder.get(), packet.get()), "Submit compressed frame");
-        av_packet_unref(packet.get());
         started = true;
     }
     bool present(const MIOSWireFrame *expected) {
