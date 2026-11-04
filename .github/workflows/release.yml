@@ -1,0 +1,55 @@
+name: Publish tested release
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful Build mios run tested on hardware
+        required: true
+      source_commit:
+        description: Exact tested main commit
+        required: true
+      exe_sha256:
+        description: SHA-256 of the hardware-tested executable
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: publish-v0.1
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - name: Verify selected build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > "$RUNNER_TEMP/build-run.json"
+          python3 - <<'PY'
+          import json, os
+          r = json.load(open(os.environ['RUNNER_TEMP'] + '/build-run.json'))
+          assert r['conclusion'] == 'success' and r['head_branch'] == 'main'
+          assert r['head_sha'] == os.environ['SOURCE_COMMIT'] and r['path'] == '.github/workflows/build.yml'
+          assert r['repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
+          PY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-app
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+          path: release-assets
+      - name: Publish exact tested assets as EscapeAltDelete
+        env:
+          MIOS_RELEASE_TOKEN: ${{ secrets.MIOS_RELEASE_TOKEN }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          EXE_SHA256: ${{ inputs.exe_sha256 }}
+        run: python3 .github/release.py

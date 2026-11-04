@@ -1,5 +1,7 @@
 # mios
 
+Native iPad-to-Windows mirroring. [Download mios 0.1](https://github.com/EscapeAltDelete/mios/releases/tag/v0.1), the first preview release. Download only **mios.exe**; the other assets provide checksums, build provenance, licences and corresponding FFmpeg source.
+
 The capture path shares the writeback allocation with the encoder without an application frame copy. This does not intercept the existing physical scanout surface or eliminate the writeback operation. Retaining an IOSurface alone does not freeze producer pixels. Three producer buffers, two consumer credits, native encoder synchronization and GPU completion acknowledgements govern reuse. Capture skips new arrivals before encoding when credits are exhausted, preserving encoded dependencies.
 
 Source colour metadata accompanies every frame for explicit validation against decoded colour tags. The supported capture format is video-range NV12 with BT.709 primaries/matrix and sRGB or BT.709 transfer. Capture rejects unsupported metadata or transfer changes within a stream; Windows validates the description before GPU conversion. This is an SDR path, without HDR tone mapping.
@@ -8,9 +10,9 @@ Source colour metadata accompanies every frame for explicit validation against d
 
 The production build downloads hash-pinned FFmpeg and NASM sources/tools using the checked-in build scripts and specified platform toolchains. FFmpeg is dynamically linked under LGPL-2.1-or-later; see [third-party notices](THIRD-PARTY-NOTICES.txt). Research, device configuration, credentials, captures, benchmarks and reports belong exclusively under `~/Downloads/mios` on the development host and are not build dependencies.
 
-## Development application
+## Installation and use
 
-Launch the single portable `mios.exe`. It embeds both decoder DLLs, the matching iPad runtime and licences. No application installer or separate DLL download is required. The portable bootstrap is undergoing acceptance alongside the decoder replacement. The Microsoft Store HEVC extension is not required.
+Launch the single portable `mios.exe`. It embeds both decoder DLLs, the matching iPad runtime and licences. No application installer or separate DLL download is required. The Microsoft Store HEVC extension is not required.
 
 At startup, SHA-256 checks validate the embedded components and cached libraries. Libraries are extracted once into a private, content-versioned directory under `~/Downloads/mios/application`, then loaded by absolute path with system-only dependency lookup. Verified files remain locked against modification for their entire loaded lifetime. A private extraction lock coordinates simultaneous starts; unused versions are removed only when no process leases them. Damaged bundled files are replaced safely. Dependency preparation never runs during streaming.
 
@@ -24,7 +26,7 @@ Stream controls become available after capability discovery and Windows decoder 
 
 The capture service waits for the initial mode request before creating its encoder or starting display capture. The first control message must be a complete `MIOS_CONSUMER_MODE` request within the connection's 15-second liveness deadline.
 
-**F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. Protected-content behavior, broader USB/LAN lifecycle, repeated HEVC decoder cleanup and mixed-DPI/theme behavior still require acceptance testing. Every individual hardware test is capped at 20 seconds, including cleanup. Short independent tests do not establish long-term memory stability or endurance.
+**F11** toggles fullscreen; **Escape** leaves fullscreen. Display rotation is relative to the source orientation. Fit preserves aspect ratio; Fill deliberately stretches the image. The four measured source transforms are 0, 3, 4 and 7; other transforms fail explicitly. Output dimensions swap between portrait and landscape. USB/LAN reconnect, transport failure recovery, repeated HEVC decoder reconfiguration and all advertised codec/resolution/FPS/bitrate combinations have passed targeted hardware tests. Protected-content behavior, mixed-DPI/theme coverage and behavior after restarting Windows remain unverified. Every individual hardware test is capped at 20 seconds, including cleanup. Short independent tests do not establish long-term memory stability or endurance.
 
 ## Source and validation
 

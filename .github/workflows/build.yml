@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   native:
     runs-on: macos-15
@@ -51,25 +52,28 @@ jobs:
             ~/Downloads/mios/build/capture.entitlements
             ~/Downloads/mios/build/version.txt
             ~/Downloads/mios/build/mios-ipad.zip
+          compression-level: 1
           retention-days: 1
           if-no-files-found: error
   windows:
-    needs: native
     runs-on: windows-2025-vs2026
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ipad-runtime
-          path: native-runtime
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: ffmpeg-cache
         with:
           path: ~/Downloads/mios/ffmpeg
-          key: ffmpeg-9.0.2-msvc14.44-sdk26100-nasm3.01-${{ hashFiles('windows/ffmpeg.*') }}
+          key: ffmpeg-9.0.2-msvc14.44-sdk26100-nasm3.01-${{ hashFiles('windows/ffmpeg.*') }}-runtime-only
+          restore-keys: |
+            ffmpeg-9.0.2-msvc14.44-sdk26100-nasm3.01-${{ hashFiles('windows/ffmpeg.*') }}
       - name: Build pinned hardware decoder dependency
         id: ffmpeg
         shell: pwsh
@@ -79,11 +83,63 @@ jobs:
           & ./windows/ffmpeg.ps1 -VisualStudio $env:MIOS_VS
           "MIOS_VS=$env:MIOS_VS" >> $env:GITHUB_ENV
           "MIOS_FFMPEG=$env:MIOS_FFMPEG" >> $env:GITHUB_ENV
+      - name: Retain only reusable decoder dependencies
+        shell: pwsh
+        run: |
+          $root = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'Downloads/mios/ffmpeg'))
+          Get-ChildItem -LiteralPath $root -Force | Where-Object Name -NotIn 'install', 'ffmpeg-9.0.2.tar.xz' | ForEach-Object {
+            if ([IO.Path]::GetDirectoryName($_.FullName) -ne $root) { throw 'Unexpected cache path' }
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force
+          }
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         with:
           path: ~/Downloads/mios/ffmpeg
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - name: Initialize compiler environment once
+        shell: pwsh
+        run: |
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 >nul && set' | ForEach-Object {
+            if ($_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=(.*)$') { "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV }
+          }
+          if ($LASTEXITCODE) { throw 'Compiler environment initialization failed' }
+          $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+          New-Item -ItemType Directory -Force $build | Out-Null
+          "MIOS_BUILD=$build" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: objects
+        with:
+          path: ~/Downloads/mios/build/*.obj
+          key: windows-msvc14.44-sdk26100-objects-${{ hashFiles('windows/*.h', 'windows/*.cpp', 'windows/compile.cmd', 'windows/ffmpeg.*', 'common/**', 'tests/*.cpp') }}
+      - name: Compile independent Windows sources in parallel
+        if: steps.objects.outputs.cache-hit != 'true'
+        shell: cmd
+        run: windows\compile.cmd
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.objects.outputs.cache-hit != 'true'
+        with:
+          path: ~/Downloads/mios/build/*.obj
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Await matching native artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $deadline = [DateTime]::UtcNow.AddMinutes(4)
+          do {
+            $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts" | ConvertFrom-Json
+            if ($LASTEXITCODE) { throw 'Native artifact lookup failed' }
+            if ($artifacts.artifacts.name -contains 'ipad-runtime') { break }
+            $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs" | ConvertFrom-Json
+            if ($LASTEXITCODE) { throw 'Native job lookup failed' }
+            if ($jobs.jobs | Where-Object { $_.name -eq 'native' -and $_.status -eq 'completed' -and $_.conclusion -ne 'success' }) { throw 'Native build failed' }
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'Native build artifact unavailable' }
+            Start-Sleep -Seconds 2
+          } while ($true)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ipad-runtime
+          path: native-runtime
       - name: Build Windows application and decoder acceptance test
         shell: pwsh
         run: |
@@ -119,7 +175,7 @@ jobs:
           1 VERSIONINFO
           FILEVERSION 0,1,0,0
           PRODUCTVERSION 0,1,0,0
-          FILEFLAGS 0x2L
+          FILEFLAGS 0x0L
           FILEOS 0x40004L
           FILETYPE 0x1L
           BEGIN
@@ -129,9 +185,9 @@ jobs:
               BEGIN
                 VALUE "CompanyName", "escapealtdelete"
                 VALUE "FileDescription", "mios native iPad mirroring"
-                VALUE "FileVersion", "0.1 development"
+                VALUE "FileVersion", "0.1"
                 VALUE "ProductName", "mios"
-                VALUE "ProductVersion", "0.1 development"
+                VALUE "ProductVersion", "0.1"
                 VALUE "OriginalFilename", "mios.exe"
               END
             END
@@ -141,11 +197,11 @@ jobs:
             END
           END
           "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
-          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 /I"%MIOS_BUILD%" windows\runtime.cpp windows\mios.cpp windows\transport.cpp windows\usb.cpp "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:avutil-61.dll /DELAYLOAD:avcodec-63.dll /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib bcrypt.lib delayimp.lib'
+          & cmd.exe /d /c 'rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 /I"%MIOS_BUILD%" windows\runtime.cpp "%MIOS_BUILD%\mios.obj" "%MIOS_BUILD%\transport.obj" "%MIOS_BUILD%\usb.obj" "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:avutil-61.dll /DELAYLOAD:avcodec-63.dll /MANIFEST:EMBED /MANIFESTINPUT:windows\mios.manifest d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib bcrypt.lib delayimp.lib'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 tests\decoder.cpp /Fo"%MIOS_BUILD%\decoder.obj" /Fe"%MIOS_BUILD%\mios-decoder-test.exe" /link d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib'
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-decoder-test.exe" "$env:MIOS_BUILD\decoder.obj" d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX tests\transport_acceptance.cpp "%MIOS_BUILD%\transport.obj" "%MIOS_BUILD%\usb.obj" /Fo"%MIOS_BUILD%\transport_acceptance.obj" /Fe"%MIOS_BUILD%\mios-transport-test.exe" /link ole32.lib shlwapi.lib xmllite.lib ws2_32.lib d3d11.lib'
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\transport_acceptance.obj" "$env:MIOS_BUILD\transport.obj" "$env:MIOS_BUILD\usb.obj" ole32.lib shlwapi.lib xmllite.lib ws2_32.lib d3d11.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item (Join-Path $env:MIOS_FFMPEG 'bin/avcodec-63.dll'), (Join-Path $env:MIOS_FFMPEG 'bin/avutil-61.dll') -Destination $env:MIOS_BUILD
       - name: Test colour and mode contracts without a GPU
@@ -178,25 +234,27 @@ jobs:
           if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA) { throw 'Application and embedded capture versions do not match the built commit' }
           $information = (Get-Item $exe).VersionInfo
           if ($information.ProductName -ne 'mios' -or $information.CompanyName -ne 'escapealtdelete') { throw 'Application identity resources are incorrect' }
+      - uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d
+        id: provenance
+        with:
+          subject-path: ~/Downloads/mios/build/mios.exe
+          show-summary: false
       - name: Package production binaries and checksums
         shell: pwsh
+        env:
+          BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
         run: |
           $buildPath = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+          Copy-Item -LiteralPath $env:BUNDLE_PATH -Destination (Join-Path $buildPath 'mios.exe.sigstore.json')
           Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.txt -Destination $buildPath
           Copy-Item licenses -Destination $buildPath -Recurse
           Copy-Item (Join-Path $env:USERPROFILE 'Downloads/mios/ffmpeg/ffmpeg-9.0.2.tar.xz') -Destination $buildPath
           Copy-Item native-runtime/mios-ipad.zip -Destination $buildPath
-          $packageNames = @('mios.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'licenses')
-          Compress-Archive -Path @($packageNames | ForEach-Object { Join-Path $buildPath $_ }) -DestinationPath (Join-Path $buildPath 'mios-windows.zip')
-          $names = @('mios.exe', 'avcodec-63.dll', 'avutil-61.dll', 'mios-windows.zip', 'mios-ipad.zip', 'ffmpeg-9.0.2.tar.xz')
-          $checksums = foreach ($name in $names) { (Get-FileHash (Join-Path $buildPath $name) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $name }
-          $checksums | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $buildPath 'mios-windows.zip'))
-          try {
-            $actual = @($archive.Entries | Where-Object Name | ForEach-Object FullName | Sort-Object)
-            if (Compare-Object -ReferenceObject @('LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt', 'licenses/FFmpeg-LGPL-2.1.txt', 'mios.exe') -DifferenceObject $actual) { throw 'Windows package includes unexpected files' }
-          } finally { $archive.Dispose() }
+          Compress-Archive -Path (Join-Path $buildPath 'LICENSE'), (Join-Path $buildPath 'THIRD-PARTY-NOTICES.txt'), (Join-Path $buildPath 'licenses'), windows/ffmpeg.ps1, windows/ffmpeg.sh -DestinationPath (Join-Path $buildPath 'mios-licenses.zip') -CompressionLevel Fastest
+          $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-FileHash native-runtime/mios-capture -Algorithm SHA256).Hash.ToLowerInvariant(); exe_sha256 = (Get-FileHash (Join-Path $buildPath 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $provenance | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $buildPath 'build-provenance.json')
+          $names = @('mios.exe', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz', 'build-provenance.json', 'mios.exe.sigstore.json')
+          $names | ForEach-Object { (Get-FileHash (Join-Path $buildPath $_) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_ } | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-app
@@ -207,9 +265,12 @@ jobs:
             ~/Downloads/mios/build/mios.exe
             ~/Downloads/mios/build/mios-decoder-test.exe
             ~/Downloads/mios/build/mios-transport-test.exe
-            ~/Downloads/mios/build/mios-windows.zip
+            ~/Downloads/mios/build/mios-licenses.zip
+            ~/Downloads/mios/build/build-provenance.json
+            ~/Downloads/mios/build/mios.exe.sigstore.json
             ~/Downloads/mios/build/mios-ipad.zip
             ~/Downloads/mios/build/SHA256SUMS.txt
+          compression-level: 1
           retention-days: 1
           if-no-files-found: error
 

@@ -1,0 +1,9 @@
+# mios 0.1
+
+First preview release of native iPad-to-Windows mirroring. Download **mios.exe** and launch it; the matching iPad runtime, FFmpeg hardware decoder libraries and licences are embedded. No separate application DLL downloads or installer are required.
+
+Supports authenticated USB/LAN streaming, hardware H.264/HEVC encoding and decoding, capability-driven native/1080/720 streaming modes, 30/60 fps, 10/20/40 Mbps, live settings changes, automatic orientation, fit/fill, fullscreen and reconnection. See the [installation instructions](https://github.com/EscapeAltDelete/mios#installation-and-use) for supported hardware, bootstrap, Windows, SSH enrollment and Apple USB service prerequisites. SSH keys and trusted host verification remain required.
+
+Targeted real-hardware tests cover advertised modes, decoder pixel comparisons, repeated HEVC reconfiguration, orientation, connection recovery and standalone executable startup. Every individual test is capped below 20 seconds; these results do not establish endurance or long-term stability. Windows-reboot, protected-content and broad mixed-DPI coverage remain unverified. This is SDR lossy 4:2:0 video, not lossless screenshots or HDR. Native writeback shares IOSurfaces with the encoder; it does not directly intercept an existing physical scanout surface. SSH/TCP remains the verified transport; alternative transport research is ongoing. No claim of globally optimal transport or measured panel-visible latency is made.
+
+SHA256SUMS.txt identifies the exact release assets. The signed Sigstore bundle and build-provenance.json identify the GitHub build. FFmpeg source and licensing materials are optional compliance downloads, not runtime dependencies. Compatible LGPL libraries can be replaced using the documented --install-decoder command.
