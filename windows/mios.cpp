@@ -301,7 +301,7 @@ void App::stream(Preferences prefs) {
                             if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
                             if (stopped) { SetEvent(cancel.get()); return; }
                             if (disconnect.load()) {
-                                uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true;
+                                uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true; nextHeartbeat = GetTickCount64() + 5000;
                                 continue;
                             }
                             std::optional<MIOSWireMode> pending;

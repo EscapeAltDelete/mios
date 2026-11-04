@@ -145,7 +145,7 @@ SSH::SSH(const Connection &connection, const std::wstring &command, HANDLE cance
                 }
             }
             if (!lineBuffer.empty()) lineReceived(lineBuffer);
-        } catch (const std::exception &e) { if (WaitForSingleObject(errorStop.get(), 0) != WAIT_OBJECT_0) lineReceived(e.what()); }
+        } catch (const std::exception &e) { if (WaitForSingleObject(errorStop.get(), 0) != WAIT_OBJECT_0) { lineReceived(e.what()); SetEvent(stop); } }
     });
 }
 
