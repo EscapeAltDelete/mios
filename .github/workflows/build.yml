@@ -61,8 +61,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -234,18 +232,10 @@ jobs:
           if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA) { throw 'Application and embedded capture versions do not match the built commit' }
           $information = (Get-Item $exe).VersionInfo
           if ($information.ProductName -ne 'mios' -or $information.CompanyName -ne 'escapealtdelete') { throw 'Application identity resources are incorrect' }
-      - uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d
-        id: provenance
-        with:
-          subject-path: ~/Downloads/mios/build/mios.exe
-          show-summary: false
       - name: Package production binaries and checksums
         shell: pwsh
-        env:
-          BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
         run: |
           $buildPath = Join-Path $env:USERPROFILE 'Downloads/mios/build'
-          Copy-Item -LiteralPath $env:BUNDLE_PATH -Destination (Join-Path $buildPath 'mios.exe.sigstore.json')
           Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.txt -Destination $buildPath
           Copy-Item licenses -Destination $buildPath -Recurse
           Copy-Item (Join-Path $env:USERPROFILE 'Downloads/mios/ffmpeg/ffmpeg-9.0.2.tar.xz') -Destination $buildPath
@@ -253,7 +243,7 @@ jobs:
           Compress-Archive -Path (Join-Path $buildPath 'LICENSE'), (Join-Path $buildPath 'THIRD-PARTY-NOTICES.txt'), (Join-Path $buildPath 'licenses'), windows/ffmpeg.ps1, windows/ffmpeg.sh -DestinationPath (Join-Path $buildPath 'mios-licenses.zip') -CompressionLevel Fastest
           $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-FileHash native-runtime/mios-capture -Algorithm SHA256).Hash.ToLowerInvariant(); exe_sha256 = (Get-FileHash (Join-Path $buildPath 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant() }
           $provenance | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $buildPath 'build-provenance.json')
-          $names = @('mios.exe', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz', 'build-provenance.json', 'mios.exe.sigstore.json')
+          $names = @('mios.exe', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz', 'build-provenance.json')
           $names | ForEach-Object { (Get-FileHash (Join-Path $buildPath $_) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_ } | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -267,7 +257,6 @@ jobs:
             ~/Downloads/mios/build/mios-transport-test.exe
             ~/Downloads/mios/build/mios-licenses.zip
             ~/Downloads/mios/build/build-provenance.json
-            ~/Downloads/mios/build/mios.exe.sigstore.json
             ~/Downloads/mios/build/mios-ipad.zip
             ~/Downloads/mios/build/SHA256SUMS.txt
           compression-level: 1
