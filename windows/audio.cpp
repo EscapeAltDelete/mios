@@ -1,5 +1,8 @@
 #include "audio.h"
 #include <functiondiscoverykeys_devpkey.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -44,16 +47,26 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     audioCheck(device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(client.GetAddressOf())), "Activate native audio playback");
     AudioClientProperties properties{}; properties.cbSize = sizeof properties; properties.eCategory = AudioCategory_Media;
     audioCheck(client->SetClientProperties(&properties), "Set audio playback category");
-    WAVEFORMATEX wave{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0};
+    WAVEFORMATEXTENSIBLE wave{};
+    wave.Format = {WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 8, 8, 32, 22};
+    wave.Samples.wValidBitsPerSample = 32;
+    wave.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    wave.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     WAVEFORMATEX *closest = nullptr;
-    HRESULT supported = client->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &wave, &closest);
+    HRESULT supported = client->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &wave.Format, &closest);
     CoTaskMemFree(closest);
-    if (supported != S_OK) throw std::runtime_error("The selected playback device does not accept 48 kHz stereo Float32 audio");
+    if (supported != S_OK) {
+        WAVEFORMATEX *mix = nullptr;
+        audioCheck(client->GetMixFormat(&mix), "Read playback device mix format");
+        char message[256]; std::snprintf(message, sizeof message, "Playback format mismatch: requested Float32 stereo 48000 Hz; endpoint mix tag=%u, channels=%u, rate=%lu, bits=%u, status=0x%08lx",
+            mix->wFormatTag, mix->nChannels, mix->nSamplesPerSec, mix->wBitsPerSample, static_cast<unsigned long>(supported));
+        CoTaskMemFree(mix); throw std::runtime_error(message);
+    }
     UINT32 defaultPeriod, fundamental, minimum, maximum;
-    audioCheck(client->GetSharedModeEnginePeriod(&wave, &defaultPeriod, &fundamental, &minimum, &maximum), "Query native audio periods");
+    audioCheck(client->GetSharedModeEnginePeriod(&wave.Format, &defaultPeriod, &fundamental, &minimum, &maximum), "Query native audio periods");
     enginePeriod = minimum;
-    audioCheck(client->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-        minimum, &wave, nullptr), "Initialize event-driven playback");
+    audioCheck(client->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        minimum, &wave.Format, nullptr), "Initialize event-driven playback");
     ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready.get()) throw std::runtime_error("Create audio playback event failed");
     audioCheck(client->SetEventHandle(ready.get()), "Set audio playback event");
