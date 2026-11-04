@@ -3,6 +3,34 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <audiopolicy.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+
+using Microsoft::WRL::ComPtr;
+
+static void check(HRESULT status, const char *operation) {
+    if (FAILED(status)) {
+        char message[256]; std::snprintf(message, sizeof message, "%s: HRESULT 0x%08lx", operation, static_cast<unsigned long>(status));
+        throw std::runtime_error(message);
+    }
+}
+
+static void verifyVolume(IMMDevice *device, AudioOutput &output) {
+    ComPtr<IAudioSessionManager> manager; ComPtr<ISimpleAudioVolume> volume;
+    check(device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(manager.GetAddressOf())), "Open test audio session");
+    check(manager->GetSimpleAudioVolume(nullptr, 0, &volume), "Read mios session volume");
+    output.setVolume(.37f, true);
+    float gain = 0; BOOL muted = FALSE;
+    check(volume->GetMasterVolume(&gain), "Read back stream gain"); check(volume->GetMute(&muted), "Read back stream mute");
+    if (std::abs(gain - .37f) > .0001f || !muted) throw std::runtime_error("Native stream volume/mute readback differs");
+    output.setVolume(1, false);
+}
 
 int wmain(int argc, wchar_t **argv) {
     bool apartment = false;
@@ -24,7 +52,8 @@ int wmain(int argc, wchar_t **argv) {
             }
             puts("Audio format contracts passed"); return 0;
         }
-        if (argc != 3) throw std::runtime_error("Usage: mios-audio-test stream-file report-json");
+        bool loopback = argc == 4 && std::wstring(argv[3]) == L"--loopback";
+        if (argc != 3 && !loopback) throw std::runtime_error("Usage: mios-audio-test stream-file report-json [--loopback]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
@@ -36,25 +65,105 @@ int wmain(int argc, wchar_t **argv) {
             };
             MIOSWireAudioFormat format{}; read(&format, sizeof format);
             AudioOutput output(format, L""); output.setVolume(1, false);
+            ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
+            Handle captured;
+            unsigned captureRate = 0, captureDiscontinuities = 0;
+            uint64_t capturePackets = 0;
+            REFERENCE_TIME capturePeriod = 0;
+            std::vector<float> recording;
+            if (loopback) {
+                ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
+                check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open loopback endpoint");
+                check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device), "Read loopback render endpoint");
+                verifyVolume(device.Get(), output);
+                check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(capture.GetAddressOf())), "Activate loopback capture");
+                WAVEFORMATEX *mix = nullptr; check(capture->GetMixFormat(&mix), "Read loopback mix format");
+                bool floating = mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                    reinterpret_cast<WAVEFORMATEXTENSIBLE *>(mix)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+                bool supported = floating && mix->nChannels == 2 && mix->wBitsPerSample == 32 && mix->nBlockAlign == 8;
+                captureRate = mix->nSamplesPerSec;
+                HRESULT status = supported ? capture->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    0, 0, mix, nullptr) : AUDCLNT_E_UNSUPPORTED_FORMAT;
+                CoTaskMemFree(mix); check(status, "Initialize float stereo loopback");
+                check(capture->GetDevicePeriod(&capturePeriod, nullptr), "Read loopback engine period");
+                captured.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+                if (!captured.get()) throw std::runtime_error("Create loopback event failed");
+                check(capture->SetEventHandle(captured.get()), "Set loopback event");
+                check(capture->GetService(IID_PPV_ARGS(&samples)), "Open loopback buffers");
+                recording.reserve(static_cast<size_t>(captureRate) * 4);
+                check(capture->Start(), "Start loopback capture");
+            }
+            auto record = [&] {
+                if (!loopback) return;
+                UINT32 count = 0; check(samples->GetNextPacketSize(&count), "Read loopback packet size");
+                while (count) {
+                    BYTE *data = nullptr; DWORD flags = 0;
+                    check(samples->GetBuffer(&data, &count, &flags, nullptr, nullptr), "Acquire loopback samples");
+                    bool tooLong = recording.size() + static_cast<size_t>(count) * 2 > static_cast<size_t>(captureRate) * 4;
+                    if (!tooLong) {
+                        size_t offset = recording.size(); recording.resize(offset + static_cast<size_t>(count) * 2);
+                        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) std::memcpy(recording.data() + offset, data, static_cast<size_t>(count) * 8);
+                    }
+                    if (capturePackets++ && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) ++captureDiscontinuities;
+                    check(samples->ReleaseBuffer(count), "Release loopback samples");
+                    if (tooLong) throw std::runtime_error("Loopback fixture exceeds its bounded two-second capacity");
+                    check(samples->GetNextPacketSize(&count), "Read next loopback packet size");
+                }
+            };
+            auto wait = [&] {
+                HANDLE events[] = {output.event(), captured.get()};
+                DWORD signaled = WaitForMultipleObjects(loopback ? 2 : 1, events, FALSE, 2000);
+                if (signaled == WAIT_OBJECT_0) output.pump(false);
+                else if (loopback && signaled == WAIT_OBJECT_0 + 1) record();
+                else throw std::runtime_error("Audio endpoint stopped signaling");
+            };
             uint64_t blocks = 0;
             while (source.peek() != EOF) {
                 MIOSWireAudioBlock block{}; read(&block, sizeof block);
                 if (block.bytes > format.frames_per_block * 8 || !block.bytes || block.bytes % 8) throw std::runtime_error("Invalid audio payload length");
                 while (!output.available()) {
-                    if (WaitForSingleObject(output.event(), 2000) != WAIT_OBJECT_0) throw std::runtime_error("Audio output stopped signaling");
-                    output.pump();
+                    wait();
                 }
-                read(output.buffer(), block.bytes); output.submit(block); ++blocks;
+                read(output.buffer(), block.bytes); output.submit(block); ++blocks; record();
             }
-            while (!output.drained()) {
-                if (WaitForSingleObject(output.event(), 2000) != WAIT_OBJECT_0) throw std::runtime_error("Audio output did not drain");
+            while (!output.drained()) wait();
+            if (loopback) {
+                uint64_t end = GetTickCount64() + static_cast<uint64_t>((capturePeriod * 2 + 9999) / 10000);
+                do {
+                    if (WaitForSingleObject(captured.get(), 1000) != WAIT_OBJECT_0) throw std::runtime_error("Loopback tail did not arrive");
+                    record();
+                } while (GetTickCount64() < end);
+                check(capture->Stop(), "Stop loopback capture"); record();
             }
             output.stop();
+            std::array<double, 4> tones{};
+            if (loopback) {
+                size_t frames = recording.size() / 2, window = captureRate / 20, best = 0;
+                if (frames < window || captureDiscontinuities) throw std::runtime_error("Loopback capture is incomplete or discontinuous");
+                double energy = 0, maximum = -1;
+                for (size_t i = 0; i < frames; ++i) {
+                    energy += recording[i * 2] * recording[i * 2] + recording[i * 2 + 1] * recording[i * 2 + 1];
+                    if (i >= window) energy -= recording[(i - window) * 2] * recording[(i - window) * 2] + recording[(i - window) * 2 + 1] * recording[(i - window) * 2 + 1];
+                    if (i + 1 >= window && energy > maximum) { maximum = energy; best = i + 1 - window; }
+                }
+                for (unsigned channel = 0; channel < 2; ++channel) for (unsigned tone = 0; tone < 2; ++tone) {
+                    double sine = 0, cosine = 0, step = 2 * 3.14159265358979323846 * (tone ? 660 : 440) / captureRate;
+                    for (size_t i = 0; i < window; ++i) {
+                        double value = recording[(best + i) * 2 + channel];
+                        sine += value * std::sin(step * static_cast<double>(i)); cosine += value * std::cos(step * static_cast<double>(i));
+                    }
+                    tones[channel * 2 + tone] = 2 * std::hypot(sine, cosine) / static_cast<double>(window);
+                }
+            }
             std::ofstream report(argv[2]);
             report << "{\"blocks\":" << blocks << ",\"submitted_frames\":" << output.submittedFrames
                 << ",\"discontinuities\":" << output.discontinuities << ",\"empty_buffer_observations\":" << output.emptyBufferObservations
                 << ",\"device_default_period_frames\":" << output.defaultPeriodFrames << ",\"buffer_capacity_frames\":" << output.bufferFrames
-                << ",\"reported_stream_latency_100ns\":" << output.streamLatency << "}";
+                << ",\"reported_stream_latency_100ns\":" << output.streamLatency;
+            if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << captureRate
+                << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
+                << ",\"loopback_tone_amplitudes_left440_left660_right440_right660\":[" << tones[0] << ',' << tones[1] << ',' << tones[2] << ',' << tones[3] << ']';
+            report << "}";
             if (!report) throw std::runtime_error("Write audio report failed");
         }
         CoUninitialize(); return 0;

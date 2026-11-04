@@ -497,7 +497,7 @@ void App::audioStream(Preferences prefs) {
         ssh.setTimeout(15000);
         MIOSWireAudioFormat format{}; ssh.read(&format, sizeof format);
         AudioOutput output(format, prefs.audioDevice); output.setVolume(prefs.volume / 100.f, prefs.mute);
-        bool stopping = false;
+        bool stopping = false, announced = false;
         auto commandAudio = [&] {
             if (audioStopRequested.load()) {
                 if (!stopping) { ssh.finishInput(); ssh.setTimeout(5000); stopping = true; output.stop(); }
@@ -510,7 +510,6 @@ void App::audioStream(Preferences prefs) {
         ssh.setActivity(audioCommand.get(), commandAudio);
         ssh.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
         audioActive = true; commandAudio();
-        if (!stopping) post(L"Audio on - stereo 48 kHz PCM", AudioStatusMessage);
         for (;;) {
             if (audioStopRequested.load()) commandAudio();
             MIOSWireAudioBlock block{};
@@ -541,6 +540,9 @@ void App::audioStream(Preferences prefs) {
             ssh.read(output.buffer(), block.bytes);
             if (!stopping) {
                 output.submit(block);
+                if (!announced && output.submittedFrames) {
+                    post(L"Audio on - stereo 48 kHz PCM", AudioStatusMessage); announced = true;
+                }
             }
         }
         ssh.setActivity(nullptr, {}); ssh.setCompletion(nullptr, {}); output.stop();
