@@ -1,6 +1,7 @@
 #include "usb.h"
 #include "video.h"
 #include "runtime.h"
+#include "audio.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -21,9 +22,11 @@ using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
 constexpr UINT AboutCommand = 0x1ff0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
+constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton };
 enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton, KeyBrowse, TrustBrowse };
+enum { AudioField = 214, VolumeField, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
 
 struct Mode {
     uint32_t codec;
@@ -38,6 +41,9 @@ struct Preferences {
     Mode mode{0x61766331, 2160, 60, 40000000};
     unsigned rotation = 0;
     bool stretch = false;
+    bool audio = false, mute = false;
+    unsigned volume = 100;
+    std::wstring audioDevice;
 };
 
 static uint64_t clockNS() {
@@ -83,6 +89,8 @@ static Preferences load() {
     prefs.mode.bitrate = number(L"bitrate", prefs.mode.bitrate);
     prefs.rotation = number(L"rotation", 0) % 4;
     prefs.stretch = number(L"stretch", 0) != 0;
+    prefs.audio = number(L"audio", 0) != 0; prefs.mute = number(L"audio_mute", 0) != 0;
+    prefs.volume = (std::min)(100u, number(L"audio_volume", 100)); prefs.audioDevice = ini(L"audio_device");
     return prefs;
 }
 
@@ -97,6 +105,8 @@ static void save(const Preferences &prefs) {
     put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"height", std::to_wstring(prefs.mode.height));
     put(L"fps", std::to_wstring(prefs.mode.fps)); put(L"bitrate", std::to_wstring(prefs.mode.bitrate));
     put(L"rotation", std::to_wstring(prefs.rotation)); put(L"stretch", prefs.stretch ? L"1" : L"0");
+    put(L"audio", prefs.audio ? L"1" : L"0"); put(L"audio_mute", prefs.mute ? L"1" : L"0");
+    put(L"audio_volume", std::to_wstring(prefs.volume)); put(L"audio_device", prefs.audioDevice);
 }
 
 static HFONT windowFont(HWND window) {
@@ -158,18 +168,29 @@ struct App {
     std::atomic<bool> streaming{false};
     std::atomic<bool> requestResources{false};
     bool running = false;
+    Connection sessionConnection;
+    bool sessionUSB = false, audioRunning = false, audioRestart = false;
+    std::thread audioWorker;
+    Handle audioCancel, audioCommand;
+    std::atomic<bool> audioStopRequested{false}, audioActive{false};
+    std::mutex audioMutex;
+    std::optional<std::pair<unsigned, bool>> audioChange;
+    std::vector<AudioDevice> audioDevices;
+    std::wstring audioStatus = L"Audio off";
 
     ~App() {
+        if (audioCancel.get()) SetEvent(audioCancel.get());
         SetEvent(cancel.get());
+        if (audioWorker.joinable()) audioWorker.join();
         if (worker.joinable()) worker.join();
         if (IsWindow(window)) DestroyWindow(window);
         DeleteObject(font); DeleteObject(settingsFont); DeleteObject(background);
     }
 
     HWND field(int id) { return GetDlgItem(settings, id); }
-    void post(const std::wstring &text) {
+    void post(const std::wstring &text, UINT kind = StatusMessage) {
         auto message = std::make_unique<std::wstring>(text);
-        if (PostMessageW(window, StatusMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
+        if (PostMessageW(window, kind, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
     }
     void theme();
     void layout();
@@ -179,8 +200,14 @@ struct App {
     void apply();
     void connect();
     void stream(Preferences);
+    void startAudio();
+    void stopAudio(bool abort = false);
+    void audioStream(Preferences);
+    void applyAudio();
+    void listAudioDevices();
     void stop() {
         if (!running) return;
+        stopAudio(true);
         disconnect = true;
         SetEvent(streaming.load() ? command.get() : cancel.get());
         SetWindowTextW(status, L"Disconnecting…");
@@ -329,6 +356,7 @@ void App::stream(Preferences prefs) {
                     } catch (const std::exception &error) { errorLine(error.what()); SetEvent(cancel.get()); }
                 });
                 streaming = true;
+                PostMessageW(window, StreamStartedMessage, 0, 0);
                 uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, outputNS = 0, outputFrames = 0, outputBegin = 0;
                 MIOSWireFrame pending[2]{};
                 bool announceFrame = true, gpuPending = false;
@@ -427,6 +455,105 @@ void App::stream(Preferences prefs) {
     PostMessageW(window, FinishedMessage, 0, 0);
 }
 
+void App::startAudio() {
+    if (audioRunning || !preferences.audio || !streaming.load()) return;
+    if (audioWorker.joinable()) audioWorker.join();
+    audioCancel.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    audioCommand.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!audioCancel.get() || !audioCommand.get()) throw std::runtime_error("Create audio connection events failed");
+    audioStopRequested = false; audioActive = false; audioRestart = false;
+    { std::lock_guard lock(audioMutex); audioChange.reset(); }
+    Preferences prefs = preferences; prefs.connection = sessionConnection; prefs.usb = sessionUSB;
+    audioRunning = true;
+    audioWorker = std::thread([this, prefs] { audioStream(prefs); });
+}
+
+void App::stopAudio(bool abort) {
+    if (!audioRunning) return;
+    audioStopRequested = true;
+    SetEvent(audioCommand.get());
+    if (abort || !audioActive.load()) SetEvent(audioCancel.get());
+}
+
+void App::audioStream(Preferences prefs) {
+    bool apartment = false;
+    std::string lastError;
+    std::mutex errorMutex;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
+        auto errorLine = [&](const std::string &text) {
+            if (!text.empty() && !text.starts_with("MIOS_")) { std::lock_guard lock(errorMutex); lastError = text; }
+        };
+        Connection connection = prefs.connection;
+        std::unique_ptr<USB> usb;
+        post(L"Connecting audio...", AudioStatusMessage);
+        if (prefs.usb) {
+            usb = std::make_unique<USB>(audioCancel.get(), errorLine);
+            connection.hostKeyAlias = connection.host; connection.host = L"127.0.0.1"; connection.port = usb->port;
+        }
+        SSH ssh(connection, L"exec \"$HOME/Library/mios/mios-capture\" --audio", audioCancel.get(), errorLine);
+        MIOSWireAudioFormat format{}; ssh.read(&format, sizeof format);
+        AudioOutput output(format, prefs.audioDevice); output.setVolume(prefs.volume / 100.f, prefs.mute);
+        bool stopping = false;
+        auto commandAudio = [&] {
+            if (audioStopRequested.load()) {
+                if (!stopping) { ssh.finishInput(); stopping = true; output.stop(); }
+                return;
+            }
+            std::optional<std::pair<unsigned, bool>> change;
+            { std::lock_guard lock(audioMutex); change = std::exchange(audioChange, std::nullopt); }
+            if (change) output.setVolume(change->first / 100.f, change->second);
+        };
+        ssh.setActivity(audioCommand.get(), commandAudio);
+        ssh.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
+        audioActive = true; commandAudio();
+        if (!stopping) post(L"Audio on - stereo 48 kHz PCM", AudioStatusMessage);
+        for (;;) {
+            commandAudio();
+            MIOSWireAudioBlock block{};
+            if (!ssh.read(&block, sizeof block, true)) break;
+            if (block.magic != MIOS_AUDIO_BLOCK_MAGIC || !block.bytes || block.bytes > 4096 || block.bytes % 8)
+                throw std::runtime_error("Invalid system audio packet");
+            if (stopping) {
+                std::array<std::byte, 4096> discarded;
+                ssh.read(discarded.data(), block.bytes);
+                continue;
+            }
+            output.pump();
+            while (!output.available()) {
+                HANDLE waits[] = {audioCancel.get(), audioCommand.get(), output.event()};
+                DWORD signaled = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+                if (signaled == WAIT_OBJECT_0 + 1) commandAudio();
+                else if (signaled == WAIT_OBJECT_0 + 2) output.pump();
+                else throw std::runtime_error("Audio connection cancelled");
+                if (stopping) break;
+            }
+            // The playback slot remains owned until all its samples reach WASAPI.
+            if (stopping) {
+                std::array<std::byte, 4096> discarded;
+                ssh.read(discarded.data(), block.bytes);
+                continue;
+            }
+            ssh.read(output.buffer(), block.bytes);
+            if (!stopping) output.submit(block);
+        }
+        ssh.setActivity(nullptr, {}); ssh.setCompletion(nullptr, {}); output.stop();
+        if (ssh.wait()) throw std::runtime_error("The iPad audio service exited with an error");
+        if (!audioStopRequested.load()) throw std::runtime_error("The iPad ended its audio stream unexpectedly");
+    } catch (const winrt::hresult_error &error) {
+        if (!audioStopRequested.load()) post(L"Audio failed: " + std::wstring(error.message()), AudioStatusMessage);
+    } catch (const std::exception &error) {
+        if (!audioStopRequested.load()) {
+            std::lock_guard lock(errorMutex);
+            post(L"Audio failed: " + widen(lastError.empty() ? error.what() : lastError), AudioStatusMessage);
+        }
+    }
+    if (audioStopRequested.load()) post(L"Audio off", AudioStatusMessage);
+    audioActive = false;
+    if (apartment) winrt::uninit_apartment();
+    PostMessageW(window, AudioFinishedMessage, 0, 0);
+}
+
 void App::connect() {
     if (running) return;
     if (preferences.connection.host.empty() || preferences.connection.user.empty() ||
@@ -434,6 +561,8 @@ void App::connect() {
         showSettings(); SetWindowTextW(status, L"Choose the device address, account, SSH key and trusted host file in Settings."); return;
     }
     if (worker.joinable()) worker.join();
+    sessionConnection = preferences.connection; sessionUSB = preferences.usb;
+    if (audioRunning) { audioRestart = preferences.audio; stopAudio(true); }
     ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
     { std::lock_guard lock(mutex); change.reset(); }
     disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
@@ -511,6 +640,37 @@ void App::apply() {
     if (!running) SetWindowTextW(status, L"Settings saved. Ready to connect.");
     else if (connectionChanged) SetWindowTextW(status, L"Connection settings saved. Reconnect to apply them.");
     else if (streamChanged) SetWindowTextW(status, L"Applying stream settings…");
+}
+
+void App::applyAudio() {
+    bool enabled = SendMessageW(field(AudioField), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool muted = SendMessageW(field(MuteField), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    unsigned volume = static_cast<unsigned>(SendMessageW(field(VolumeField), TBM_GETPOS, 0, 0));
+    LRESULT index = SendMessageW(field(AudioDeviceField), CB_GETCURSEL, 0, 0);
+    std::wstring device;
+    if (index > 0 && static_cast<size_t>(index) <= audioDevices.size()) device = audioDevices[static_cast<size_t>(index) - 1].id;
+    else if (enabled && index == CB_ERR) throw std::runtime_error("Choose an available audio playback device");
+    bool deviceChanged = device != preferences.audioDevice;
+    preferences.audio = enabled; preferences.mute = muted; preferences.volume = volume; preferences.audioDevice = device;
+    save(preferences);
+    if (!enabled) stopAudio();
+    else if (audioRunning && deviceChanged) { audioRestart = true; stopAudio(); }
+    else if (audioRunning) {
+        { std::lock_guard lock(audioMutex); audioChange = std::make_pair(volume, muted); }
+        SetEvent(audioCommand.get());
+    } else startAudio();
+}
+
+void App::listAudioDevices() {
+    audioDevices = AudioOutput::devices();
+    SendMessageW(field(AudioDeviceField), CB_RESETCONTENT, 0, 0);
+    if (!audioDevices.empty()) addChoice(field(AudioDeviceField), L"Windows default playback device", 0);
+    for (size_t i = 0; i < audioDevices.size(); ++i) addChoice(field(AudioDeviceField), audioDevices[i].name, static_cast<LPARAM>(i + 1));
+    if (preferences.audioDevice.empty()) selectChoice(field(AudioDeviceField), 0);
+    else for (size_t i = 0; i < audioDevices.size(); ++i)
+        if (audioDevices[i].id == preferences.audioDevice) selectChoice(field(AudioDeviceField), static_cast<LPARAM>(i + 1));
+    EnableWindow(field(AudioField), !audioDevices.empty());
+    SetWindowTextW(field(AudioStatusField), audioDevices.empty() ? L"No active Windows playback device" : audioStatus.c_str());
 }
 
 void App::toggleFullscreen() {
@@ -594,7 +754,14 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
             app->layoutSettings(); return 0;
         }
         if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
+        if (message == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->idFrom == SettingsTab && reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE) {
+            if (TabCtrl_GetCurSel(app->field(SettingsTab)) == 1) app->listAudioDevices();
+            app->layoutSettings(); return 0;
+        }
+        if (message == WM_HSCROLL && reinterpret_cast<HWND>(l) == app->field(VolumeField)) { app->applyAudio(); return 0; }
         if (message == WM_COMMAND) {
+            if (LOWORD(w) == AudioField || LOWORD(w) == MuteField ||
+                (LOWORD(w) == AudioDeviceField && HIWORD(w) == CBN_SELCHANGE)) { app->applyAudio(); return 0; }
             if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) >= CodecField && LOWORD(w) <= FPSField) { app->fillModes(true); return 0; }
             if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
             if (LOWORD(w) == KeyBrowse || LOWORD(w) == TrustBrowse) {
@@ -618,14 +785,27 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
 
 void App::layoutSettings() {
     int dpi = static_cast<int>(GetDpiForWindow(settings)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
+    bool audioPage = TabCtrl_GetCurSel(field(SettingsTab)) == 1;
+    MoveWindow(field(SettingsTab), scale(12), scale(12), scale(616), scale(530), TRUE);
     for (int i = 0; i < 11; ++i) {
-        MoveWindow(GetDlgItem(settings, 400 + i), scale(20), scale(24 + 44 * i), scale(140), scale(24), TRUE);
+        ShowWindow(GetDlgItem(settings, 400 + i), audioPage ? SW_HIDE : SW_SHOW);
+        ShowWindow(field(TransportField + i), audioPage ? SW_HIDE : SW_SHOW);
+        MoveWindow(GetDlgItem(settings, 400 + i), scale(20), scale(68 + 42 * i), scale(140), scale(24), TRUE);
         bool edit = i >= 1 && i <= 4;
-        MoveWindow(field(TransportField + i), scale(166), scale(20 + 44 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
+        MoveWindow(field(TransportField + i), scale(166), scale(64 + 42 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
     }
-    MoveWindow(field(KeyBrowse), scale(546), scale(152), scale(70), scale(28), TRUE);
-    MoveWindow(field(TrustBrowse), scale(546), scale(196), scale(70), scale(28), TRUE);
-    MoveWindow(field(ApplyButton), scale(506), scale(530), scale(110), scale(32), TRUE);
+    for (int id : {KeyBrowse, TrustBrowse, ApplyButton}) ShowWindow(field(id), audioPage ? SW_HIDE : SW_SHOW);
+    for (int id : {AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413}) ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
+    MoveWindow(field(KeyBrowse), scale(546), scale(190), scale(70), scale(28), TRUE);
+    MoveWindow(field(TrustBrowse), scale(546), scale(232), scale(70), scale(28), TRUE);
+    MoveWindow(field(AudioField), scale(30), scale(72), scale(566), scale(28), TRUE);
+    MoveWindow(GetDlgItem(settings, 412), scale(30), scale(122), scale(130), scale(24), TRUE);
+    MoveWindow(field(VolumeField), scale(166), scale(116), scale(320), scale(34), TRUE);
+    MoveWindow(field(MuteField), scale(516), scale(118), scale(80), scale(28), TRUE);
+    MoveWindow(GetDlgItem(settings, 413), scale(30), scale(172), scale(130), scale(24), TRUE);
+    MoveWindow(field(AudioDeviceField), scale(166), scale(166), scale(430), scale(240), TRUE);
+    MoveWindow(field(AudioStatusField), scale(30), scale(226), scale(566), scale(100), TRUE);
+    MoveWindow(field(ApplyButton), scale(506), scale(560), scale(110), scale(32), TRUE);
 }
 
 void App::showSettings() {
@@ -635,6 +815,10 @@ void App::showSettings() {
             CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(650), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!settings) throw std::runtime_error("Create settings window failed");
         settingsFont = windowFont(settings);
+        control(settings, SettingsTab, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, settingsFont);
+        TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Connection and video");
+        TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
+        tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
         const wchar_t *labels[] = {L"Connection", L"Device address", L"SSH account", L"Private key", L"Trusted hosts", L"Codec", L"Stream resolution", L"Frame rate", L"Bitrate", L"Display rotation", L"Scaling"};
         for (int i = 0; i < 11; ++i) {
             control(settings, 400 + i, L"STATIC", labels[i], 0, settingsFont);
@@ -646,6 +830,17 @@ void App::showSettings() {
             control(settings, id, L"BUTTON", L"Browse…", WS_TABSTOP, settingsFont);
         }
         control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);
+        control(settings, AudioField, L"BUTTON", L"Play iPad system audio", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
+        control(settings, 412, L"STATIC", L"Audio volume", 0, settingsFont);
+        control(settings, VolumeField, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ, settingsFont);
+        control(settings, MuteField, L"BUTTON", L"Mute", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
+        control(settings, 413, L"STATIC", L"Playback device", 0, settingsFont);
+        control(settings, AudioDeviceField, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, settingsFont);
+        control(settings, AudioStatusField, L"STATIC", audioStatus.c_str(), SS_LEFT, settingsFont);
+        SendMessageW(field(AudioField), BM_SETCHECK, preferences.audio ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(field(MuteField), BM_SETCHECK, preferences.mute ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(field(VolumeField), TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendMessageW(field(VolumeField), TBM_SETPOS, TRUE, preferences.volume);
         addChoice(field(TransportField), L"USB", 0); addChoice(field(TransportField), L"Local network", 1);
         selectChoice(field(TransportField), preferences.usb ? 0 : 1);
         SetWindowTextW(field(HostField), preferences.connection.host.c_str()); SetWindowTextW(field(UserField), preferences.connection.user.c_str());
@@ -688,6 +883,17 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 break;
             }
             return 0;
+        case StreamStartedMessage: app->startAudio(); return 0;
+        case AudioStatusMessage: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->audioStatus = *text;
+            if (app->settings) SetWindowTextW(app->field(AudioStatusField), text->c_str());
+            return 0;
+        }
+        case AudioFinishedMessage:
+            if (app->audioWorker.joinable()) app->audioWorker.join();
+            app->audioRunning = false;
+            if (app->audioRestart && app->preferences.audio && app->streaming.load()) app->startAudio();
+            return 0;
         case WM_SIZE: if (app->videoWindow) app->layout(); return 0;
         case WM_DPICHANGED: {
             RECT *rect = reinterpret_cast<RECT *>(l);
@@ -712,6 +918,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             MessageBoxW(window, details->c_str(), L"mios performance", MB_OK); return 0;
         }
         case FinishedMessage:
+            app->stopAudio(true);
             if (app->worker.joinable()) app->worker.join();
             app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
             InvalidateRect(app->videoWindow, nullptr, TRUE);
@@ -772,7 +979,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         if (tracing != ERROR_SUCCESS) throw std::runtime_error("Register native application events failed");
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         WSADATA network; if (WSAStartup(MAKEWORD(2, 2), &network)) throw std::runtime_error("Initialize USB network I/O failed");
-        INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES};
+        INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES};
         if (!InitCommonControlsEx(&controls)) throw std::runtime_error("Initialize Windows controls failed");
         App app; app.preferences = load(); app.display.rotation = app.preferences.rotation; app.display.stretch = app.preferences.stretch;
         if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get()) throw std::runtime_error("Create application completion events failed");
