@@ -662,8 +662,12 @@ void App::applyAudio() {
     bool deviceChanged = device != preferences.audioDevice;
     preferences.audio = enabled; preferences.mute = muted; preferences.volume = volume; preferences.audioDevice = device;
     save(preferences);
-    if (!enabled) stopAudio();
-    else if (audioRunning && deviceChanged) { audioRestart = true; stopAudio(); }
+    if (!enabled) {
+        audioRestart = false;
+        if (audioRunning) stopAudio();
+        else post(L"Audio off", AudioStatusMessage);
+    }
+    else if (audioRunning && (deviceChanged || audioStopRequested.load())) { audioRestart = true; stopAudio(); }
     else if (audioRunning) {
         { std::lock_guard lock(audioMutex); audioChange = std::make_pair(volume, muted); }
         SetEvent(audioCommand.get());
