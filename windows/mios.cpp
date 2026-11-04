@@ -398,6 +398,15 @@ void App::stream(Preferences prefs) {
                     if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
                     TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
+                    if (diagnostics) {
+                        uint64_t begin = 0, end = 0, frequency = 0;
+                        auto state = video.gpuTiming(begin, end, frequency);
+                        if (state == Video::GpuTimingState::ready)
+                            TraceLoggingWrite(trace, "GpuInterval", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                                TraceLoggingUInt64(begin, "begin_ticks"), TraceLoggingUInt64(end, "end_ticks"), TraceLoggingUInt64(frequency, "frequency_hz"));
+                        else TraceLoggingWrite(trace, "GpuTimingUnavailable", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                            TraceLoggingUInt32(static_cast<unsigned>(state), "reason"));
+                    }
                     ++decoded;
                     ++outputFrames;
                     outputNS += clockNS() - outputBegin;
@@ -412,7 +421,7 @@ void App::stream(Preferences prefs) {
                         TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
-                            TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"));
+                            TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
                         gpuPending = true; outputBegin = begin;
                         ssh.setCompletionDeadline(video.completionDeadline());
                         if (video.gpuComplete()) finish();

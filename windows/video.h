@@ -87,6 +87,8 @@ class Video {
     ComPtr<ID3D11VideoContext1> videoContext;
     ComPtr<ID3D11DeviceContext4> fenceContext;
     ComPtr<ID3D11Fence> fence;
+    ComPtr<ID3D11Query> gpuDisjoint, gpuStart, gpuEnd;
+    bool gpuTimingPending = false;
     std::unique_ptr<AVBufferRef, FreeBuffer> hardware;
     std::unique_ptr<AVCodecContext, FreeCodec> decoder;
     ComPtr<IDXGISwapChain1> swap;
@@ -146,10 +148,10 @@ class Video {
 
 public:
     bool measure = false;
-    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; } timing;
+    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; bool rendered = false; } timing;
     uint64_t presentationCalls = 0;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
-    uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0;
+    uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0, gpuQueryCreations = 0;
     ID3D11Texture2D *decodedTexture(UINT &slice) const {
         slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(displayed->data[1]));
         return reinterpret_cast<ID3D11Texture2D *>(displayed->data[0]);
@@ -252,6 +254,8 @@ public:
     }
     bool present(const MIOSWireFrame *expected) {
         if (!started) return false;
+        gpuTimingPending = false;
+        if (measure) timing = {};
         if (measure) timing.receiveBegin = clockNS();
         int status = avcodec_receive_frame(decoder.get(), output.get());
         if (measure) timing.receiveEnd = clockNS();
@@ -271,7 +275,7 @@ public:
         }
         av_frame_unref(displayed.get()); displayed.swap(output);
         displayedTransform = expected->transform_flags;
-        render(displayed.get(), displayedTransform);
+        render(displayed.get(), displayedTransform, true);
         return true;
     }
     void redraw() { if (displayed->buf[0]) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
@@ -293,8 +297,22 @@ public:
             else if (waited != WAIT_OBJECT_0) throw std::runtime_error("GPU completion failed or timed out");
         }
     }
-    void render(AVFrame *frame, uint64_t transform) {
-        if (measure) timing.renderBegin = clockNS();
+    enum class GpuTimingState { skipped, pending, disjoint, ready };
+    GpuTimingState gpuTiming(uint64_t &begin, uint64_t &end, uint64_t &frequency) {
+        if (!gpuTimingPending) return GpuTimingState::skipped;
+        gpuTimingPending = false;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data{};
+        HRESULT disjointStatus = context->GetData(gpuDisjoint.Get(), &data, sizeof data, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        HRESULT beginStatus = context->GetData(gpuStart.Get(), &begin, sizeof begin, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        HRESULT endStatus = context->GetData(gpuEnd.Get(), &end, sizeof end, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        check(disjointStatus, "Read GPU timestamp reliability"); check(beginStatus, "Read GPU start timestamp"); check(endStatus, "Read GPU end timestamp");
+        if (disjointStatus == S_FALSE || beginStatus == S_FALSE || endStatus == S_FALSE) return GpuTimingState::pending;
+        if (data.Disjoint || !data.Frequency || end < begin) return GpuTimingState::disjoint;
+        frequency = data.Frequency;
+        return GpuTimingState::ready;
+    }
+    void render(AVFrame *frame, uint64_t transform, bool frameTiming = false) {
+        if (measure && frameTiming) timing.renderBegin = clockNS();
         auto *texture = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
         UINT subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
         D3D11_TEXTURE2D_DESC layout;
@@ -329,13 +347,29 @@ public:
         videoContext->VideoProcessorSetStreamRotation(processor.Get(), 0, TRUE, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(rotation));
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = input.Get();
+        if (measure && frameTiming) {
+            if (!gpuDisjoint) {
+                D3D11_QUERY_DESC query{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+                check(device->CreateQuery(&query, &gpuDisjoint), "Create GPU timing reliability query");
+                query.Query = D3D11_QUERY_TIMESTAMP;
+                check(device->CreateQuery(&query, &gpuStart), "Create GPU start timestamp query");
+                check(device->CreateQuery(&query, &gpuEnd), "Create GPU end timestamp query");
+#ifdef MIOS_VIDEO_DIAGNOSTICS
+                gpuQueryCreations += 3;
+#endif
+            }
+            context->Begin(gpuDisjoint.Get()); context->End(gpuStart.Get());
+        }
         check(videoContext->VideoProcessorBlt(processor.Get(), destination.Get(), 0, 1, &stream), "Present native decoded pixels through the GPU");
-        if (measure) timing.bltEnd = clockNS();
+        if (measure && frameTiming) {
+            context->End(gpuEnd.Get()); context->End(gpuDisjoint.Get()); gpuTimingPending = true; timing.rendered = true;
+        }
+        if (measure && frameTiming) timing.bltEnd = clockNS();
         fenceDeadline = GetTickCount64() + 5000;
         check(fenceContext->Signal(fence.Get(), ++fenceValue), "Signal decoded texture consumption");
-        if (measure) timing.signalEnd = clockNS();
+        if (measure && frameTiming) timing.signalEnd = clockNS();
         check(swap->Present(0, 0), "Present completed frame");
-        if (measure) timing.presentEnd = clockNS();
+        if (measure && frameTiming) timing.presentEnd = clockNS();
         ++presentationCalls;
         if (!gpuComplete()) check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
     }

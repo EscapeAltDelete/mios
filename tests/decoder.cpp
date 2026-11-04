@@ -107,7 +107,7 @@ static DWORD WINAPI runViewer(void *argument) {
         validateFrame(header, 0);
         std::vector<uint64_t> decode, present;
         std::vector<std::string> hashes;
-        uint64_t received = 0, decoded = 0, presentations = 0, inputViews = 0, outputViews = 0, packetAllocations = 0, packetReuses = 0;
+        uint64_t received = 0, decoded = 0, presentations = 0, inputViews = 0, outputViews = 0, packetAllocations = 0, packetReuses = 0, gpuQueryObjects = 0;
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
         {
@@ -159,11 +159,11 @@ static DWORD WINAPI runViewer(void *argument) {
             }
             presentations = video.presentationCalls;
             inputViews = video.inputViewCreations; outputViews = video.outputViewCreations;
-            packetAllocations = video.packetAllocations; packetReuses = video.packetReuses;
+            packetAllocations = video.packetAllocations; packetReuses = video.packetReuses; gpuQueryObjects = video.gpuQueryCreations;
         }
         FILE *report = nullptr;
         if (_wfopen_s(&report, viewer.report, L"wb") || !report) throw std::runtime_error("Create hardware decoder report failed");
-        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"input_views_created\":%llu,\"output_views_created\":%llu,\"packet_allocations\":%llu,\"packet_reuses\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations), static_cast<unsigned long long>(inputViews), static_cast<unsigned long long>(outputViews), static_cast<unsigned long long>(packetAllocations), static_cast<unsigned long long>(packetReuses));
+        std::fprintf(report, "{\"received\":%llu,\"decoded_frames\":%llu,\"present_calls\":%llu,\"input_views_created\":%llu,\"output_views_created\":%llu,\"packet_allocations\":%llu,\"packet_reuses\":%llu,\"gpu_query_objects_created\":%llu,\"gpu_surfaces_required\":true,\"frames\":[", static_cast<unsigned long long>(received), static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(presentations), static_cast<unsigned long long>(inputViews), static_cast<unsigned long long>(outputViews), static_cast<unsigned long long>(packetAllocations), static_cast<unsigned long long>(packetReuses), static_cast<unsigned long long>(gpuQueryObjects));
         for (size_t i = 0; i < decode.size(); ++i) std::fprintf(report, "%s{\"submit_ns\":%llu,\"receive_and_present_ns\":%llu}", i ? "," : "", static_cast<unsigned long long>(decode[i]), static_cast<unsigned long long>(present[i]));
         std::fprintf(report, "],\"visible_nv12_sha256\":[");
         for (size_t i = 0; i < hashes.size(); ++i) std::fprintf(report, "%s\"%s\"", i ? "," : "", hashes[i].c_str());
