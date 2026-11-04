@@ -10,6 +10,7 @@
 extern int exportCapabilities(void);
 extern int readInitialMode(MIOSWireMode *);
 extern int serveAudio(void);
+extern int serveInput(void);
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -17,8 +18,9 @@ int main(int argc, char **argv) {
         if (argc == 2 && !strcmp(argv[1], "--version")) { puts(MIOS_COMMIT); return 0; }
         if (argc == 2 && !strcmp(argv[1], "--capabilities")) return exportCapabilities();
         if (argc == 2 && !strcmp(argv[1], "--audio")) return serveAudio();
+        if (argc == 2 && !strcmp(argv[1], "--input")) return serveInput();
         if (argc != 2 || strcmp(argv[1], "--serve")) {
-            fprintf(stderr, "Usage: mios-capture --version | --capabilities | --serve | --audio\n"); return 2;
+            fprintf(stderr, "Usage: mios-capture --version | --capabilities | --serve | --audio | --input\n"); return 2;
         }
         MIOSWireMode mode;
         int initial = readInitialMode(&mode);

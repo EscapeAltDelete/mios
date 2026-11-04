@@ -17,7 +17,7 @@ jobs:
       - name: Build iPad runtime
         run: |
           mkdir -p "$HOME/Downloads/mios/build"
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m native/audio.m -o "$HOME/Downloads/mios/build/mios-capture"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m native/audio.m native/input.m -o "$HOME/Downloads/mios/build/mios-capture"
           printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
           cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
           xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64

@@ -7,8 +7,9 @@
   <key>com.apple.private.allow-explicit-graphics-priority</key><true/>
   <key>com.apple.coreaudio.app-tap</key><true/>
   <key>com.apple.coreaudio.private.SystemWideTap</key><true/>
+  <key>com.apple.hid.manager.user-access-device</key><true/>
   <key>com.apple.coremedia.virtualdisplay.allow</key><true/>
   <key>com.apple.coremedia.virtualdisplay.privatecontent.allow</key><true/>
   <key>com.apple.security.iokit-user-client-class</key>
-  <array><string>IOMobileFramebufferUserClient</string><string>IOSurfaceRootUserClient</string><string>AGXDeviceUserClient</string></array>
+  <array><string>IOMobileFramebufferUserClient</string><string>IOSurfaceRootUserClient</string><string>AGXDeviceUserClient</string><string>IOHIDResourceDeviceUserClient</string></array>
 </dict></plist>
