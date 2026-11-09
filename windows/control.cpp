@@ -57,6 +57,7 @@ void RemoteInput::run(Connection connection, bool usb) {
         if (format.magic != MIOS_INPUT_MAGIC || format.version != MIOS_INPUT_VERSION || format.point_width < 2 || format.point_height < 2 ||
             format.point_width > 65536 || format.point_height > 65536 || format.contacts != 2 || format.capabilities != 1)
             throw std::runtime_error("Unsupported native remote input capabilities");
+        stream.setTimeout(0);
         uint64_t sequence = 0;
         connected = !stopping.load(); if (connected.load()) post(L"Control on");
         Handle heartbeat(CreateWaitableTimerW(nullptr, FALSE, nullptr));

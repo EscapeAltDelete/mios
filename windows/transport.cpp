@@ -72,19 +72,23 @@ void Transport::waitReady(bool output, uint64_t deadline) {
         DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
         if (event == WAIT_OBJECT_0) { WSANETWORKEVENTS events{}; require(WSAEnumNetworkEvents(socket, ready.get(), &events) == 0, "Read native socket readiness failed"); return; }
         if (event == WAIT_OBJECT_0 + 1) throw std::runtime_error("Connection cancelled");
-        if (event == WAIT_OBJECT_0 + a) onActivity();
-        else if (event == WAIT_OBJECT_0 + c) onCompletion();
+        if (event == WAIT_OBJECT_0 + a) { onActivity(); return; }
+        else if (event == WAIT_OBJECT_0 + c) { onCompletion(); return; }
         else if (event == WAIT_TIMEOUT) {
             if (deadline && GetTickCount64() >= deadline) throw std::runtime_error("Device response timed out");
-            if (completion && completionDeadline) onCompletion();
+            if (completion && completionDeadline) { onCompletion(); return; }
         } else throw std::runtime_error("Wait for native connection failed");
     }
 }
 
 int Transport::transfer(void *data, int size, bool writing) {
-    uint64_t deadline = responseTimeout ? GetTickCount64() + responseTimeout : 0;
+    DWORD configured = responseTimeout ? responseTimeout : writing ? 5000 : 0;
+    uint64_t deadline = configured ? GetTickCount64() + configured : 0;
     for (;;) {
         require(WaitForSingleObject(stop, 0) != WAIT_OBJECT_0, "Connection cancelled");
+        DWORD requested = responseTimeout ? responseTimeout : writing ? 5000 : 0;
+        if (requested != configured) { configured = requested; deadline = configured ? GetTickCount64() + configured : 0; }
+        if (deadline && GetTickCount64() >= deadline) throw std::runtime_error("Device response timed out");
         int count, error;
         { std::lock_guard lock(tlsMutex); ERR_clear_error(); count = writing ? SSL_write(session, data, size) : SSL_read(session, data, size); error = count > 0 ? 0 : SSL_get_error(session, count); }
         if (count > 0) return count;
@@ -145,7 +149,11 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             bool accepted = MessageBoxW(pairingWindow, message.c_str(), L"Verify mios pairing", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
             unsigned char confirmation = accepted ? 1 : 0; rawWrite(&confirmation, 1);
             require(accepted, "Pairing cancelled"); responseTimeout = 50000;
-            rawRead(&confirmation, 1); require(confirmation == 1, "Pairing was not approved on the iPad");
+            rawRead(&confirmation, 1);
+            if (confirmation == 2) throw std::runtime_error("The installed iPad environment cannot display a secure pairing approval");
+            if (confirmation == 3) throw std::runtime_error("Another pairing request is already awaiting approval on the iPad");
+            if (confirmation == 4) throw std::runtime_error("The iPad could not prepare or save secure pairing credentials");
+            require(confirmation == 1, "Pairing was not approved on the iPad");
             saveProtected(L"paired-device.bin", fingerprint, sizeof fingerprint);
             cleanup(); OPENSSL_cleanse(credentials.data(), credentials.size());
             Transport connected(connection, usb, requested, cancellation, status, nullptr);
@@ -165,17 +173,31 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             uint32_t port = 0; rawRead(&port, sizeof port); require(port > 0 && port <= 65535, "Invalid authenticated DTLS port");
             datagram = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); require(datagram != INVALID_SOCKET, "Create media datagram socket failed");
             endpoint.sin_port = htons(static_cast<u_short>(port)); require(connect(datagram, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0, "Connect DTLS media failed");
-            DWORD timeout = 1000; setsockopt(datagram, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof timeout);
+            udpReady.reset(WSACreateEvent());
+            require(udpReady.get() != WSA_INVALID_EVENT && WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_WRITE | FD_CLOSE) == 0, "Watch media datagrams failed");
             datagramContext = miosDatagramContext(0);
             require(datagramContext && miosIdentity(datagramContext, credentials.data(), static_cast<int>(credentials.size())), "Load DTLS identity failed");
             dtls = SSL_new(datagramContext); require(dtls != nullptr, "Create DTLS media session failed");
             BIO *bio = BIO_new_dgram(static_cast<int>(datagram), BIO_NOCLOSE); require(bio != nullptr, "Create DTLS media BIO failed");
             BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, &endpoint); SSL_set_bio(dtls, bio, bio); SSL_set_mtu(dtls, 1200);
-            require(SSL_connect(dtls) == 1, "Authenticate DTLS media failed");
+            uint64_t end = GetTickCount64() + 8000;
+            for (;;) {
+                int result = SSL_connect(dtls); if (result == 1) break;
+                int error = SSL_get_error(dtls, result);
+                require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Authenticate DTLS media failed");
+                uint64_t now = GetTickCount64(); require(now < end, "DTLS authentication timed out");
+                DWORD timeout = static_cast<DWORD>(end - now); timeval retry{};
+                if (DTLSv1_get_timeout(dtls, &retry)) timeout = std::min(timeout, static_cast<DWORD>(retry.tv_sec * 1000 + (retry.tv_usec + 999) / 1000));
+                HANDLE events[] = {udpReady.get(), stop};
+                DWORD event = WaitForMultipleObjects(2, events, FALSE, timeout);
+                if (event == WAIT_OBJECT_0 + 1) throw std::runtime_error("Connection cancelled");
+                if (event == WAIT_TIMEOUT) require(DTLSv1_handle_timeout(dtls) >= 0, "Retransmit DTLS handshake failed");
+                else { WSANETWORKEVENTS activity{}; require(event == WAIT_OBJECT_0 && WSAEnumNetworkEvents(datagram, udpReady.get(), &activity) == 0, "Wait for DTLS authentication failed"); }
+            }
             certificate = SSL_get1_peer_certificate(dtls); unsigned char actual[32]; valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(fingerprint, actual, 32) == 0;
             X509_free(certificate); require(valid, "Media identity does not match paired device");
             security = std::make_unique<SecureRTP>(dtls, false); receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO);
-            udpReady.reset(WSACreateEvent()); require(udpReady.get() != WSA_INVALID_EVENT && WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_CLOSE) == 0, "Watch media datagrams failed");
+            require(WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_CLOSE) == 0, "Watch authenticated media failed");
         }
         OPENSSL_cleanse(credentials.data(), credentials.size()); responseTimeout = 0;
     } catch (...) { cleanup(); throw; }

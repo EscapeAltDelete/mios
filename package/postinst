@@ -2,5 +2,13 @@
 set -eu
 if [ "$1" = configure ]; then
     install -d -o root -g wheel -m 700 /var/lib/mios
+    plist=/Library/LaunchDaemons/com.escapealtdelete.mios.plist
+    temporary=$(mktemp /Library/LaunchDaemons/.mios.XXXXXX)
+    trap 'rm -f "$temporary"' EXIT HUP INT TERM
+    sed -e "s|<string>/usr/libexec/mios-service</string>|<string>$(jbroot /usr/libexec/mios-service)</string>|g" \
+        -e "s|<string>/var/lib/mios</string>|<string>$(jbroot /var/lib/mios)</string>|g" "$plist" > "$temporary"
+    chmod 644 "$temporary"
+    mv -f "$temporary" "$plist"
+    trap - EXIT HUP INT TERM
     launchctl load /Library/LaunchDaemons/com.escapealtdelete.mios.plist
 fi

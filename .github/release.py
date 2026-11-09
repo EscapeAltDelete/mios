@@ -49,6 +49,9 @@ assert set(checksums) == names and checksums['mios.exe'] == expected
 provenance = json.loads((root / 'build-provenance.json').read_text(encoding='utf-8-sig'))
 assert provenance['commit'] == commit and provenance['run_id'] == os.environ['BUILD_RUN']
 assert provenance['exe_sha256'] == expected
+assert provenance['deb_sha256'] == checksums['mios-roothide.deb']
+notes += '\n\n## SHA-256\n\n```text\n' + (root / 'SHA256SUMS.txt').read_text() + '```\n'
+notes += '\n## Build provenance\n\n```json\n' + json.dumps(provenance, indent=2) + '\n```\n'
 releases = request(prefix + 'releases?per_page=100')
 release = next((r for r in releases if r['tag_name'] == tag_name), None)
 assert release is None or release['draft'], 'Published releases and tags are immutable'
@@ -82,8 +85,9 @@ if release is None:
 assert release['draft'], 'Release is already published; never replace public assets'
 assert release['author']['login'].casefold() == 'escapealtdelete'
 existing = {a['name']: a for a in request(prefix + 'releases/' + str(release['id']) + '/assets')}
-assert set(existing) <= names | {'SHA256SUMS.txt'}
-for name in sorted(names | {'SHA256SUMS.txt'}):
+assets = names - {'build-provenance.json'}
+assert set(existing) <= assets
+for name in sorted(assets):
     asset = existing.get(name)
     if asset is None:
         asset = request(prefix + 'releases/' + str(release['id']) + '/assets?name=' + name,

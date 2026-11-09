@@ -16,12 +16,16 @@
 #include <dlfcn.h>
 #include <set>
 #include <memory>
+#include <chrono>
 
 static volatile sig_atomic_t terminateService, reloadClients, reapClients;
+static volatile sig_atomic_t pairingWake = -1;
 static void serviceSignal(int value) {
+    int saved = errno;
     if (value == SIGCHLD) reapClients = 1;
     else if (value == SIGHUP) reloadClients = 1;
-    else terminateService = 1;
+    else { terminateService = 1; if (pairingWake >= 0) { unsigned char byte = 1; ssize_t ignored = write(pairingWake, &byte, 1); (void)ignored; } }
+    errno = saved;
 }
 static void require(bool valid, const char *message) { if (!valid) throw std::runtime_error(message); }
 static void nonblocking(int fd) { require(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0, "Configure nonblocking service I/O"); }
@@ -39,33 +43,101 @@ static void record(std::vector<unsigned char> &output, unsigned type, const void
     if (size) std::memcpy(output.data() + sizeof header, bytes, size);
 }
 
-static bool approvePair(SSL *tls, NSString *directory, const unsigned char peer[32]) {
-    NSString *lockPath = [directory stringByAppendingPathComponent:@"pair.lock"];
-    int lock = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
-    if (lock < 0) return false;
-    bool accepted = false;
-    if (flock(lock, LOCK_EX | LOCK_NB) == 0) {
-        char code[40];
-        if (miosPairCode(tls, code)) {
-            NSString *message = [NSString stringWithFormat:@"Only approve if Windows shows exactly this code:\n\n%s\n\nApproving replaces the previously paired computer and permits screen, audio and touch access.", code];
-            CFOptionFlags response = 0;
-            // This exported CoreFoundation interface is private on iPadOS.
-            using Alert = SInt32 (*)(CFTimeInterval, CFOptionFlags, CFURLRef, CFURLRef, CFURLRef,
-                CFStringRef, CFStringRef, CFStringRef, CFStringRef, CFStringRef, CFOptionFlags *);
-            auto alert = reinterpret_cast<Alert>(dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayAlert"));
-            SInt32 error = alert ? alert(45, 3, NULL, NULL, NULL, CFSTR("Pair mios with this computer?"),
-                (__bridge CFStringRef)message, CFSTR("Reject"), CFSTR("Approve"), NULL, &response) : -1;
-            unsigned char confirmation = 0;
-            if (!error && (response & 3) == 1) {
-                tlsRead(tls, &confirmation, 1);
-                if (confirmation == 1) {
-                    NSData *pin = [NSData dataWithBytes:peer length:32];
-                    accepted = [pin writeToFile:[directory stringByAppendingPathComponent:@"peer"] options:NSDataWritingAtomic error:NULL];
-                }
-            }
+struct PairApproval {
+    SSL *tls;
+    bool approved = false, responded = false, confirmed = false, cancelled = false;
+};
+static PairApproval *pendingApproval;
+static void approvalResponse(CFTypeRef notification, CFOptionFlags response) {
+    (void)notification;
+    pendingApproval->responded = true; pendingApproval->approved = (response & 3) == 1;
+    if (!pendingApproval->approved || pendingApproval->confirmed) CFRunLoopStop(CFRunLoopGetCurrent());
+}
+static void approvalNetwork(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address, const void *data, void *info) {
+    (void)type; (void)address; (void)data;
+    auto *approval = static_cast<PairApproval *>(info);
+    if (CFSocketGetNative(socket) != SSL_get_fd(approval->tls)) approval->cancelled = true;
+    else {
+        unsigned char confirmation = 0;
+        int result = SSL_read(approval->tls, &confirmation, 1);
+        if (result == 1) { approval->confirmed = confirmation == 1; approval->cancelled = !approval->confirmed; }
+        else {
+            int error = SSL_get_error(approval->tls, result);
+            if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) approval->cancelled = true;
         }
     }
-    close(lock);
+    if (approval->cancelled || (approval->confirmed && approval->responded)) CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned char peer[32]) {
+    using Create = CFTypeRef (*)(CFAllocatorRef, CFTimeInterval, CFOptionFlags, SInt32 *, CFDictionaryRef);
+    using Source = CFRunLoopSourceRef (*)(CFAllocatorRef, CFTypeRef, void (*)(CFTypeRef, CFOptionFlags), CFIndex);
+    using Cancel = SInt32 (*)(CFTypeRef);
+    auto create = reinterpret_cast<Create>(dlsym(RTLD_DEFAULT, "CFUserNotificationCreate"));
+    auto source = reinterpret_cast<Source>(dlsym(RTLD_DEFAULT, "CFUserNotificationCreateRunLoopSource"));
+    auto cancel = reinterpret_cast<Cancel>(dlsym(RTLD_DEFAULT, "CFUserNotificationCancel"));
+    const char *names[] = {"kCFUserNotificationAlertHeaderKey", "kCFUserNotificationAlertMessageKey",
+        "kCFUserNotificationDefaultButtonTitleKey", "kCFUserNotificationAlternateButtonTitleKey"};
+    CFStringRef keys[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        auto key = static_cast<CFStringRef *>(dlsym(RTLD_DEFAULT, names[i]));
+        if (!key || !*key) return 2;
+        keys[i] = *key;
+    }
+    if (!create || !source || !cancel) return 2;
+    NSString *lockPath = [directory stringByAppendingPathComponent:@"pair.lock"];
+    int lock = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lock < 0) return 4;
+    if (flock(lock, LOCK_EX | LOCK_NB)) { close(lock); return 3; }
+    unsigned char accepted = 0;
+    CFTypeRef notification = NULL;
+    CFRunLoopSourceRef alertSource = NULL, networkSource = NULL, stopSource = NULL;
+    CFSocketRef network = NULL, stop = NULL;
+    int wake[2] = {-1, -1};
+    int descriptor = SSL_get_fd(tls), flags = fcntl(descriptor, F_GETFL);
+    PairApproval approval{tls};
+    @try {
+        char code[40];
+        if (!miosPairCode(tls, code)) return 4;
+        NSString *message = [NSString stringWithFormat:@"Only approve if Windows shows exactly this code:\n\n%s\n\nApproving replaces the previously paired computer and permits screen, audio and touch access.", code];
+        NSDictionary *content = @{(__bridge id)keys[0]:@"Pair mios with this computer?", (__bridge id)keys[1]:message,
+            (__bridge id)keys[2]:@"Reject", (__bridge id)keys[3]:@"Approve"};
+        SInt32 error = 0;
+        notification = create(kCFAllocatorDefault, 45, 3, &error, (__bridge CFDictionaryRef)content);
+        if (!notification || error) return 2;
+        pendingApproval = &approval;
+        CFSocketContext context{0, &approval, NULL, NULL, NULL};
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, wake)) return 4;
+        nonblocking(wake[1]); pairingWake = wake[1]; nonblocking(descriptor);
+        network = CFSocketCreateWithNative(kCFAllocatorDefault, descriptor, kCFSocketReadCallBack, approvalNetwork, &context);
+        stop = CFSocketCreateWithNative(kCFAllocatorDefault, wake[0], kCFSocketReadCallBack, approvalNetwork, &context);
+        if (network) CFSocketSetSocketFlags(network, CFSocketGetSocketFlags(network) & ~kCFSocketCloseOnInvalidate);
+        if (stop) CFSocketSetSocketFlags(stop, CFSocketGetSocketFlags(stop) & ~kCFSocketCloseOnInvalidate);
+        if (!network || !stop) return 4;
+        networkSource = CFSocketCreateRunLoopSource(kCFAllocatorDefault, network, 0);
+        stopSource = CFSocketCreateRunLoopSource(kCFAllocatorDefault, stop, 0);
+        alertSource = source(kCFAllocatorDefault, notification, approvalResponse, 0);
+        if (!networkSource || !stopSource || !alertSource) return 4;
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), networkSource, kCFRunLoopDefaultMode);
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), stopSource, kCFRunLoopDefaultMode);
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), alertSource, kCFRunLoopDefaultMode);
+        if (SSL_pending(tls)) approvalNetwork(network, kCFSocketReadCallBack, NULL, NULL, &approval);
+        if (!approval.cancelled && !(approval.confirmed && approval.responded)) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 45, false);
+        if (!terminateService && !approval.cancelled && approval.confirmed && approval.responded && approval.approved) {
+            NSData *pin = [NSData dataWithBytes:peer length:32];
+            accepted = [pin writeToFile:[directory stringByAppendingPathComponent:@"peer"] options:NSDataWritingAtomic error:NULL] ? 1 : 4;
+        }
+    } @finally {
+        pairingWake = -1;
+        if (notification) cancel(notification);
+        for (CFRunLoopSourceRef item : {alertSource, networkSource, stopSource}) if (item) { CFRunLoopSourceInvalidate(item); CFRelease(item); }
+        if (network) { CFSocketInvalidate(network); CFRelease(network); }
+        if (stop) { CFSocketInvalidate(stop); CFRelease(stop); }
+        if (notification) CFRelease(notification);
+        pendingApproval = nullptr;
+        for (int fd : wake) if (fd >= 0) close(fd);
+        fcntl(descriptor, F_SETFL, flags); close(lock);
+    }
     return accepted;
 }
 
@@ -86,13 +158,28 @@ static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const u
     BIO *bio = BIO_new_dgram(socket, BIO_NOCLOSE);
     if (!bio) { SSL_free(tls); throw std::runtime_error("Create DTLS datagram BIO"); }
     BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, &source); BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_RECV_TIMEOUT, 0, &timeout);
-    SSL_set_bio(tls, bio, bio); SSL_set_mtu(tls, 1200);
-    if (SSL_accept(tls) != 1) { SSL_free(tls); throw std::runtime_error("Authenticate DTLS session"); }
+    SSL_set_bio(tls, bio, bio); SSL_set_mtu(tls, 1200); nonblocking(socket);
+    try {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        for (;;) {
+            int result = SSL_accept(tls); if (result == 1) break;
+            int error = SSL_get_error(tls, result);
+            require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Authenticate DTLS session");
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            require(remaining > 0 && !terminateService, "DTLS authentication timed out or was cancelled");
+            timeval retry{}; int wait = static_cast<int>(remaining);
+            if (DTLSv1_get_timeout(tls, &retry)) wait = std::min(wait, static_cast<int>(retry.tv_sec * 1000 + (retry.tv_usec + 999) / 1000));
+            pollfd ready{socket, static_cast<short>(error == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN), 0};
+            int event = poll(&ready, 1, wait);
+            if (event < 0 && errno == EINTR) continue;
+            require(event >= 0, "Wait for DTLS authentication");
+            if (!event) require(DTLSv1_handle_timeout(tls) >= 0, "Retransmit DTLS handshake");
+        }
+    } catch (...) { SSL_free(tls); throw; }
     X509 *certificate = SSL_get1_peer_certificate(tls); unsigned char actual[32];
     bool valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(peer, actual, 32) == 0;
     X509_free(certificate);
     if (!valid) { SSL_free(tls); throw std::runtime_error("DTLS identity differs from paired control identity"); }
-    nonblocking(socket);
     return tls;
 }
 
@@ -237,7 +324,7 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
         bool authorized = pin.length == 32 && CRYPTO_memcmp(pin.bytes, peer, 32) == 0;
         if (request[1] == MIOS_PAIR) {
             timeout.tv_sec = 50; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-            bool approved = approvePair(tls, state, peer); unsigned char result = approved ? 1 : 0;
+            unsigned char result = approvePair(tls, state, peer); bool approved = result == 1;
             tlsWrite(tls, &result, 1); if (approved) kill(getppid(), SIGHUP);
         } else {
             require(authorized, "Computer is not paired");
@@ -281,6 +368,7 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
             require(bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0 && listen(listener, 8) == 0, "Listen on native service port");
             struct sigaction action{}; action.sa_handler = serviceSignal; sigemptyset(&action.sa_mask);
             for (int value : {SIGTERM, SIGINT, SIGHUP, SIGCHLD}) sigaction(value, &action, nullptr);
+            puts("mios service ready"); fflush(stdout);
             while (!terminateService) {
                 if (reloadClients) { for (pid_t pid : clients) kill(pid, SIGTERM); reloadClients = 0; }
                 if (reapClients) { int status; pid_t pid; while ((pid = waitpid(-1, &status, WNOHANG)) > 0) clients.erase(pid); reapClients = 0; }
