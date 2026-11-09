@@ -304,7 +304,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 unsigned char bytes[16384]; ssize_t count = read(fds[index].fd, bytes, sizeof bytes);
                 if (!count) { open = false; continue; }
                 if (count < 0) { require(errno == EINTR || errno == EAGAIN, "Read native worker output"); continue; }
-                sent = 0;
+                outgoing.clear(); sent = 0;
                 if (index == 3 || !dtls) { record(outgoing, index == 3 ? MIOS_STATUS : MIOS_DATA, bytes, static_cast<unsigned>(count)); continue; }
                 unsigned at = 0;
                 if (startup) {
