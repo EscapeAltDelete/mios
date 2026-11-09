@@ -142,12 +142,13 @@
                     if (received[35] != 0 || received[36] != 0 || received[37] != 0 || received[38] != 0 || received[39] != 0) connected = NO;
                     for (unsigned i = 0; connected && i < 35; ++i) {
                         char c = received[i];
-                        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (i == 8 || i == 17 || i == 26) && c == '-')) connected = NO;
+                        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || ((i == 8 || i == 17 || i == 26) && c == '-'))) connected = NO;
                     }
                 }
             }
         }
         if (!connected && fd >= 0) { close(fd); fd = -1; }
+        NSString *verificationCode = connected ? [NSString stringWithUTF8String:received] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             MiosPairController *owner = weakSelf;
             if (!owner) { if (fd >= 0) close(fd); return; }
@@ -159,7 +160,7 @@
             }
             if (owner.connection >= 0) close(owner.connection);
             owner.connection = fd;
-            owner.code.text = [NSString stringWithUTF8String:received];
+            owner.code.text = verificationCode;
             [owner display:@"Compare EVERY character with the code displayed by mios on Windows. Only approve if they match and you initiated pairing."];
             owner.approve.enabled = YES;
             owner.reject.enabled = YES;
