@@ -2,7 +2,9 @@
 
 Native hardware video, optional system audio and touch control from a jailbroken iPad to Windows. One portable Windows executable; one RootHide iPad package.
 
-## v0.4 development
+## v0.4 development preview
+
+Short real-device Wi-Fi checks using an explicitly pre-enrolled development fixture demonstrated displayed hardware-decoded video, actual overlay dragging/tapping, default control, default audio with Windows playback submission, unauthorized-client rejection and temporary-service cleanup. The fixture does not establish first-time pairing or package installation. Detailed evidence stays local.
 
 The new service uses direct Apple USBMux with TLS for USB. Wi-Fi video and audio use independent DTLS-SRTP/UDP sessions; ordered input and session management use separate TLS connections. Production does not invoke SSH or a forwarding relay. OpenSSL and libsrtp provide the cryptographic protocols. Video uses RFC6184 H.264 or RFC7798 HEVC fragmentation with authenticated frame metadata in an RTP extension. Reassembly retains one access unit, rejects incomplete/dependent frames after loss, and requests a new keyframe. Audio uses a separate dynamic RTP payload for the existing stereo48kHz float PCM blocks.
 
@@ -17,7 +19,7 @@ USB requires Apple's official Windows device/mux service, available through [App
 
 Mouse control and audio default on for an authorized connection. Click to tap, hold for long press and drag to swipe. Wheel events map to touch drags. **Ctrl+Alt+Escape** immediately disables input. Disable Control whenever you do not want remote interaction. Input loss has a ten-second maximum touch lease. Audio failure is reported independently and must not stop video or input. Audio volume, mute and playback-device settings remain independent.
 
-Advanced settings expose negotiated codec, resolution, frame rate, bitrate, rotation and fit/fill. Streaming resolution does not change the iPad's physical display mode. Static screens need not generate continuously changing frames. Keyboard injection remains disabled; A/V synchronization is unfinished. Native display writeback is not direct physical scanout interception. Video is hardware-encoded SDR lossy4:2:0, not lossless screenshots or HDR. New USB/Wi-Fi service, pairing, wheel and default-feature acceptance are pending; no performance or compatibility claim follows from compilation.
+Advanced settings expose negotiated codec, resolution, frame rate, bitrate, rotation and fit/fill. Streaming resolution does not change the iPad's physical display mode. Static screens need not generate continuously changing frames. Keyboard injection remains disabled; A/V synchronization is unfinished. Native display writeback is not direct physical scanout interception. Video is hardware-encoded SDR lossy4:2:0, not lossless screenshots or HDR. Package installation, first-time pairing, USB, wheel and end-user setup acceptance remain pending; no performance or compatibility claim follows from compilation.
 
 ## Portable dependencies and licences
 
