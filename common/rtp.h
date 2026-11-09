@@ -41,9 +41,11 @@ public:
 };
 
 class RTPSender {
+    struct Fragment { unsigned offset, size, prefix, nalHeader; bool start, end; };
     SecureRTP &security;
     uint16_t sequence;
     uint32_t ssrc;
+    std::vector<Fragment> fragments;
 public:
     explicit RTPSender(SecureRTP &context):security(context) {
         if (RAND_bytes(reinterpret_cast<unsigned char *>(&sequence), sizeof sequence) != 1 ||
@@ -51,8 +53,7 @@ public:
     }
     bool send(const void *metadata, unsigned metadataSize, const unsigned char *data, unsigned size,
               unsigned codec, uint32_t timestamp, const std::function<bool(const void *, int)> &write) {
-        struct Fragment { unsigned offset, size, prefix, nalHeader; bool start, end; };
-        std::vector<Fragment> fragments;
+        fragments.clear();
         if (!codec) {
             for (unsigned at = 0; at < size; at += 1000) fragments.push_back({at, std::min(1000u, size - at), 0, 0, false, false});
         } else {
@@ -75,7 +76,8 @@ public:
         if (fragments.empty() || fragments.size() > 65535) throw std::runtime_error("Invalid RTP fragment count");
         for (size_t index = 0; index < fragments.size(); ++index) {
             const auto &f = fragments[index];
-            std::array<unsigned char, 1400> packet{};
+            // Every transmitted byte is populated below; zeroing the unused tail wastes work per packet.
+            std::array<unsigned char, 1400> packet;
             packet[0] = 0x90; packet[1] = static_cast<unsigned char>((codec == MIOS_CODEC_HEVC ? 98 : codec ? 96 : 97) | (index + 1 == fragments.size() ? 128 : 0));
             rtp16(packet.data() + 2, sequence++); rtp32(packet.data() + 4, timestamp); rtp32(packet.data() + 8, ssrc);
             rtp16(packet.data() + 12, 0x4d49); rtp16(packet.data() + 14, (metadataSize + 8) / 4);

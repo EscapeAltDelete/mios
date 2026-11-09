@@ -24,11 +24,10 @@ int main(int argc, char **argv) {
         if (argc == 2 && !strcmp(argv[1], "--capabilities")) return exportCapabilities();
         if (argc == 2 && !strcmp(argv[1], "--audio")) return serveAudio();
         if (argc == 2 && !strcmp(argv[1], "--input")) return serveInput();
-        bool stream = argc == 2 && !strcmp(argv[1], "--stream");
-        if (argc != 2 || (!stream && strcmp(argv[1], "--serve"))) {
-            fprintf(stderr, "Usage: mios-capture --version | --capabilities | --serve | --audio | --input\n"); return 2;
+        if (argc != 2 || strcmp(argv[1], "--stream")) {
+            fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --audio | --input\n"); return 2;
         }
-        if (stream && (writeAll("READY\n", 6) || exportCapabilities() || writeAll("\n", 1))) return 1;
+        if (writeAll("READY\n", 6) || exportCapabilities() || writeAll("\n", 1)) return 1;
         MIOSWireMode mode;
         int initial = readInitialMode(&mode);
         if (initial) { fprintf(stderr, "Initial capture mode: %s (%d)\n", strerror(initial), initial); return 1; }
