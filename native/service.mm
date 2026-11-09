@@ -457,6 +457,11 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
         try {
             NSString *state = [NSString stringWithUTF8String:directory];
             require([[NSFileManager defaultManager] createDirectoryAtPath:state withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL], "Create native service state");
+            struct stat privateState{};
+            require(lstat(state.fileSystemRepresentation, &privateState) == 0 &&
+                S_ISDIR(privateState.st_mode) && privateState.st_uid == 0 &&
+                (privateState.st_mode & 077) == 0,
+                "The native service identity directory must be root-owned and private");
             ownership = open([[state stringByAppendingPathComponent:@"service.lock"] fileSystemRepresentation], O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
             require(ownership >= 0 && flock(ownership, LOCK_EX | LOCK_NB) == 0, "Another mios service owns this identity");
             fcntl(ownership, F_SETFD, FD_CLOEXEC);
