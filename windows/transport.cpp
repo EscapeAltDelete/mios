@@ -1,208 +1,258 @@
 #include "transport.h"
-#include <atomic>
+#include "usb.h"
+#include "runtime.h"
+#include "../common/tls.h"
+#include <ws2tcpip.h>
+#include <wincrypt.h>
+#include <filesystem>
+#include <array>
 #include <stdexcept>
 
-static void required(BOOL success, const char *operation) {
-    if (!success) throw std::runtime_error(std::string(operation) + ": Windows error " + std::to_string(GetLastError()));
+static void require(bool valid, const char *message) { if (!valid) throw std::runtime_error(message); }
+
+static std::vector<unsigned char> protectedFile(const wchar_t *name) {
+    auto path = applicationDirectory() / name;
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) return {};
+    require(file.get() != INVALID_HANDLE_VALUE, "Open private pairing credentials failed");
+    FILE_ATTRIBUTE_TAG_INFO attributes{}; LARGE_INTEGER size{};
+    require(GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &attributes, sizeof attributes) &&
+        !(attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && GetFileSizeEx(file.get(), &size) && size.QuadPart > 0 && size.QuadPart <= 1048576,
+        "Invalid private pairing credential file");
+    std::vector<unsigned char> bytes(static_cast<size_t>(size.QuadPart)); DWORD count = 0;
+    require(ReadFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) && count == bytes.size(), "Read pairing credentials failed");
+    DATA_BLOB input{count, bytes.data()}, output{};
+    require(CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output), "Unlock pairing credentials failed");
+    bytes.assign(output.pbData, output.pbData + output.cbData); SecureZeroMemory(output.pbData, output.cbData); LocalFree(output.pbData);
+    return bytes;
 }
 
-static std::wstring argument(const std::wstring &text) {
-    std::wstring result = L"\"";
-    size_t slashes = 0;
-    for (wchar_t c : text) {
-        if (c == L'\\') { ++slashes; continue; }
-        result.append(slashes * (c == L'"' ? 2 : 1), L'\\');
-        slashes = 0;
-        if (c == L'"') result += L'\\';
-        result += c;
+static void saveProtected(const wchar_t *name, const unsigned char *bytes, size_t size) {
+    DATA_BLOB input{static_cast<DWORD>(size), const_cast<unsigned char *>(bytes)}, output{};
+    require(CryptProtectData(&input, L"mios pairing", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output), "Protect pairing credentials failed");
+    auto path = applicationDirectory() / name;
+    Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    DWORD count = 0;
+    bool saved = file.get() != INVALID_HANDLE_VALUE && WriteFile(file.get(), output.pbData, output.cbData, &count, nullptr) && count == output.cbData && FlushFileBuffers(file.get());
+    SecureZeroMemory(output.pbData, output.cbData); LocalFree(output.pbData);
+    if (!saved && file.get() != INVALID_HANDLE_VALUE) { file.reset(); DeleteFileW(path.c_str()); }
+    require(saved, "Save private pairing credentials failed");
+}
+
+static std::vector<unsigned char> identity() {
+    static std::mutex lock; std::lock_guard guard(lock);
+    auto bytes = protectedFile(L"identity.bin");
+    if (!bytes.empty()) return bytes;
+    BIO *pem = miosNewIdentity(); require(pem != nullptr, "Generate native pairing identity failed");
+    char *data = nullptr; long size = BIO_get_mem_data(pem, &data);
+    bytes.assign(data, data + size);
+    try { saveProtected(L"identity.bin", bytes.data(), bytes.size()); }
+    catch (...) { OPENSSL_cleanse(data, static_cast<size_t>(size)); BIO_free(pem); throw; }
+    OPENSSL_cleanse(data, static_cast<size_t>(size)); BIO_free(pem);
+    return bytes;
+}
+
+void Transport::cleanup() {
+    receiver.reset(); security.reset(); SSL_free(dtls); dtls = nullptr; SSL_free(session); session = nullptr;
+    SSL_CTX_free(datagramContext); datagramContext = nullptr; SSL_CTX_free(context); context = nullptr;
+    if (datagram != INVALID_SOCKET) { closesocket(datagram); datagram = INVALID_SOCKET; }
+    if (socket != INVALID_SOCKET) { closesocket(socket); socket = INVALID_SOCKET; }
+}
+Transport::~Transport() { cleanup(); }
+
+void Transport::waitReady(bool output, uint64_t deadline) {
+    for (;;) {
+        HANDLE waits[4] = {ready.get(), stop}; DWORD count = 2;
+        DWORD a = MAXDWORD, c = MAXDWORD;
+        if (output && activity) { a = count; waits[count++] = activity; }
+        if (output && completion) { c = count; waits[count++] = completion; }
+        uint64_t now = GetTickCount64(), end = deadline;
+        if (output && completion && completionDeadline && (!end || completionDeadline < end)) end = completionDeadline;
+        DWORD timeout = end ? static_cast<DWORD>(end > now ? std::min(end - now, uint64_t(MAXDWORD - 1)) : 0) : INFINITE;
+        DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
+        if (event == WAIT_OBJECT_0) { WSANETWORKEVENTS events{}; require(WSAEnumNetworkEvents(socket, ready.get(), &events) == 0, "Read native socket readiness failed"); return; }
+        if (event == WAIT_OBJECT_0 + 1) throw std::runtime_error("Connection cancelled");
+        if (event == WAIT_OBJECT_0 + a) onActivity();
+        else if (event == WAIT_OBJECT_0 + c) onCompletion();
+        else if (event == WAIT_TIMEOUT) {
+            if (deadline && GetTickCount64() >= deadline) throw std::runtime_error("Device response timed out");
+            if (completion && completionDeadline) onCompletion();
+        } else throw std::runtime_error("Wait for native connection failed");
     }
-    result.append(slashes * 2, L'\\');
-    return result + L'"';
 }
 
-std::wstring shellQuote(const std::wstring &text) {
-    std::wstring result = L"'";
-    for (wchar_t c : text) result += c == L'\'' ? L"'\\''" : std::wstring(1, c);
-    return result + L'\'';
-}
-
-void SSH::Pipe::open(bool forInput) {
-    static std::atomic<unsigned> sequence{0};
-    std::wstring name = L"\\\\.\\pipe\\mios." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++sequence);
-    parent.reset(CreateNamedPipeW(name.c_str(), (forInput ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) |
-        FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 65536, 65536, 0, nullptr));
-    required(parent.get() != INVALID_HANDLE_VALUE, "Create SSH pipe");
-    event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    required(event.get() != nullptr, "Create SSH I/O event");
-    OVERLAPPED pending{}; pending.hEvent = event.get();
-    BOOL connected = ConnectNamedPipe(parent.get(), &pending);
-    DWORD status = connected ? ERROR_SUCCESS : GetLastError();
-    if (!connected && status != ERROR_IO_PENDING) required(FALSE, "Connect SSH pipe");
-    SECURITY_ATTRIBUTES security{sizeof security, nullptr, TRUE};
-    child.reset(CreateFileW(name.c_str(), forInput ? GENERIC_READ : GENERIC_WRITE, 0, &security, OPEN_EXISTING, 0, nullptr));
-    if (child.get() == INVALID_HANDLE_VALUE) {
-        CancelIoEx(parent.get(), &pending);
-        DWORD ignored;
-        GetOverlappedResult(parent.get(), &pending, &ignored, TRUE);
-        required(FALSE, "Open SSH child pipe");
+int Transport::transfer(void *data, int size, bool writing) {
+    uint64_t deadline = responseTimeout ? GetTickCount64() + responseTimeout : 0;
+    for (;;) {
+        require(WaitForSingleObject(stop, 0) != WAIT_OBJECT_0, "Connection cancelled");
+        int count, error;
+        { std::lock_guard lock(tlsMutex); ERR_clear_error(); count = writing ? SSL_write(session, data, size) : SSL_read(session, data, size); error = count > 0 ? 0 : SSL_get_error(session, count); }
+        if (count > 0) return count;
+        if (error == SSL_ERROR_ZERO_RETURN) return 0;
+        require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Native TLS connection closed or authentication failed");
+        waitReady(!writing, deadline);
     }
-    DWORD ignored;
-    if (!connected) required(GetOverlappedResult(parent.get(), &pending, &ignored, TRUE), "Complete SSH pipe connection");
+}
+void Transport::rawRead(void *data, unsigned size) {
+    auto *bytes = static_cast<unsigned char *>(data);
+    while (size) { int n = transfer(bytes, static_cast<int>(size), false); require(n > 0, "Native service ended inside a message"); bytes += n; size -= static_cast<unsigned>(n); }
+}
+void Transport::rawWrite(const void *data, unsigned size) {
+    auto *bytes = const_cast<unsigned char *>(static_cast<const unsigned char *>(data));
+    while (size) { int n = transfer(bytes, static_cast<int>(size), true); require(n > 0, "Native service write made no progress"); bytes += n; size -= static_cast<unsigned>(n); }
 }
 
-DWORD SSH::transfer(Pipe &pipe, void *bytes, DWORD size, bool writing, HANDLE cancellation) {
-    OVERLAPPED pending{}; pending.hEvent = pipe.event.get();
-    required(ResetEvent(pending.hEvent), "Reset SSH I/O event");
-    DWORD transferred = 0;
-    BOOL ready = writing ? WriteFile(pipe.parent.get(), bytes, size, &transferred, &pending) :
-        ReadFile(pipe.parent.get(), bytes, size, &transferred, &pending);
-    if (!ready && GetLastError() == ERROR_IO_PENDING) {
-        bool outputEvents = &pipe == &output;
-        HANDLE waits[4] = {pending.hEvent, cancellation};
-        DWORD count = 2;
-        DWORD activityIndex = MAXDWORD, completionIndex = MAXDWORD;
-        if (outputEvents && activity) { activityIndex = count; waits[count++] = activity; }
-        if (outputEvents && completion) { completionIndex = count; waits[count++] = completion; }
-        DWORD result;
-        DWORD configuredTimeout = 0;
-        uint64_t responseDeadline = 0;
+Transport::Transport(const Connection &connection, bool usb, unsigned requested, HANDLE cancellation,
+    std::function<void(const std::string &)> errorLine, HWND pairingWindow):stop(cancellation),status(std::move(errorLine)),channel(requested) {
+    try {
+        static std::once_flag once;
+        std::call_once(once, [] { require(srtp_init() == srtp_err_status_ok, "Initialize SRTP failed"); });
+        ready.reset(WSACreateEvent()); require(ready.get() != WSA_INVALID_EVENT, "Create native readiness event failed");
+        socket = usb ? connectUSB(stop) : ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        require(socket != INVALID_SOCKET, "Create native connection failed");
+        require(WSAEventSelect(socket, ready.get(), FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE) == 0, "Watch native connection failed");
+        sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_port = htons(MIOS_SERVICE_PORT);
+        if (!usb) {
+            require(InetPtonW(AF_INET, connection.host.c_str(), &endpoint.sin_addr) == 1, "Enter the iPad's Wi-Fi IPv4 address");
+            int result = connect(socket, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint);
+            if (result) {
+                require(WSAGetLastError() == WSAEWOULDBLOCK, "Connect to native iPad service failed");
+                waitReady(false, GetTickCount64() + 5000);
+                int error = 0, size = sizeof error;
+                require(getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&error), &size) == 0 && !error, "Native service is unavailable. Install mios-roothide.deb and check the iPad address and active jailbreak.");
+            }
+        }
+        int yes = 1; setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&yes), sizeof yes);
+        auto credentials = identity(); context = miosContext(0);
+        require(context && miosIdentity(context, credentials.data(), static_cast<int>(credentials.size())), "Load pairing identity failed");
+        session = SSL_new(context); require(session && SSL_set_fd(session, static_cast<int>(socket)), "Create native TLS session failed");
+        uint64_t deadline = GetTickCount64() + 5000;
         for (;;) {
-            DWORD timeout = INFINITE;
-            DWORD requestedTimeout = &pipe == &errors ? 0 : responseTimeout;
-            uint64_t now = requestedTimeout || responseDeadline || (outputEvents && completion && completionDeadline) ? GetTickCount64() : 0;
-            if (configuredTimeout != requestedTimeout) {
-                configuredTimeout = requestedTimeout;
-                responseDeadline = configuredTimeout ? now + configuredTimeout : 0;
-            }
-            bool responseWait = responseDeadline != 0;
-            if (responseDeadline) timeout = responseDeadline > now ? static_cast<DWORD>(responseDeadline - now) : 0;
-            if (outputEvents && completion && completionDeadline) {
-                DWORD gpuTimeout = completionDeadline > now ? static_cast<DWORD>(completionDeadline - now) : 0;
-                if (gpuTimeout < timeout) { timeout = gpuTimeout; responseWait = false; }
-            }
-            result = WaitForMultipleObjects(count, waits, FALSE, timeout);
-            if ((result >= WAIT_OBJECT_0 + 2 && result < WAIT_OBJECT_0 + count) || result == WAIT_TIMEOUT) {
-                try {
-                    if (result == WAIT_TIMEOUT && responseWait)
-                        throw std::runtime_error("Device response timed out");
-                    if (result == WAIT_OBJECT_0 + activityIndex) onActivity();
-                    else if (result == WAIT_OBJECT_0 + completionIndex || result == WAIT_TIMEOUT) onCompletion();
+            int result = SSL_connect(session); if (result == 1) break;
+            int error = SSL_get_error(session, result); require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Native TLS handshake failed");
+            waitReady(false, deadline);
+        }
+        X509 *certificate = SSL_get1_peer_certificate(session); unsigned char fingerprint[32];
+        bool valid = miosFingerprint(certificate, fingerprint); X509_free(certificate); require(valid, "The device supplied no identity");
+        auto pin = protectedFile(L"paired-device.bin");
+        if (pin.empty()) {
+            require(pairingWindow != nullptr && requested == MIOS_VIDEO, "Pair this iPad from the video connection first");
+            uint32_t pair[] = {MIOS_SERVICE_MAGIC, MIOS_PAIR, 0}; rawWrite(pair, sizeof pair);
+            char code[40]; require(miosPairCode(session, code), "Create pairing verification code failed");
+            std::wstring message = L"Compare this code with the approval shown on your iPad:\n\n";
+            for (char c : std::string(code)) message += static_cast<wchar_t>(c);
+            message += L"\n\nOnly choose Yes if every character matches, then approve on the iPad. Reject unknown or mismatched requests.";
+            bool accepted = MessageBoxW(pairingWindow, message.c_str(), L"Verify mios pairing", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+            unsigned char confirmation = accepted ? 1 : 0; rawWrite(&confirmation, 1);
+            require(accepted, "Pairing cancelled"); responseTimeout = 50000;
+            rawRead(&confirmation, 1); require(confirmation == 1, "Pairing was not approved on the iPad");
+            saveProtected(L"paired-device.bin", fingerprint, sizeof fingerprint);
+            cleanup(); OPENSSL_cleanse(credentials.data(), credentials.size());
+            Transport connected(connection, usb, requested, cancellation, status, nullptr);
+            socket = std::exchange(connected.socket, INVALID_SOCKET); datagram = std::exchange(connected.datagram, INVALID_SOCKET);
+            context = std::exchange(connected.context, nullptr); datagramContext = std::exchange(connected.datagramContext, nullptr);
+            session = std::exchange(connected.session, nullptr); dtls = std::exchange(connected.dtls, nullptr);
+            ready = std::move(connected.ready); udpReady = std::move(connected.udpReady);
+            security = std::move(connected.security); receiver = std::move(connected.receiver); responseTimeout = 0;
+            return;
+        }
+        require(pin.size() == 32 && CRYPTO_memcmp(pin.data(), fingerprint, 32) == 0, "Device identity changed. Refusing the connection; verify the iPad and forget the old pairing before pairing again.");
+        bool udp = !usb && (requested == MIOS_VIDEO || requested == MIOS_AUDIO);
+        uint32_t request[] = {MIOS_SERVICE_MAGIC, requested, udp ? 1u : 0u}; rawWrite(request, sizeof request);
+        if (requested == MIOS_REVOKE) { unsigned char result = 0; rawRead(&result, 1); require(result == 1, "Revoke device pairing failed"); ended = true; return; }
+        if (udp) {
+            responseTimeout = 8000;
+            uint32_t port = 0; rawRead(&port, sizeof port); require(port > 0 && port <= 65535, "Invalid authenticated DTLS port");
+            datagram = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); require(datagram != INVALID_SOCKET, "Create media datagram socket failed");
+            endpoint.sin_port = htons(static_cast<u_short>(port)); require(connect(datagram, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0, "Connect DTLS media failed");
+            DWORD timeout = 1000; setsockopt(datagram, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof timeout);
+            datagramContext = miosDatagramContext(0);
+            require(datagramContext && miosIdentity(datagramContext, credentials.data(), static_cast<int>(credentials.size())), "Load DTLS identity failed");
+            dtls = SSL_new(datagramContext); require(dtls != nullptr, "Create DTLS media session failed");
+            BIO *bio = BIO_new_dgram(static_cast<int>(datagram), BIO_NOCLOSE); require(bio != nullptr, "Create DTLS media BIO failed");
+            BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, &endpoint); SSL_set_bio(dtls, bio, bio); SSL_set_mtu(dtls, 1200);
+            require(SSL_connect(dtls) == 1, "Authenticate DTLS media failed");
+            certificate = SSL_get1_peer_certificate(dtls); unsigned char actual[32]; valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(fingerprint, actual, 32) == 0;
+            X509_free(certificate); require(valid, "Media identity does not match paired device");
+            security = std::make_unique<SecureRTP>(dtls, false); receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO);
+            udpReady.reset(WSACreateEvent()); require(udpReady.get() != WSA_INVALID_EVENT && WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_CLOSE) == 0, "Watch media datagrams failed");
+        }
+        OPENSSL_cleanse(credentials.data(), credentials.size()); responseTimeout = 0;
+    } catch (...) { cleanup(); throw; }
+}
+
+bool Transport::next() {
+    for (;;) {
+        if (ended) return false;
+        if (receiver) {
+            std::array<unsigned char, 1500> packet;
+            int length = recv(datagram, reinterpret_cast<char *>(packet.data()), static_cast<int>(packet.size()), 0);
+            if (length > 0) {
+                if (receiver->receive(packet.data(), length)) {
+                    if (channel == MIOS_VIDEO) {
+                        MIOSWireFrame frame; std::memcpy(&frame, receiver->frame.data(), sizeof frame);
+                        if (receiver->lost || (lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1)) needKeyframe = true;
+                        lastVideo = frame.sequence;
+                        if (needKeyframe && !frame.keyframe) { uint64_t request = MIOS_CONSUMER_KEYFRAME; write(&request, sizeof request); continue; }
+                        bool boundary = needKeyframe && delivered != 0;
+                        needKeyframe = false; receiver->lost = false;
+                        pending = std::move(receiver->frame); frame.sequence = delivered++;
+                        std::memcpy(pending.data(), &frame, sizeof frame);
+                        if (boundary) { MIOSWireFrame reset{}; reset.magic = MIOS_BOUNDARY_MAGIC; reset.sequence = frame.sequence; pending.insert(pending.begin(), reinterpret_cast<unsigned char *>(&reset), reinterpret_cast<unsigned char *>(&reset) + sizeof reset); }
+                    } else pending = std::move(receiver->frame);
+                    offset = 0; return true;
                 }
-                catch (...) { CancelIoEx(pipe.parent.get(), &pending); GetOverlappedResult(pipe.parent.get(), &pending, &transferred, TRUE); throw; }
-            } else break;
+                continue;
+            }
+            require(length < 0 && WSAGetLastError() == WSAEWOULDBLOCK, "Read authenticated media failed");
+            bool buffered;
+            { std::lock_guard lock(tlsMutex); buffered = SSL_pending(session) != 0; }
+            if (!buffered) {
+                HANDLE waits[5] = {ready.get(), udpReady.get(), stop}; DWORD count = 3, a = MAXDWORD, c = MAXDWORD;
+                if (activity) { a = count; waits[count++] = activity; }
+                if (completion) { c = count; waits[count++] = completion; }
+                DWORD timeout = responseTimeout ? responseTimeout : INFINITE;
+                if (completionDeadline) { uint64_t now = GetTickCount64(); timeout = std::min(timeout, static_cast<DWORD>(completionDeadline > now ? completionDeadline - now : 0)); }
+                DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
+                if (event == WAIT_OBJECT_0 + 2) throw std::runtime_error("Connection cancelled");
+                if (event == WAIT_OBJECT_0 + a) { onActivity(); continue; }
+                if (event == WAIT_OBJECT_0 + c || (event == WAIT_TIMEOUT && completionDeadline)) { onCompletion(); continue; }
+                if (event == WAIT_TIMEOUT) throw std::runtime_error("Device response timed out");
+                require(event == WAIT_OBJECT_0 || event == WAIT_OBJECT_0 + 1, "Wait for authenticated media failed");
+                WSANETWORKEVENTS events{};
+                require(WSAEnumNetworkEvents(event == WAIT_OBJECT_0 ? socket : datagram, event == WAIT_OBJECT_0 ? ready.get() : udpReady.get(), &events) == 0, "Read media readiness failed");
+                if (event == WAIT_OBJECT_0 + 1 || !(events.lNetworkEvents & (FD_READ | FD_CLOSE))) continue;
+            }
         }
-        if (result != WAIT_OBJECT_0) {
-            // Retire the operation before its stack buffer/event can be destroyed.
-            CancelIoEx(pipe.parent.get(), &pending);
-            GetOverlappedResult(pipe.parent.get(), &pending, &transferred, TRUE);
-            throw std::runtime_error("Connection cancelled");
+        MIOSRecord record{}; rawRead(&record, sizeof record);
+        require(record.size <= 16384 && record.type >= MIOS_DATA && record.type <= MIOS_EXIT, "Invalid native service record");
+        pending.resize(record.size); if (record.size) rawRead(pending.data(), record.size); offset = 0;
+        if (record.type == MIOS_DATA) return true;
+        if (record.type == MIOS_EXIT) { require(record.size == 4, "Invalid native service exit record"); std::memcpy(&exitCode, pending.data(), 4); ended = true; pending.clear(); return false; }
+        for (unsigned char byte : pending) {
+            if (byte == '\n') { status(statusLine); statusLine.clear(); }
+            else { require(statusLine.size() < 65536, "Oversized native service status"); statusLine += static_cast<char>(byte); }
         }
-        ready = GetOverlappedResult(pipe.parent.get(), &pending, &transferred, FALSE);
+        pending.clear();
     }
-    if (!ready && !writing && GetLastError() == ERROR_BROKEN_PIPE) return 0;
-    required(ready, writing ? "Write SSH stream" : "Read SSH stream");
-    return transferred;
 }
 
-SSH::SSH(const Connection &connection, const std::wstring &command, HANDLE cancellation,
-         std::function<void(const std::string &)> errorLine):stop(cancellation) {
-    input.open(true); output.open(false); errors.open(false);
-    errorStop.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    required(errorStop.get() != nullptr, "Create SSH cleanup event");
-    wchar_t system[MAX_PATH];
-    required(GetSystemDirectoryW(system, MAX_PATH) != 0, "Locate Windows OpenSSH");
-    std::wstring executable = std::wstring(system) + L"\\OpenSSH\\ssh.exe";
-    std::vector<std::wstring> arguments = {executable, L"-F", L"NUL", L"-T", L"-o", L"BatchMode=yes",
-        L"-o", L"StrictHostKeyChecking=yes", L"-o", L"IdentitiesOnly=yes", L"-o", L"IdentityAgent=none",
-        L"-o", L"PasswordAuthentication=no", L"-o", L"ConnectTimeout=10", L"-o", L"ConnectionAttempts=1",
-        L"-o", L"UserKnownHostsFile=" + argument(connection.knownHosts), L"-o", L"GlobalKnownHostsFile=NUL",
-        L"-i", connection.key, L"-p", std::to_wstring(connection.port), L"-l", connection.user,
-        L"-o", L"HostKeyAlias=" + argument(connection.hostKeyAlias.empty() ? connection.host : connection.hostKeyAlias),
-        L"--", connection.host, command};
-    std::wstring line;
-    for (const auto &item : arguments) { if (!line.empty()) line += L' '; line += argument(item); }
-    SIZE_T size = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-    std::vector<unsigned char> storage(size);
-    STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof startup;
-    startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    required(InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size), "Create SSH inheritance list");
-    HANDLE inherited[] = {input.child.get(), output.child.get(), errors.child.get()};
-    BOOL updated = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        inherited, sizeof inherited, nullptr, nullptr);
-    if (!updated) { DeleteProcThreadAttributeList(startup.lpAttributeList); required(FALSE, "Set SSH inheritance list"); }
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = inherited[0]; startup.StartupInfo.hStdOutput = inherited[1]; startup.StartupInfo.hStdError = inherited[2];
-    job.reset(CreateJobObjectW(nullptr, nullptr));
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    BOOL limited = job.get() && SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits);
-    PROCESS_INFORMATION child{};
-    BOOL created = limited && CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup.StartupInfo, &child);
-    DWORD error = GetLastError();
-    DeleteProcThreadAttributeList(startup.lpAttributeList);
-    SetLastError(error); required(created, "Start Windows OpenSSH");
-    process.reset(child.hProcess); Handle thread(child.hThread);
-    if (!AssignProcessToJobObject(job.get(), process.get())) { TerminateProcess(process.get(), 1); required(FALSE, "Own SSH process lifetime"); }
-    required(ResumeThread(thread.get()) != static_cast<DWORD>(-1), "Start SSH transport");
-    input.child.reset(); output.child.reset(); errors.child.reset();
-    errorReader = std::thread([this, lineReceived = std::move(errorLine)] {
-        try {
-            char bytes[4096]; std::string lineBuffer;
-            for (;;) {
-                DWORD count = transfer(errors, bytes, sizeof bytes, false, errorStop.get());
-                if (!count) break;
-                for (DWORD i = 0; i < count; ++i) {
-                    if (bytes[i] == '\n') { lineReceived(lineBuffer); lineBuffer.clear(); }
-                    else if (lineBuffer.size() < 65536) lineBuffer += bytes[i];
-                    else throw std::runtime_error("Oversized device status message");
-                }
-            }
-            if (!lineBuffer.empty()) lineReceived(lineBuffer);
-        } catch (const std::exception &e) { if (WaitForSingleObject(errorStop.get(), 0) != WAIT_OBJECT_0) { lineReceived(e.what()); SetEvent(stop); } }
-    });
-}
-
-SSH::~SSH() {
-    job.reset();
-    if (process.get()) WaitForSingleObject(process.get(), INFINITE);
-    SetEvent(errorStop.get());
-    if (errorReader.joinable()) errorReader.join();
-}
-
-bool SSH::read(void *data, DWORD size, bool allowEnd) {
-    DWORD offset = 0;
-    while (offset < size) {
-        DWORD count = transfer(output, static_cast<unsigned char *>(data) + offset, size - offset, false, stop);
-        if (!count) {
-            if (!offset && allowEnd) return false;
-            throw std::runtime_error("Device stream ended inside a message");
-        }
-        offset += count;
+bool Transport::read(void *data, DWORD size, bool allowEnd) {
+    auto *bytes = static_cast<unsigned char *>(data); DWORD used = 0;
+    while (used < size) {
+        if (offset == pending.size() && !next()) { if (!used && allowEnd) return false; throw std::runtime_error("Native stream ended inside a message"); }
+        size_t count = std::min(size_t(size - used), pending.size() - offset);
+        std::memcpy(bytes + used, pending.data() + offset, count); offset += count; used += static_cast<DWORD>(count);
     }
     return true;
 }
-
-void SSH::write(const void *data, DWORD size) {
-    std::lock_guard lock(control);
-    DWORD offset = 0;
-    while (offset < size) {
-        DWORD count = transfer(input, const_cast<unsigned char *>(static_cast<const unsigned char *>(data)) + offset,
-            size - offset, true, stop);
-        if (!count) throw std::runtime_error("SSH write made no progress");
-        offset += count;
-    }
+void Transport::write(const void *data, DWORD size) {
+    std::lock_guard lock(writes); auto *bytes = static_cast<const unsigned char *>(data);
+    while (size) { DWORD count = std::min(size, DWORD(16384)); MIOSRecord header{MIOS_DATA, count}; rawWrite(&header, sizeof header); rawWrite(bytes, count); bytes += count; size -= count; }
 }
-
-void SSH::finishInput() { std::lock_guard lock(control); input.parent.reset(); }
-
-DWORD SSH::wait() {
-    HANDLE waits[] = {process.get(), stop};
-    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
-    if (errorReader.joinable()) errorReader.join();
-    DWORD result;
-    required(GetExitCodeProcess(process.get(), &result), "Read SSH exit status");
-    return result;
+void Transport::finishInput() { std::lock_guard lock(writes); MIOSRecord end{4, 0}; rawWrite(&end, sizeof end); }
+DWORD Transport::wait() { while (!ended) { if (!next()) break; offset = pending.size(); } return exitCode; }
+void Transport::forget(const Connection &connection, bool usb, HANDLE cancellation) {
+    Transport revoke(connection, usb, MIOS_REVOKE, cancellation, [](const std::string &) {});
+    require(DeleteFileW((applicationDirectory() / L"paired-device.bin").c_str()), "Forget device credentials failed");
 }

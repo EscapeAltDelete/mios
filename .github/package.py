@@ -1,0 +1,41 @@
+"""Produce a deterministic RootHide Debian archive; dpkg applies RootHide signing/path hooks."""
+import io
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+
+assert os.environ.get('GITHUB_ACTIONS') == 'true', 'Release packaging belongs in GitHub Actions'
+root = Path(__file__).resolve().parent.parent
+build = Path.home() / 'Downloads/mios/build'
+epoch = int(subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], text=True))
+version = (root / 'VERSION').read_text().strip()
+
+def archive(files):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w:xz', format=tarfile.USTAR_FORMAT) as output:
+        for name, data, mode in files:
+            info = tarfile.TarInfo('./' + name)
+            info.uid = info.gid = 0
+            info.uname = 'root'
+            info.gname = 'wheel'
+            info.mode, info.mtime, info.size = mode, epoch, len(data)
+            output.addfile(info, io.BytesIO(data))
+    return stream.getvalue()
+
+control = []
+for name in ['control', 'postinst', 'prerm', 'postrm']:
+    data = (root / 'package' / name).read_bytes().replace(b'@VERSION@', version.encode())
+    control.append((name, data, 0o644 if name == 'control' else 0o755))
+payload = [('usr/libexec/mios-service', (build / 'mios-capture').read_bytes(), 0o755),
+           ('Library/LaunchDaemons/com.escapealtdelete.mios.plist', (root / 'package/com.escapealtdelete.mios.plist').read_bytes(), 0o644)]
+for name in ['LICENSE', 'THIRD-PARTY-NOTICES.txt']:
+    payload.append(('usr/share/doc/mios/' + name, (root / name).read_bytes(), 0o644))
+for path in sorted((root / 'licenses').glob('*')):
+    payload.append(('usr/share/doc/mios/licenses/' + path.name, path.read_bytes(), 0o644))
+with (build / 'mios-roothide.deb').open('wb') as output:
+    output.write(b'!<arch>\n')
+    for name, data in [('debian-binary', b'2.0\n'), ('control.tar.xz', archive(control)), ('data.tar.xz', archive(payload))]:
+        header = f'{name + "/":<16}{epoch:<12}{0:<6}{0:<6}{0o100644:<8o}{len(data):<10}`\n'.encode('ascii')
+        assert len(header) == 60
+        output.write(header + data + (b'\n' if len(data) % 2 else b''))

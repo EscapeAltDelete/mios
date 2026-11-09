@@ -1,0 +1,172 @@
+#pragma once
+#include "protocol.h"
+#include <srtp2/srtp.h>
+#include <openssl/ssl.h>
+#include <openssl/rand.h>
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <vector>
+
+static inline void rtp16(unsigned char *p, unsigned v) { p[0] = static_cast<unsigned char>(v >> 8); p[1] = static_cast<unsigned char>(v); }
+static inline void rtp32(unsigned char *p, uint32_t v) { rtp16(p, v >> 16); rtp16(p + 2, v); }
+static inline unsigned rtp16(const unsigned char *p) { return static_cast<unsigned>(p[0]) << 8 | p[1]; }
+
+class SecureRTP {
+    srtp_t session = nullptr;
+public:
+    SecureRTP(SSL *dtls, bool sender) {
+        const SRTP_PROTECTION_PROFILE *profile = SSL_get_selected_srtp_profile(dtls);
+        if (!profile || profile->id != SRTP_AES128_CM_SHA1_80) throw std::runtime_error("Unsupported DTLS-SRTP protection profile");
+        unsigned char material[60], key[30];
+        if (!SSL_export_keying_material(dtls, material, sizeof material, "EXTRACTOR-dtls_srtp", 19, nullptr, 0, 0))
+            throw std::runtime_error("DTLS-SRTP key export failed");
+        // The native service is the DTLS server and media sender (RFC5764).
+        std::memcpy(key, material + 16, 16); std::memcpy(key + 16, material + 46, 14);
+        srtp_policy_t policy{};
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtcp);
+        policy.ssrc.type = sender ? ssrc_any_outbound : ssrc_any_inbound;
+        policy.key = key; policy.window_size = 128; policy.allow_repeat_tx = 0;
+        auto status = srtp_create(&session, &policy);
+        OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(material, sizeof material);
+        if (status != srtp_err_status_ok) throw std::runtime_error("Create SRTP session failed");
+    }
+    ~SecureRTP() { if (session) srtp_dealloc(session); }
+    SecureRTP(const SecureRTP &) = delete;
+    bool protect(void *bytes, int &length) { return srtp_protect(session, bytes, &length) == srtp_err_status_ok; }
+    bool unprotect(void *bytes, int &length) { return srtp_unprotect(session, bytes, &length) == srtp_err_status_ok; }
+};
+
+class RTPSender {
+    SecureRTP &security;
+    uint16_t sequence;
+    uint32_t ssrc;
+public:
+    explicit RTPSender(SecureRTP &context):security(context) {
+        if (RAND_bytes(reinterpret_cast<unsigned char *>(&sequence), sizeof sequence) != 1 ||
+            RAND_bytes(reinterpret_cast<unsigned char *>(&ssrc), sizeof ssrc) != 1) throw std::runtime_error("Create RTP identity failed");
+    }
+    bool send(const void *metadata, unsigned metadataSize, const unsigned char *data, unsigned size,
+              unsigned codec, uint32_t timestamp, const std::function<bool(const void *, int)> &write) {
+        struct Fragment { unsigned offset, size, prefix, nalHeader; bool start, end; };
+        std::vector<Fragment> fragments;
+        if (!codec) {
+            for (unsigned at = 0; at < size; at += 1000) fragments.push_back({at, std::min(1000u, size - at), 0, 0, false, false});
+        } else {
+            unsigned at = 0;
+            while (at < size) {
+                if (size - at < 5 || std::memcmp(data + at, "\0\0\0\1", 4)) throw std::runtime_error("Invalid Annex B access unit");
+                unsigned end = at + 4;
+                while (end + 4 <= size && std::memcmp(data + end, "\0\0\0\1", 4)) ++end;
+                if (end + 4 > size) end = size;
+                unsigned count = end - at - 4, header = codec == MIOS_CODEC_HEVC ? 2u : 1u;
+                if (count < header) throw std::runtime_error("Truncated video NAL");
+                if (count <= 1000) fragments.push_back({at, count, 0, header, true, true});
+                else for (unsigned part = header; part < count; part += 1000) {
+                    unsigned n = std::min(1000u, count - part);
+                    fragments.push_back({part == header ? at : at + 4 + part, n, at + 4, header, part == header, part + n == count});
+                }
+                at = end;
+            }
+        }
+        if (fragments.empty() || fragments.size() > 65535) throw std::runtime_error("Invalid RTP fragment count");
+        for (size_t index = 0; index < fragments.size(); ++index) {
+            const auto &f = fragments[index];
+            std::array<unsigned char, 1400> packet{};
+            packet[0] = 0x90; packet[1] = static_cast<unsigned char>((codec == MIOS_CODEC_HEVC ? 98 : codec ? 96 : 97) | (index + 1 == fragments.size() ? 128 : 0));
+            rtp16(packet.data() + 2, sequence++); rtp32(packet.data() + 4, timestamp); rtp32(packet.data() + 8, ssrc);
+            rtp16(packet.data() + 12, 0x4d49); rtp16(packet.data() + 14, (metadataSize + 8) / 4);
+            std::memcpy(packet.data() + 16, metadata, metadataSize);
+            rtp32(packet.data() + 16 + metadataSize, f.offset);
+            rtp16(packet.data() + 20 + metadataSize, static_cast<unsigned>(index));
+            rtp16(packet.data() + 22 + metadataSize, static_cast<unsigned>(fragments.size()));
+            auto *payload = packet.data() + 24 + metadataSize;
+            unsigned bytes = f.size;
+            if (!codec) std::memcpy(payload, data + f.offset, bytes);
+            else if (!f.prefix) std::memcpy(payload, data + f.offset + 4, bytes);
+            else {
+                const auto *nal = data + f.prefix;
+                unsigned position = f.start ? f.prefix + f.nalHeader : f.offset;
+                if (f.nalHeader == 1) {
+                    payload[0] = (nal[0] & 0xe0) | 28;
+                    payload[1] = (f.start ? 128 : 0) | (f.end ? 64 : 0) | (nal[0] & 31);
+                } else {
+                    payload[0] = (nal[0] & 0x81) | (49 << 1); payload[1] = nal[1];
+                    payload[2] = (f.start ? 128 : 0) | (f.end ? 64 : 0) | ((nal[0] >> 1) & 63);
+                }
+                unsigned fu = f.nalHeader + 1;
+                std::memcpy(payload + fu, data + position, bytes); bytes += fu;
+            }
+            int length = static_cast<int>(24 + metadataSize + bytes);
+            if (!security.protect(packet.data(), length) || !write(packet.data(), length)) return false;
+        }
+        return true;
+    }
+};
+
+class RTPReceiver {
+    SecureRTP &security;
+    unsigned metadataSize;
+    uint64_t sourceSequence = 0;
+    std::vector<bool> received;
+    std::vector<std::pair<unsigned, unsigned>> ranges;
+    unsigned count = 0;
+    bool initialized = false;
+public:
+    std::vector<unsigned char> frame;
+    bool lost = false;
+    explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
+    bool receive(unsigned char *packet, int length) {
+        if (length > 1400 || length < 24 + static_cast<int>(metadataSize) || !security.unprotect(packet, length)) return false;
+        if (packet[0] != 0x90 || rtp16(packet + 12) != 0x4d49 || rtp16(packet + 14) * 4 != metadataSize + 8) return false;
+        bool audio = metadataSize == sizeof(MIOSWireAudioBlock);
+        unsigned header = 24 + metadataSize;
+        if (length <= static_cast<int>(header)) return false;
+        uint64_t seq; uint32_t bytes, magic;
+        std::memcpy(&magic, packet + 16, 4); std::memcpy(&bytes, packet + 20, 4); std::memcpy(&seq, packet + 24, 8);
+        if (magic != (audio ? MIOS_AUDIO_BLOCK_MAGIC : MIOS_FRAME_MAGIC) || !bytes || bytes > (audio ? 4096 : MIOS_MAX_ACCESS_UNIT)) return false;
+        unsigned parts = rtp16(packet + 22 + metadataSize), index = rtp16(packet + 20 + metadataSize);
+        if (!parts || index >= parts || parts > bytes) return false;
+        if (!initialized || seq > sourceSequence) {
+            if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
+            sourceSequence = seq; initialized = true; count = 0;
+            received.assign(parts, false); ranges.assign(parts, {}); frame.resize(metadataSize + bytes);
+            std::memcpy(frame.data(), packet + 16, metadataSize);
+        }
+        if (seq != sourceSequence || parts != received.size() || frame.size() != metadataSize + bytes ||
+            std::memcmp(frame.data(), packet + 16, metadataSize) || received[index]) return false;
+        unsigned offset = static_cast<unsigned>(packet[16 + metadataSize]) << 24 | static_cast<unsigned>(packet[17 + metadataSize]) << 16 |
+            static_cast<unsigned>(packet[18 + metadataSize]) << 8 | packet[19 + metadataSize];
+        const auto *payload = packet + header; unsigned size = static_cast<unsigned>(length) - header;
+        std::array<unsigned char, 6> prefix{}; unsigned prefixSize = 0;
+        unsigned type = packet[1] & 127;
+        if (!audio) {
+            bool hevc = type == 98;
+            if (!hevc && type != 96) return false;
+            bool fu = hevc ? ((payload[0] >> 1) & 63) == 49 : (payload[0] & 31) == 28;
+            unsigned nalHeader = hevc ? 2 : 1;
+            if (fu) {
+                if (size <= nalHeader + 1) return false;
+                if (payload[nalHeader] & 128) {
+                    prefix[3] = 1;
+                    prefix[4] = hevc ? (payload[0] & 0x81) | ((payload[2] & 63) << 1) : (payload[0] & 0xe0) | (payload[1] & 31);
+                    if (hevc) prefix[5] = payload[1];
+                    prefixSize = 4 + nalHeader;
+                }
+                payload += nalHeader + 1; size -= nalHeader + 1;
+            } else { prefix[3] = 1; prefixSize = 4; }
+        } else if (type != 97) return false;
+        if (offset > bytes || prefixSize + size > bytes - offset) return false;
+        std::memcpy(frame.data() + metadataSize + offset, prefix.data(), prefixSize);
+        std::memcpy(frame.data() + metadataSize + offset + prefixSize, payload, size);
+        received[index] = true; ranges[index] = {offset, offset + prefixSize + size}; ++count;
+        if (count != parts) return false;
+        unsigned end = 0;
+        for (const auto &range : ranges) { if (range.first != end || range.second <= end) { lost = true; return false; } end = range.second; }
+        if (end != bytes) { lost = true; return false; }
+        return true;
+    }
+};

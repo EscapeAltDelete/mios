@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $sources = @('windows/mios.cpp', 'windows/transport.cpp', 'windows/usb.cpp', 'windows/audio.cpp', 'windows/control.cpp',
-    'tests/decoder.cpp', 'tests/transport_acceptance.cpp', 'tests/audio_acceptance.cpp', 'tests/trace.cpp')
+    'tests/decoder.cpp', 'tests/rtp.cpp', 'tests/audio_acceptance.cpp', 'tests/trace.cpp')
 $inputs = @('windows/compile.ps1', 'windows/ffmpeg.ps1', 'windows/ffmpeg.sh') + @(
     Get-ChildItem windows, common, tests -File -Recurse -Filter '*.h' | ForEach-Object { [IO.Path]::GetRelativePath($PWD.Path, $_.FullName) }
 )
@@ -26,7 +26,7 @@ foreach ($source in $sources) {
 }
 Write-Host "Windows objects: $($sources.Count - $missing.Count) verified, $($missing.Count) to compile"
 if ($missing.Count) {
-    & cl.exe /nologo /c /MP /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX "/external:I$env:MIOS_FFMPEG/include" /external:W0 $missing "/Fo$env:MIOS_BUILD\"
+    & cl.exe /nologo /c /MP /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX "/external:I$env:MIOS_FFMPEG/include" "/external:I$env:MIOS_SECURITY/include" /external:W0 $missing "/Fo$env:MIOS_BUILD\"
     if ($LASTEXITCODE) { throw 'Windows source compilation failed' }
     foreach ($source in $missing) {
         $name = [IO.Path]::GetFileNameWithoutExtension($source)

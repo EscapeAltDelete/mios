@@ -1,17 +1,17 @@
 #pragma once
+#include <winsock2.h>
 #include <windows.h>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #include <utility>
+#include <memory>
+#include "../common/tls.h"
+#include "../common/rtp.h"
 
-struct Connection {
-    std::wstring host, user, key, knownHosts, hostKeyAlias;
-    unsigned short port = 22;
-};
+struct Connection { std::wstring host; };
 
 class Handle {
     HANDLE value = nullptr;
@@ -27,35 +27,42 @@ public:
     void reset(HANDLE h = nullptr) { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = h; }
 };
 
-class SSH {
-    struct Pipe {
-        Handle parent, child, event;
-        void open(bool input);
-    } input, output, errors;
-    Handle process, job, errorStop;
-    DWORD responseTimeout = 0;
-    HANDLE stop;
-    std::thread errorReader;
-    std::mutex control;
-    HANDLE activity = nullptr, completion = nullptr;
-    uint64_t completionDeadline = 0;
+class Transport {
+    SOCKET socket = INVALID_SOCKET, datagram = INVALID_SOCKET;
+    SSL_CTX *context = nullptr, *datagramContext = nullptr;
+    SSL *session = nullptr, *dtls = nullptr;
+    std::unique_ptr<SecureRTP> security;
+    std::unique_ptr<RTPReceiver> receiver;
+    Handle ready, udpReady;
+    HANDLE stop, activity = nullptr, completion = nullptr;
     std::function<void()> onActivity, onCompletion;
-    DWORD transfer(Pipe &, void *, DWORD, bool, HANDLE);
+    std::function<void(const std::string &)> status;
+    std::mutex tlsMutex, writes;
+    DWORD responseTimeout = 0, exitCode = 0;
+    uint64_t completionDeadline = 0, delivered = 0, lastVideo = UINT64_MAX;
+    unsigned channel;
+    bool ended = false, needKeyframe = true;
+    std::vector<unsigned char> pending;
+    size_t offset = 0;
+    std::string statusLine;
+    void waitReady(bool output, uint64_t deadline);
+    int transfer(void *, int, bool);
+    void rawRead(void *, unsigned);
+    void rawWrite(const void *, unsigned);
+    bool next();
+    void cleanup();
 public:
-    SSH(const Connection &, const std::wstring &command, HANDLE cancellation,
-        std::function<void(const std::string &)> errorLine);
-    ~SSH();
-    SSH(const SSH &) = delete;
-    SSH &operator=(const SSH &) = delete;
+    Transport(const Connection &, bool usb, unsigned channel, HANDLE cancellation,
+              std::function<void(const std::string &)> errorLine, HWND pairingWindow = nullptr);
+    ~Transport();
+    Transport(const Transport &) = delete;
     bool read(void *, DWORD, bool allowEnd = false);
     void write(const void *, DWORD);
     void finishInput();
+    DWORD wait();
     void setTimeout(DWORD milliseconds) { responseTimeout = milliseconds; }
     void setActivity(HANDLE event, std::function<void()> callback) { activity = event; onActivity = std::move(callback); }
     void setCompletion(HANDLE event, std::function<void()> callback) { completion = event; onCompletion = std::move(callback); }
     void setCompletionDeadline(uint64_t deadline) { completionDeadline = deadline; }
-    DWORD wait();
-    HANDLE processEvent() const { return process.get(); }
+    static void forget(const Connection &, bool usb, HANDLE cancellation);
 };
-
-std::wstring shellQuote(const std::wstring &);

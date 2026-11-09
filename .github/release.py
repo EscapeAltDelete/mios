@@ -37,7 +37,7 @@ assert request('user')['login'].casefold() == 'escapealtdelete'
 prefix = 'repos/' + repository + '/'
 assert request(prefix + 'commits/main')['sha'] == commit, 'main changed after hardware acceptance'
 root = Path('release-assets')
-names = {'mios.exe', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz',
+names = {'mios.exe', 'mios-roothide.deb', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz',
          'build-provenance.json'}
 checksums = {}
 for line in (root / 'SHA256SUMS.txt').read_text().splitlines():

@@ -97,7 +97,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
     OSType sourceFormat;
-    bool submitting, stopping;
+    bool submitting, stopping, forceKeyframe;
     int32_t error;
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame;
@@ -161,6 +161,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             .arrival_ns=arrival, .codec=codec, .width=(uint16_t)outputWidth, .height=(uint16_t)outputHeight, .transform_flags=flags};
         ++inFlight;
         submitting = true;
+        bool keyframeRequested = forceKeyframe;
+        forceKeyframe = false;
         [condition unlock];
         OSStatus colorStatus = noErr;
         CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sample);
@@ -187,7 +189,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         }
         frame->wire.encode_start_ns = nowNS();
         VTEncodeInfoFlags information = 0;
-        OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, NULL, frame, &information);
+        NSDictionary *properties = keyframeRequested ? @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES} : nil;
+        OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)properties, frame, &information);
         uint64_t returned = settings->diagnostics ? nowNS() : 0;
         [condition lock];
         submitting = false;
@@ -425,6 +428,7 @@ int captureSession(MIOSCaptureSettings *settings) {
                     else if (sequence == MIOS_CONSUMER_MODE) control->pending = MIOSReadMode;
                     else if (sequence == MIOS_CONSUMER_CLOCK) control->pending = MIOSReadClock;
                     else if (sequence == MIOS_CONSUMER_DIAGNOSTICS) settings->diagnostics = true;
+                    else if (sequence == MIOS_CONSUMER_KEYFRAME) receiver->forceKeyframe = true;
                     else if (sequence == MIOS_CONSUMER_STOP) {
                         receiver->stopping = true;
                         settings->reconfigure = false;

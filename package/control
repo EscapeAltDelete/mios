@@ -1,0 +1,9 @@
+Package: com.escapealtdelete.mios
+Name: mios
+Version: @VERSION@
+Architecture: iphoneos-arm64e
+Description: Secure native display, audio and touch service for mios.
+Maintainer: escapealtdelete
+Author: escapealtdelete
+Section: Multimedia
+Depends: firmware (>= 17.0), launchctl

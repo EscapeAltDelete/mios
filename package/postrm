@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "$1" = purge ] && [ -d /var/lib/mios ]; then
+    rm -f /var/lib/mios/identity.pem /var/lib/mios/peer /var/lib/mios/pair.lock
+    rmdir /var/lib/mios
+fi

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    install -d -o root -g wheel -m 700 /var/lib/mios
+    launchctl load /Library/LaunchDaemons/com.escapealtdelete.mios.plist
+fi

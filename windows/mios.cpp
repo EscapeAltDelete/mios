@@ -6,7 +6,6 @@
 #include "trace.h"
 #include <windowsx.h>
 #include <commctrl.h>
-#include <commdlg.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <uxtheme.h>
@@ -23,13 +22,14 @@
 
 using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
-constexpr UINT AboutCommand = 0x1ff0;
+constexpr UINT AboutCommand = 0x1ff0, ForgetCommand = 0x1fe0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
 constexpr UINT GeometryMessage = WM_APP + 10;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, ControlButton };
-enum { TransportField = 200, HostField, UserField, KeyField, TrustField, CodecField, SizeField,
-    FPSField, BitrateField, RotationField, AspectField, ApplyButton, KeyBrowse, TrustBrowse };
+enum { QuickTransport = 150, QuickHost };
+enum { TransportField = 200, HostField, CodecField = 205, SizeField,
+    FPSField, BitrateField, RotationField, AspectField, ApplyButton };
 enum { AudioField = 214, VolumeField, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
 
 struct Mode {
@@ -45,7 +45,7 @@ struct Preferences {
     Mode mode{0x61766331, 2160, 60, 40000000};
     unsigned rotation = 0;
     bool stretch = false;
-    bool audio = false, mute = false;
+    bool audio = true, mute = false;
     unsigned volume = 100;
     std::wstring audioDevice;
 };
@@ -75,8 +75,7 @@ static std::wstring ini(const wchar_t *name, const wchar_t *value = L"") {
 
 static Preferences load() {
     Preferences prefs;
-    prefs.connection.host = ini(L"host"); prefs.connection.user = ini(L"user");
-    prefs.connection.key = ini(L"key"); prefs.connection.knownHosts = ini(L"known_hosts");
+    prefs.connection.host = ini(L"host");
     prefs.usb = ini(L"transport", L"usb") == L"usb";
     auto number = [](const wchar_t *name, unsigned value) {
         return GetPrivateProfileIntW(L"mios", name, static_cast<int>(value), configFile().c_str());
@@ -87,7 +86,7 @@ static Preferences load() {
     prefs.mode.bitrate = number(L"bitrate", prefs.mode.bitrate);
     prefs.rotation = number(L"rotation", 0) % 4;
     prefs.stretch = number(L"stretch", 0) != 0;
-    prefs.audio = number(L"audio", 0) != 0; prefs.mute = number(L"audio_mute", 0) != 0;
+    prefs.audio = number(L"audio", 1) != 0; prefs.mute = number(L"audio_mute", 0) != 0;
     prefs.volume = (std::min)(100u, number(L"audio_volume", 100)); prefs.audioDevice = ini(L"audio_device");
     return prefs;
 }
@@ -97,8 +96,9 @@ static void save(const Preferences &prefs) {
     auto put = [&](const wchar_t *name, const std::wstring &value) {
         if (!WritePrivateProfileStringW(L"mios", name, value.c_str(), path.c_str())) throw std::runtime_error("Save application preferences failed");
     };
-    put(L"host", prefs.connection.host); put(L"user", prefs.connection.user);
-    put(L"key", prefs.connection.key); put(L"known_hosts", prefs.connection.knownHosts);
+    put(L"host", prefs.connection.host);
+    for (const wchar_t *obsolete : {L"user", L"key", L"known_hosts"})
+        if (!WritePrivateProfileStringW(L"mios", obsolete, nullptr, path.c_str())) throw std::runtime_error("Remove obsolete connection preferences failed");
     put(L"transport", prefs.usb ? L"usb" : L"lan");
     put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"height", std::to_wstring(prefs.mode.height));
     put(L"fps", std::to_wstring(prefs.mode.fps)); put(L"bitrate", std::to_wstring(prefs.mode.bitrate));
@@ -117,10 +117,10 @@ static HFONT windowFont(HWND window) {
     return font;
 }
 
-static std::string line(SSH &ssh, size_t limit = 1048576) {
+static std::string line(Transport &stream, size_t limit = 1048576) {
     std::string value;
     char c;
-    while (ssh.read(&c, 1)) {
+    while (stream.read(&c, 1)) {
         if (c == '\n') return value;
         if (value.size() == limit) throw std::runtime_error("Oversized device response");
         value += c;
@@ -128,25 +128,6 @@ static std::string line(SSH &ssh, size_t limit = 1048576) {
     throw std::runtime_error("Device response ended unexpectedly");
 }
 
-static std::wstring startupCommand() {
-    auto [versionData, versionSize] = resource(103);
-    std::string version(static_cast<const char *>(versionData), versionSize);
-    while (!version.empty() && (version.back() == '\n' || version.back() == '\r')) version.pop_back();
-    if (version.size() != 40 || version.find_first_not_of("0123456789abcdef") != std::string::npos) throw std::runtime_error("Invalid embedded runtime version");
-    auto [binary, binarySize] = resource(101); auto [entitlements, entitlementSize] = resource(102);
-    (void)binary; (void)entitlements;
-    return L"set -eu; runtime=\"$HOME/Library/mios/mios-capture\"; "
-        L"if [ ! -x \"$runtime\" ] || [ \"$(\"$runtime\" --version)\" != " + shellQuote(widen(version)) + L" ]; then "
-        L"tmp=$(mktemp -d /tmp/mios-runtime.XXXXXX); "
-        L"trap 'rm -f \"$tmp/component\" \"$tmp/entitlements.plist\"; rmdir \"$tmp\"' EXIT HUP INT TERM; "
-        L"printf 'INSTALL\\n'; head -c " + std::to_wstring(binarySize) + L" > \"$tmp/component\"; "
-        L"head -c " + std::to_wstring(entitlementSize) + L" > \"$tmp/entitlements.plist\"; chmod 700 \"$tmp/component\"; "
-        L"/basebin/ldid -S\"$(jbroot \"$tmp/entitlements.plist\")\" \"$(jbroot \"$tmp/component\")\" >&2; "
-        L"/basebin/fastPathSign \"$(jbroot \"$tmp/component\")\" >&2; "
-        L"mkdir -p \"$HOME/Library/mios\"; mv -f \"$tmp/component\" \"$runtime\"; "
-        L"rm -f \"$tmp/entitlements.plist\"; rmdir \"$tmp\"; trap - EXIT HUP INT TERM; fi; "
-        L"printf 'READY\\n'; \"$runtime\" --capabilities; printf '\\n'; exec \"$runtime\" --serve";
-}
 
 struct App {
     HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
@@ -270,28 +251,14 @@ void App::stream(Preferences prefs) {
             }
             if (!text.empty() && text.rfind("MIOS_", 0) != 0) lastError = text;
         };
-        std::unique_ptr<USB> usb;
-        Connection connection = prefs.connection;
-        if (prefs.usb) {
-            post(L"Discovering USB iPad…");
-            usb = std::make_unique<USB>(cancel.get(), errorLine);
-            connection.hostKeyAlias = connection.host;
-            connection.host = L"127.0.0.1"; connection.port = usb->port;
-        }
-        post(L"Connecting securely…");
-        SSH ssh(connection, startupCommand(), cancel.get(), errorLine);
-        ssh.setTimeout(15000);
+        post(L"Connecting to native mios service…");
+        Transport stream(prefs.connection, prefs.usb, MIOS_VIDEO, cancel.get(), errorLine, window);
+        stream.setTimeout(15000);
         try {
-            std::string response = line(ssh, 64);
-            if (response == "INSTALL") {
-                post(L"Installing the capture component…");
-                for (unsigned id : {101u, 102u}) { auto [bytes, size] = resource(id); ssh.write(bytes, size); }
-                response = line(ssh, 64);
-            }
-            if (response != "READY") throw std::runtime_error("Unexpected capture startup response");
+            if (line(stream, 64) != "READY") throw std::runtime_error("Unexpected native service startup response");
             { std::lock_guard lock(errorMutex); lastError.clear(); }
-            auto capabilities = JsonObject::Parse(widen(line(ssh)));
-            ssh.setTimeout(0);
+            auto capabilities = JsonObject::Parse(widen(line(stream)));
+            stream.setTimeout(0);
             std::vector<Mode> available;
             for (auto entry : capabilities.GetNamedArray(L"encoders")) {
                 auto item = entry.GetObject();
@@ -308,7 +275,7 @@ void App::stream(Preferences prefs) {
             MIOSWireFrame initial{};
             Video video(videoWindow, cancel.get(), &display);
             try {
-                ssh.setActivity(redraw.get(), [&video] { video.redraw(); });
+                stream.setActivity(redraw.get(), [&video] { video.redraw(); });
                 std::set<std::pair<uint32_t, unsigned>> supported, rejected;
                 for (const auto &mode : available) {
                     auto pair = std::make_pair(mode.codec, mode.height);
@@ -326,11 +293,11 @@ void App::stream(Preferences prefs) {
                 if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
                     throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
-                ssh.write(modeMessage, sizeof modeMessage);
+                stream.write(modeMessage, sizeof modeMessage);
                 const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
                 video.measure = diagnostics;
                 if (diagnostics) {
-                    uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; ssh.write(&request, sizeof request);
+                    uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
                 }
                 controller = std::thread([&, this] {
                     try {
@@ -346,7 +313,7 @@ void App::stream(Preferences prefs) {
                             if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
                             if (stopped) { SetEvent(cancel.get()); return; }
                             if (disconnect.load()) {
-                                uint64_t stop = MIOS_CONSUMER_STOP; ssh.write(&stop, sizeof stop); stopped = true; nextHeartbeat = GetTickCount64() + 5000;
+                                uint64_t stop = MIOS_CONSUMER_STOP; stream.write(&stop, sizeof stop); stopped = true; nextHeartbeat = GetTickCount64() + 5000;
                                 continue;
                             }
                             std::optional<MIOSWireMode> pending;
@@ -354,10 +321,10 @@ void App::stream(Preferences prefs) {
                             if (pending) {
                                 const auto &mode = *pending;
                                 uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
-                                ssh.write(packet, sizeof packet);
+                                stream.write(packet, sizeof packet);
                             }
                             if (requestResources.exchange(false)) {
-                                uint64_t request = MIOS_CONSUMER_RESOURCES; ssh.write(&request, sizeof request);
+                                uint64_t request = MIOS_CONSUMER_RESOURCES; stream.write(&request, sizeof request);
                             }
                             now = GetTickCount64();
                             if (now >= nextHeartbeat) {
@@ -366,7 +333,7 @@ void App::stream(Preferences prefs) {
                                 } else {
                                     missed = 0;
                                     uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()};
-                                    clockPending = heartbeat[1]; ssh.write(heartbeat, sizeof heartbeat);
+                                    clockPending = heartbeat[1]; stream.write(heartbeat, sizeof heartbeat);
                                 }
                                 nextHeartbeat = now + 5000;
                             }
@@ -395,7 +362,7 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     uint64_t ackBegin = diagnostics ? clockNS() : 0;
-                    if (!disconnect.load()) ssh.write(&decoded, sizeof decoded);
+                    if (!disconnect.load()) stream.write(&decoded, sizeof decoded);
                     TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
                     if (diagnostics) {
@@ -411,7 +378,7 @@ void App::stream(Preferences prefs) {
                     ++outputFrames;
                     outputNS += clockNS() - outputBegin;
                     gpuPending = false;
-                    ssh.setCompletionDeadline(0);
+                    stream.setCompletionDeadline(0);
                 };
                 auto consume = [&]() {
                     while (!gpuPending) {
@@ -423,15 +390,15 @@ void App::stream(Preferences prefs) {
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
                         gpuPending = true; outputBegin = begin;
-                        ssh.setCompletionDeadline(video.completionDeadline());
+                        stream.setCompletionDeadline(video.completionDeadline());
                         if (video.gpuComplete()) finish();
                     }
                 };
                 auto finishReady = [&]() { while (gpuPending) { finish(); consume(); } };
-                ssh.setActivity(redraw.get(), [&] { video.redraw(); finish(); consume(); });
-                ssh.setCompletion(video.completionEvent(), [&] { finish(); consume(); });
+                stream.setActivity(redraw.get(), [&] { video.redraw(); finish(); consume(); });
+                stream.setCompletion(video.completionEvent(), [&] { finish(); consume(); });
                 MIOSWireFrame frame;
-                while (ssh.read(&frame, sizeof frame, true)) {
+                while (stream.read(&frame, sizeof frame, true)) {
                     uint64_t headerRead = diagnostics ? clockNS() : 0;
                     validate(frame, received);
                     if (frame.magic == MIOS_BOUNDARY_MAGIC) {
@@ -442,7 +409,7 @@ void App::stream(Preferences prefs) {
                     }
                     video.configure(frame);
                     auto *bytes = video.input(frame.bytes);
-                    ssh.read(bytes, frame.bytes);
+                    stream.read(bytes, frame.bytes);
                     uint64_t payloadRead = diagnostics ? clockNS() : 0;
                     uint64_t waitBegin = diagnostics ? clockNS() : 0;
                     finishReady();
@@ -478,9 +445,9 @@ void App::stream(Preferences prefs) {
                 finishReady(); video.drain(); consume(); finishReady();
                 if (decoded != received) throw std::runtime_error("Decoder did not consume all delivered frames");
                 SetEvent(workerDone.get()); controller.join();
-                ssh.setActivity(nullptr, {});
-                ssh.setCompletion(nullptr, {});
-                if (ssh.wait()) throw std::runtime_error("The native capture component exited with an error");
+                stream.setActivity(nullptr, {});
+                stream.setCompletion(nullptr, {});
+                if (stream.wait()) throw std::runtime_error("The native capture component exited with an error");
                 if (!disconnect.load()) throw std::runtime_error("The device ended the stream unexpectedly");
             } catch (...) { video.waitForGPU(); throw; }
         } catch (...) {
@@ -562,39 +529,33 @@ void App::audioStream(Preferences prefs) {
         auto errorLine = [&](const std::string &text) {
             if (!text.empty() && !text.starts_with("MIOS_")) { std::lock_guard lock(errorMutex); lastError = text; }
         };
-        Connection connection = prefs.connection;
-        std::unique_ptr<USB> usb;
-        if (prefs.usb) {
-            usb = std::make_unique<USB>(audioCancel.get(), errorLine);
-            connection.hostKeyAlias = connection.host; connection.host = L"127.0.0.1"; connection.port = usb->port;
-        }
-        SSH ssh(connection, L"exec \"$HOME/Library/mios/mios-capture\" --audio", audioCancel.get(), errorLine);
-        ssh.setTimeout(15000);
-        MIOSWireAudioFormat format{}; ssh.read(&format, sizeof format);
+        Transport stream(prefs.connection, prefs.usb, MIOS_AUDIO, audioCancel.get(), errorLine);
+        stream.setTimeout(15000);
+        MIOSWireAudioFormat format{}; stream.read(&format, sizeof format);
         AudioOutput output(format, prefs.audioDevice); output.setVolume(prefs.volume / 100.f, prefs.mute);
         bool stopping = false, announced = false;
         auto commandAudio = [&] {
             if (audioStopRequested.load()) {
-                if (!stopping) { ssh.finishInput(); ssh.setTimeout(5000); stopping = true; output.stop(); }
+                if (!stopping) { stream.finishInput(); stream.setTimeout(5000); stopping = true; output.stop(); }
                 return;
             }
             std::optional<std::pair<unsigned, bool>> change;
             { std::lock_guard lock(audioMutex); change = std::exchange(audioChange, std::nullopt); }
             if (change) output.setVolume(change->first / 100.f, change->second);
         };
-        ssh.setActivity(audioCommand.get(), commandAudio);
-        ssh.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
+        stream.setActivity(audioCommand.get(), commandAudio);
+        stream.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
         audioActive = true; commandAudio();
-        if (!stopping) { uint64_t start = MIOS_AUDIO_START; ssh.write(&start, sizeof start); }
+        if (!stopping) { uint64_t start = MIOS_AUDIO_START; stream.write(&start, sizeof start); }
         for (;;) {
             if (audioStopRequested.load()) commandAudio();
             MIOSWireAudioBlock block{};
-            if (!ssh.read(&block, sizeof block, true)) break;
+            if (!stream.read(&block, sizeof block, true)) break;
             if (block.magic != MIOS_AUDIO_BLOCK_MAGIC || !block.bytes || block.bytes > 4096 || block.bytes % 8)
                 throw std::runtime_error("Invalid system audio packet");
             if (stopping) {
                 std::array<std::byte, 4096> discarded;
-                ssh.read(discarded.data(), block.bytes);
+                stream.read(discarded.data(), block.bytes);
                 continue;
             }
             output.pump();
@@ -610,10 +571,10 @@ void App::audioStream(Preferences prefs) {
             // The playback slot remains owned until all its samples reach WASAPI.
             if (stopping) {
                 std::array<std::byte, 4096> discarded;
-                ssh.read(discarded.data(), block.bytes);
+                stream.read(discarded.data(), block.bytes);
                 continue;
             }
-            ssh.read(output.buffer(), block.bytes);
+            stream.read(output.buffer(), block.bytes);
             if (!stopping) {
                 output.submit(block);
                 if (!announced && output.submittedFrames) {
@@ -621,8 +582,8 @@ void App::audioStream(Preferences prefs) {
                 }
             }
         }
-        ssh.setActivity(nullptr, {}); ssh.setCompletion(nullptr, {}); output.stop();
-        if (ssh.wait()) throw std::runtime_error("The iPad audio service exited with an error");
+        stream.setActivity(nullptr, {}); stream.setCompletion(nullptr, {}); output.stop();
+        if (stream.wait()) throw std::runtime_error("The iPad audio service exited with an error");
         if (!audioStopRequested.load()) throw std::runtime_error("The iPad ended its audio stream unexpectedly");
     } catch (const winrt::hresult_error &error) {
         if (!audioStopRequested.load()) post(L"Audio failed: " + std::wstring(error.message()), AudioStatusMessage);
@@ -640,9 +601,11 @@ void App::audioStream(Preferences prefs) {
 
 void App::connect() {
     if (running) return;
-    if (preferences.connection.host.empty() || preferences.connection.user.empty() ||
-        !std::filesystem::is_regular_file(preferences.connection.key) || !std::filesystem::is_regular_file(preferences.connection.knownHosts)) {
-        showSettings(); SetWindowTextW(status, L"Choose the device address, account, SSH key and trusted host file in Settings."); return;
+    preferences.usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
+    preferences.connection.host = content(GetDlgItem(window, QuickHost));
+    save(preferences);
+    if (!preferences.usb && preferences.connection.host.empty()) {
+        showSettings(); SetWindowTextW(status, L"Enter the iPad’s Wi-Fi address in Settings, or choose USB."); return;
     }
     if (worker.joinable()) worker.join();
     sessionConnection = preferences.connection; sessionUSB = preferences.usb;
@@ -700,8 +663,7 @@ void App::fillModes(bool preserveSelection) {
 
 void App::apply() {
     Preferences next = preferences;
-    next.connection.host = content(field(HostField)); next.connection.user = content(field(UserField));
-    next.connection.key = content(field(KeyField)); next.connection.knownHosts = content(field(TrustField));
+    next.connection.host = content(field(HostField));
     next.usb = selected(field(TransportField)) == 0;
     next.rotation = static_cast<unsigned>(selected(field(RotationField)));
     next.stretch = selected(field(AspectField)) != 0;
@@ -712,8 +674,7 @@ void App::apply() {
     }
     save(next);
     bool streamChanged = next.mode != preferences.mode;
-    bool connectionChanged = next.usb != preferences.usb || next.connection.host != preferences.connection.host ||
-        next.connection.user != preferences.connection.user || next.connection.key != preferences.connection.key || next.connection.knownHosts != preferences.connection.knownHosts;
+    bool connectionChanged = next.usb != preferences.usb || next.connection.host != preferences.connection.host;
     if (running && streamChanged) {
         { std::lock_guard lock(mutex); change = next.mode.wire(); }
         SetEvent(command.get());
@@ -721,6 +682,8 @@ void App::apply() {
     display.rotation = next.rotation; display.stretch = next.stretch;
     SetEvent(redraw.get());
     preferences = next;
+    SendMessageW(GetDlgItem(window, QuickTransport), CB_SETCURSEL, preferences.usb ? 0 : 1, 0);
+    SetWindowTextW(GetDlgItem(window, QuickHost), preferences.connection.host.c_str());
     if (!running) SetWindowTextW(status, L"Settings saved. Ready to connect.");
     else if (connectionChanged) SetWindowTextW(status, L"Connection settings saved. Reconnect to apply them.");
     else if (streamChanged) SetWindowTextW(status, L"Applying stream settings…");
@@ -791,8 +754,11 @@ void App::layout() {
     }
     ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(status, scale(12), rect.bottom - scale(28), (std::max)(1L, rect.right - scale(24)), scale(24), TRUE);
-    MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(50), rect.right,
-        (std::max)(1L, rect.bottom - (fullscreen ? 0 : scale(82))), TRUE);
+    for (int id : {QuickTransport, QuickHost}) ShowWindow(GetDlgItem(window, id), fullscreen ? SW_HIDE : SW_SHOW);
+    MoveWindow(GetDlgItem(window, QuickTransport), scale(12), scale(50), scale(110), scale(180), TRUE);
+    MoveWindow(GetDlgItem(window, QuickHost), scale(134), scale(50), (std::max)(1L, rect.right - scale(146)), scale(28), TRUE);
+    MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(90), rect.right,
+        (std::max)(1L, rect.bottom - (fullscreen ? 0 : scale(122))), TRUE);
     SetEvent(redraw.get());
 }
 
@@ -828,6 +794,19 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
             return 0;
         }
         if (message == WM_MOUSEMOVE && app->touching) { app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true, true); return 0; }
+        if (message == WM_MOUSEWHEEL && app->input && app->input->active() && !app->touching) {
+            POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if (!ScreenToClient(window, &point)) throw std::runtime_error("Map wheel position failed");
+            RECT rect; if (!GetClientRect(window, &rect)) throw std::runtime_error("Read wheel gesture bounds failed");
+            LONG delta = MulDiv(GET_WHEEL_DELTA_WPARAM(w), std::max(1L, rect.bottom / 4), WHEEL_DELTA);
+            if (app->touch(point.x, point.y, true)) {
+                app->touching = true;
+                app->touch(point.x, point.y - delta, true, true);
+                app->touch(point.x, point.y - delta, false);
+                app->touching = false;
+            }
+            return 0;
+        }
         if (message == WM_LBUTTONUP && app->touching) {
             app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); app->touching = false; app->pinching = false; ReleaseCapture(); return 0;
         }
@@ -865,15 +844,6 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
                 (LOWORD(w) == AudioDeviceField && HIWORD(w) == CBN_SELCHANGE)) { app->applyAudio(); return 0; }
             if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) >= CodecField && LOWORD(w) <= FPSField) { app->fillModes(true); return 0; }
             if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
-            if (LOWORD(w) == KeyBrowse || LOWORD(w) == TrustBrowse) {
-                wchar_t path[32768]{};
-                OPENFILENAMEW dialog{sizeof dialog}; dialog.hwndOwner = window; dialog.lpstrFile = path;
-                dialog.nMaxFile = static_cast<DWORD>(std::size(path)); dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
-                dialog.lpstrTitle = LOWORD(w) == KeyBrowse ? L"Choose the enrolled private SSH key" : L"Choose the trusted SSH hosts file";
-                if (GetOpenFileNameW(&dialog)) SetWindowTextW(app->field(LOWORD(w) == KeyBrowse ? KeyField : TrustField), path);
-                else if (CommDlgExtendedError()) throw std::runtime_error("Open credential file picker failed");
-                return 0;
-            }
         }
         if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
             HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(240,240,240) : RGB(20,20,20));
@@ -889,16 +859,16 @@ void App::layoutSettings() {
     bool audioPage = TabCtrl_GetCurSel(field(SettingsTab)) == 1;
     MoveWindow(field(SettingsTab), scale(12), scale(12), scale(616), scale(530), TRUE);
     for (int i = 0; i < 11; ++i) {
+        if (i >= 2 && i <= 4) continue;
+        int row = i > 4 ? i - 3 : i;
         ShowWindow(GetDlgItem(settings, 400 + i), audioPage ? SW_HIDE : SW_SHOW);
         ShowWindow(field(TransportField + i), audioPage ? SW_HIDE : SW_SHOW);
-        MoveWindow(GetDlgItem(settings, 400 + i), scale(20), scale(68 + 42 * i), scale(140), scale(24), TRUE);
-        bool edit = i >= 1 && i <= 4;
-        MoveWindow(field(TransportField + i), scale(166), scale(64 + 42 * i), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
+        MoveWindow(GetDlgItem(settings, 400 + i), scale(20), scale(68 + 42 * row), scale(140), scale(24), TRUE);
+        bool edit = i == 1;
+        MoveWindow(field(TransportField + i), scale(166), scale(64 + 42 * row), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
     }
-    for (int id : {KeyBrowse, TrustBrowse, ApplyButton}) ShowWindow(field(id), audioPage ? SW_HIDE : SW_SHOW);
+    for (int id : {ApplyButton}) ShowWindow(field(id), audioPage ? SW_HIDE : SW_SHOW);
     for (int id : std::array<int, 7>{AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413}) ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
-    MoveWindow(field(KeyBrowse), scale(546), scale(190), scale(70), scale(28), TRUE);
-    MoveWindow(field(TrustBrowse), scale(546), scale(232), scale(70), scale(28), TRUE);
     MoveWindow(field(AudioField), scale(30), scale(72), scale(566), scale(28), TRUE);
     MoveWindow(GetDlgItem(settings, 412), scale(30), scale(122), scale(130), scale(24), TRUE);
     MoveWindow(field(VolumeField), scale(166), scale(116), scale(320), scale(34), TRUE);
@@ -920,15 +890,13 @@ void App::showSettings() {
         TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Connection and video");
         TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
         tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
-        const wchar_t *labels[] = {L"Connection", L"Device address", L"SSH account", L"Private key", L"Trusted hosts", L"Codec", L"Stream resolution", L"Frame rate", L"Bitrate", L"Display rotation", L"Scaling"};
+        const wchar_t *labels[] = {L"Connection", L"Device address", L"", L"", L"", L"Codec", L"Stream resolution", L"Frame rate", L"Bitrate", L"Display rotation", L"Scaling"};
         for (int i = 0; i < 11; ++i) {
+            if (i >= 2 && i <= 4) continue;
             control(settings, 400 + i, L"STATIC", labels[i], 0, settingsFont);
-            bool edit = i >= 1 && i <= 4;
+            bool edit = i == 1;
             control(settings, TransportField + i, edit ? L"EDIT" : L"COMBOBOX", L"",
                 WS_TABSTOP | (edit ? WS_BORDER | ES_AUTOHSCROLL : CBS_DROPDOWNLIST | WS_VSCROLL), settingsFont);
-        }
-        for (int id : {KeyBrowse, TrustBrowse}) {
-            control(settings, id, L"BUTTON", L"Browse…", WS_TABSTOP, settingsFont);
         }
         control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);
         control(settings, AudioField, L"BUTTON", L"Play iPad system audio", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
@@ -944,8 +912,7 @@ void App::showSettings() {
         SendMessageW(field(VolumeField), TBM_SETPOS, TRUE, preferences.volume);
         addChoice(field(TransportField), L"USB", 0); addChoice(field(TransportField), L"Local network", 1);
         selectChoice(field(TransportField), preferences.usb ? 0 : 1);
-        SetWindowTextW(field(HostField), preferences.connection.host.c_str()); SetWindowTextW(field(UserField), preferences.connection.user.c_str());
-        SetWindowTextW(field(KeyField), preferences.connection.key.c_str()); SetWindowTextW(field(TrustField), preferences.connection.knownHosts.c_str());
+        SetWindowTextW(field(HostField), preferences.connection.host.c_str());
         for (unsigned rotation = 0; rotation < 4; ++rotation) addChoice(field(RotationField), std::to_wstring(rotation * 90) + L"°", rotation);
         selectChoice(field(RotationField), preferences.rotation);
         addChoice(field(AspectField), L"Fit — preserve aspect ratio", 0); addChoice(field(AspectField), L"Fill — stretch to window", 1);
@@ -967,6 +934,12 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             return 0;
         }
         case WM_SYSCOMMAND:
+            if ((w & 0xfff0) == ForgetCommand) {
+                if (app->running) throw std::runtime_error("Disconnect before revoking pairing");
+                Handle cancel(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                Transport::forget(app->preferences.connection, app->preferences.usb, cancel.get());
+                app->post(L"Pairing revoked. Connect to approve a new pairing."); return 0;
+            }
             if ((w & 0xfff0) == AboutCommand) {
                 MessageBoxW(window, L"mios native iPad mirroring\nDeveloped by escapealtdelete.\n\nUses FFmpeg libraries under LGPL version 2.1 or later.\nSource, licences and compatible-library replacement instructions:\ngithub.com/EscapeAltDelete/mios", L"About mios", MB_OK | MB_ICONINFORMATION);
                 return 0;
@@ -988,7 +961,10 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 break;
             }
             return 0;
-        case StreamStartedMessage: EnableWindow(GetDlgItem(window, ControlButton), TRUE); app->startAudio(); return 0;
+        case StreamStartedMessage:
+            EnableWindow(GetDlgItem(window, ControlButton), TRUE);
+            SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_CHECKED, 0);
+            app->startControl(); app->startAudio(); return 0;
         case GeometryMessage:
             if (app->sourceGeometry != w) { app->releaseInput(); app->sourceGeometry = w; }
             return 0;
@@ -1125,11 +1101,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
         if (!app.window) throw std::runtime_error("Create application window failed");
         HMENU systemMenu = GetSystemMenu(app.window, FALSE);
-        if (!systemMenu || !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
+        if (!systemMenu || !AppendMenuW(systemMenu, MF_STRING, ForgetCommand, L"Revoke device pairing") ||
+            !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
             throw std::runtime_error("Create application information menu failed");
         app.font = windowFont(app.window);
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
         for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
+        HWND transport = control(app.window, QuickTransport, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, app.font);
+        addChoice(transport, L"USB", 0); addChoice(transport, L"Wi-Fi", 1);
+        SendMessageW(transport, CB_SETCURSEL, app.preferences.usb ? 0 : 1, 0);
+        HWND address = control(app.window, QuickHost, L"EDIT", app.preferences.connection.host.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, app.font);
+        SendMessageW(address, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad Wi-Fi IPv4 address (USB detects automatically)"));
           control(app.window, ControlButton, L"BUTTON", L"Control", WS_TABSTOP | BS_AUTOCHECKBOX, app.font);
           EnableWindow(GetDlgItem(app.window, ControlButton), FALSE);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);

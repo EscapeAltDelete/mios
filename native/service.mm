@@ -1,0 +1,296 @@
+#import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#include "../common/tls.h"
+#include "../common/rtp.h"
+#include <sys/socket.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#include <set>
+#include <memory>
+
+static volatile sig_atomic_t terminateService, reloadClients, reapClients;
+static void serviceSignal(int value) {
+    if (value == SIGCHLD) reapClients = 1;
+    else if (value == SIGHUP) reloadClients = 1;
+    else terminateService = 1;
+}
+static void require(bool valid, const char *message) { if (!valid) throw std::runtime_error(message); }
+static void nonblocking(int fd) { require(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0, "Configure nonblocking service I/O"); }
+static void tlsWrite(SSL *tls, const void *data, size_t size) {
+    auto *bytes = static_cast<const unsigned char *>(data);
+    while (size) { int count = SSL_write(tls, bytes, static_cast<int>(std::min(size, size_t(16384)))); require(count > 0, "Write secure service message"); bytes += count; size -= count; }
+}
+static void tlsRead(SSL *tls, void *data, size_t size) {
+    auto *bytes = static_cast<unsigned char *>(data);
+    while (size) { int count = SSL_read(tls, bytes, static_cast<int>(size)); require(count > 0, "Read secure service request"); bytes += count; size -= count; }
+}
+static void record(std::vector<unsigned char> &output, unsigned type, const void *bytes, unsigned size) {
+    MIOSRecord header{type, size};
+    output.resize(sizeof header + size); std::memcpy(output.data(), &header, sizeof header);
+    if (size) std::memcpy(output.data() + sizeof header, bytes, size);
+}
+
+static bool approvePair(SSL *tls, NSString *directory, const unsigned char peer[32]) {
+    NSString *lockPath = [directory stringByAppendingPathComponent:@"pair.lock"];
+    int lock = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lock < 0) return false;
+    bool accepted = false;
+    if (flock(lock, LOCK_EX | LOCK_NB) == 0) {
+        char code[40];
+        if (miosPairCode(tls, code)) {
+            NSString *message = [NSString stringWithFormat:@"Only approve if Windows shows exactly this code:\n\n%s\n\nApproving replaces the previously paired computer and permits screen, audio and touch access.", code];
+            CFOptionFlags response = 0;
+            SInt32 error = CFUserNotificationDisplayAlert(45, kCFUserNotificationPlainAlertLevel, NULL, NULL, NULL,
+                CFSTR("Pair mios with this computer?"), (__bridge CFStringRef)message, CFSTR("Reject"), CFSTR("Approve"), NULL, &response);
+            unsigned char confirmation = 0;
+            if (!error && (response & 3) == kCFUserNotificationAlternateResponse) {
+                tlsRead(tls, &confirmation, 1);
+                if (confirmation == 1) {
+                    NSData *pin = [NSData dataWithBytes:peer length:32];
+                    accepted = [pin writeToFile:[directory stringByAppendingPathComponent:@"peer"] options:NSDataWritingAtomic error:NULL];
+                }
+            }
+        }
+    }
+    close(lock);
+    return accepted;
+}
+
+static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const unsigned char peer[32]) {
+    sockaddr_in address{}; socklen_t length = sizeof address;
+    require(getpeername(SSL_get_fd(control), reinterpret_cast<sockaddr *>(&address), &length) == 0, "Read authenticated network peer");
+    socket = ::socket(AF_INET, SOCK_DGRAM, 0); require(socket >= 0, "Create DTLS socket");
+    sockaddr_in local{}; local.sin_family = AF_INET;
+    require(bind(socket, reinterpret_cast<sockaddr *>(&local), sizeof local) == 0, "Bind DTLS service");
+    length = sizeof local; require(getsockname(socket, reinterpret_cast<sockaddr *>(&local), &length) == 0, "Read DTLS service port");
+    uint32_t port = ntohs(local.sin_port); tlsWrite(control, &port, sizeof port);
+    timeval timeout{5, 0}; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    unsigned char first[1500]; sockaddr_in source{}; length = sizeof source;
+    ssize_t count = recvfrom(socket, first, sizeof first, MSG_PEEK, reinterpret_cast<sockaddr *>(&source), &length);
+    require(count > 0 && source.sin_addr.s_addr == address.sin_addr.s_addr, "DTLS peer did not match authenticated connection");
+    require(connect(socket, reinterpret_cast<sockaddr *>(&source), sizeof source) == 0, "Connect DTLS peer");
+    SSL *tls = SSL_new(context); require(tls != nullptr, "Create DTLS session");
+    BIO *bio = BIO_new_dgram(socket, BIO_NOCLOSE);
+    if (!bio) { SSL_free(tls); throw std::runtime_error("Create DTLS datagram BIO"); }
+    BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, &source); BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_RECV_TIMEOUT, 0, &timeout);
+    SSL_set_bio(tls, bio, bio); SSL_set_mtu(tls, 1200);
+    if (SSL_accept(tls) != 1) { SSL_free(tls); throw std::runtime_error("Authenticate DTLS session"); }
+    X509 *certificate = SSL_get1_peer_certificate(tls); unsigned char actual[32];
+    bool valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(peer, actual, 32) == 0;
+    X509_free(certificate);
+    if (!valid) { SSL_free(tls); throw std::runtime_error("DTLS identity differs from paired control identity"); }
+    nonblocking(socket);
+    return tls;
+}
+
+static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls) {
+    int pipes[3][2];
+    for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
+    pid_t child = fork(); require(child >= 0, "Start isolated native worker");
+    if (!child) {
+        dup2(pipes[0][0], 0); dup2(pipes[1][1], 1); dup2(pipes[2][1], 2);
+        for (auto &p : pipes) { close(p[0]); close(p[1]); }
+        close(network); if (udp >= 0) close(udp);
+        execl(executable, executable, channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input", NULL);
+        _exit(127);
+    }
+    close(pipes[0][0]); close(pipes[1][1]); close(pipes[2][1]);
+    int input = pipes[0][1], output = pipes[1][0], errors = pipes[2][0];
+    std::vector<unsigned char> outgoing, incoming, media, workerControl, requests;
+    size_t sent = 0, written = 0;
+    bool outputOpen = true, errorsOpen = true, networkOpen = true;
+    bool finishInput = false;
+    unsigned startup = channel == MIOS_VIDEO ? 2u : 0u;
+    unsigned formatRemaining = channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
+    std::unique_ptr<SecureRTP> security;
+    std::unique_ptr<RTPSender> sender;
+    if (dtls) { security = std::make_unique<SecureRTP>(dtls, true); sender = std::make_unique<RTPSender>(*security); }
+    nonblocking(network); nonblocking(input); nonblocking(output); nonblocking(errors);
+    auto command = [&](uint64_t value) {
+        auto *p = reinterpret_cast<unsigned char *>(&value); incoming.insert(incoming.end(), p, p + sizeof value);
+    };
+    try {
+        while (!terminateService && (outputOpen || errorsOpen || sent < outgoing.size())) {
+            pollfd fds[] = {{network, static_cast<short>((incoming.size() == written ? POLLIN : 0) | (sent < outgoing.size() ? POLLOUT : 0)), 0},
+                {input, static_cast<short>(written < incoming.size() ? POLLOUT : 0), 0},
+                {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0},
+                {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0}};
+            int ready = SSL_pending(tls) && incoming.size() == written ? 1 : poll(fds, 4, -1);
+            if (ready < 0 && errno == EINTR) { if (terminateService) { networkOpen = false; break; } continue; }
+            require(ready >= 0, "Wait for native service I/O");
+            if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) || (SSL_pending(tls) && incoming.size() == written)) {
+                unsigned char bytes[16384]; int count = SSL_read(tls, bytes, sizeof bytes);
+                if (count > 0) {
+                    requests.insert(requests.end(), bytes, bytes + count);
+                    while (requests.size() >= sizeof(MIOSRecord)) {
+                        MIOSRecord request; std::memcpy(&request, requests.data(), sizeof request);
+                        require(request.size <= 16384 && (request.type == MIOS_DATA || (request.type == 4 && !request.size)), "Invalid client service record");
+                        if (requests.size() < sizeof request + request.size) break;
+                        if (request.type == 4) finishInput = true;
+                        else {
+                            require(!finishInput, "Input after service shutdown");
+                            auto begin = requests.begin() + sizeof request;
+                            if (dtls && channel == MIOS_VIDEO) workerControl.insert(workerControl.end(), begin, begin + request.size);
+                            else incoming.insert(incoming.end(), begin, begin + request.size);
+                        }
+                        requests.erase(requests.begin(), requests.begin() + sizeof request + request.size);
+                    }
+                    if (dtls && channel == MIOS_VIDEO) {
+                        while (workerControl.size() >= 8) {
+                            uint64_t value; std::memcpy(&value, workerControl.data(), 8);
+                            size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK || value == MIOS_CONSUMER_BITRATE ? 16 : 8;
+                            if (workerControl.size() < length) break;
+                            if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
+                            workerControl.erase(workerControl.begin(), workerControl.begin() + length);
+                        }
+                    }
+                } else if (SSL_get_error(tls, count) != SSL_ERROR_WANT_READ && SSL_get_error(tls, count) != SSL_ERROR_WANT_WRITE) { networkOpen = false; break; }
+            }
+            if (sent < outgoing.size()) {
+                int count = SSL_write(tls, outgoing.data() + sent, static_cast<int>(outgoing.size() - sent));
+                if (count > 0) sent += static_cast<size_t>(count);
+                else require(SSL_get_error(tls, count) == SSL_ERROR_WANT_READ || SSL_get_error(tls, count) == SSL_ERROR_WANT_WRITE, "Write native service record");
+            }
+            if (fds[1].revents & (POLLOUT | POLLERR)) {
+                ssize_t count = write(input, incoming.data() + written, incoming.size() - written);
+                if (count > 0) { written += static_cast<size_t>(count); if (written == incoming.size()) { incoming.clear(); written = 0; } }
+                else require(errno == EINTR || errno == EAGAIN, "Write native worker command");
+            }
+            if (finishInput && incoming.empty() && input >= 0) { close(input); input = -1; }
+            for (unsigned index = 2; index < 4 && sent == outgoing.size(); ++index) {
+                bool &open = index == 2 ? outputOpen : errorsOpen;
+                if (!open || !(fds[index].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                unsigned char bytes[16384]; ssize_t count = read(fds[index].fd, bytes, sizeof bytes);
+                if (!count) { open = false; continue; }
+                if (count < 0) { require(errno == EINTR || errno == EAGAIN, "Read native worker output"); continue; }
+                sent = 0;
+                if (index == 3 || !dtls) { record(outgoing, index == 3 ? MIOS_STATUS : MIOS_DATA, bytes, static_cast<unsigned>(count)); continue; }
+                unsigned at = 0;
+                if (startup) {
+                    while (at < static_cast<unsigned>(count) && startup) if (bytes[at++] == '\n') --startup;
+                    record(outgoing, MIOS_DATA, bytes, at);
+                } else if (formatRemaining) {
+                    at = std::min(formatRemaining, static_cast<unsigned>(count)); formatRemaining -= at;
+                    record(outgoing, MIOS_DATA, bytes, at);
+                }
+                media.insert(media.end(), bytes + at, bytes + count);
+                size_t header = channel == MIOS_VIDEO ? sizeof(MIOSWireFrame) : sizeof(MIOSWireAudioBlock);
+                while (!startup && !formatRemaining && media.size() >= header) {
+                    uint32_t size, magic; std::memcpy(&magic, media.data(), 4); std::memcpy(&size, media.data() + 4, 4);
+                    require(size <= (channel == MIOS_VIDEO ? MIOS_MAX_ACCESS_UNIT : 4096), "Oversized native media frame");
+                    if (media.size() < header + size) break;
+                    if (magic != MIOS_BOUNDARY_MAGIC) {
+                        uint32_t timestamp; uint64_t seq; std::memcpy(&seq, media.data() + 8, 8);
+                        unsigned codec = 0;
+                        if (channel == MIOS_VIDEO) {
+                            MIOSWireFrame frame; std::memcpy(&frame, media.data(), sizeof frame); codec = frame.codec;
+                            timestamp = static_cast<uint32_t>(frame.presentation_ns / 100000 * 9);
+                        } else {
+                            MIOSWireAudioBlock block; std::memcpy(&block, media.data(), sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
+                        }
+                        bool delivered = sender->send(media.data(), static_cast<unsigned>(header), media.data() + header, size, codec, timestamp,
+                            [&](const void *p, int n) { return send(udp, p, static_cast<size_t>(n), 0) == n; });
+                        if (channel == MIOS_VIDEO) { command(seq); if (!delivered) command(MIOS_CONSUMER_KEYFRAME); }
+                    }
+                    media.erase(media.begin(), media.begin() + header + size);
+                }
+            }
+        }
+    } catch (...) { networkOpen = false; }
+    if (terminateService) networkOpen = false;
+    if (input >= 0) close(input);
+    close(output); close(errors);
+    if (!networkOpen) kill(child, SIGTERM);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (networkOpen) {
+        int flags = fcntl(network, F_GETFL); fcntl(network, F_SETFL, flags & ~O_NONBLOCK);
+        uint32_t code = WIFEXITED(status) ? static_cast<uint32_t>(WEXITSTATUS(status)) : 1;
+        MIOSRecord end{MIOS_EXIT, sizeof code}; tlsWrite(tls, &end, sizeof end); tlsWrite(tls, &code, sizeof code);
+    }
+}
+
+static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString *state, const char *executable) {
+    SSL *tls = SSL_new(context), *dtls = nullptr; int udp = -1;
+    try {
+        require(tls != nullptr && SSL_set_fd(tls, socket), "Create secure service connection");
+        timeval timeout{8, 0}; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout); setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+        require(SSL_accept(tls) == 1, "Authenticate service handshake");
+        X509 *certificate = SSL_get1_peer_certificate(tls); unsigned char peer[32];
+        bool valid = miosFingerprint(certificate, peer); X509_free(certificate); require(valid, "Missing client identity");
+        uint32_t request[3]; tlsRead(tls, request, sizeof request);
+        require(request[0] == MIOS_SERVICE_MAGIC && request[1] >= MIOS_VIDEO && request[1] <= MIOS_REVOKE && request[2] <= 1, "Unsupported native service request");
+        NSData *pin = [NSData dataWithContentsOfFile:[state stringByAppendingPathComponent:@"peer"]];
+        bool authorized = pin.length == 32 && CRYPTO_memcmp(pin.bytes, peer, 32) == 0;
+        if (request[1] == MIOS_PAIR) {
+            timeout.tv_sec = 50; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+            bool approved = approvePair(tls, state, peer); unsigned char result = approved ? 1 : 0;
+            tlsWrite(tls, &result, 1); if (approved) kill(getppid(), SIGHUP);
+        } else {
+            require(authorized, "Computer is not paired");
+            if (request[1] == MIOS_REVOKE) {
+                require(unlink([[state stringByAppendingPathComponent:@"peer"] fileSystemRepresentation]) == 0, "Revoke paired computer");
+                unsigned char result = 1; tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);
+            } else {
+                if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }
+                bridge(tls, socket, executable, request[1], udp, dtls);
+            }
+        }
+    } catch (const std::exception &) { /* No private peer data or credentials enter persistent logs. */ }
+    SSL_free(dtls); SSL_free(tls); if (udp >= 0) close(udp); close(socket);
+}
+
+extern "C" int serveDaemon(const char *directory, const char *executable) {
+    @autoreleasepool {
+        umask(0077);
+        SSL_CTX *context = nullptr, *datagram = nullptr; int listener = -1;
+        std::set<pid_t> clients;
+        try {
+            NSString *state = [NSString stringWithUTF8String:directory];
+            require([[NSFileManager defaultManager] createDirectoryAtPath:state withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL], "Create native service state");
+            NSString *identityPath = [state stringByAppendingPathComponent:@"identity.pem"];
+            NSData *identity = [NSData dataWithContentsOfFile:identityPath];
+            if (!identity) {
+                BIO *pem = miosNewIdentity(); require(pem != nullptr, "Create service identity"); char *bytes = nullptr; long size = BIO_get_mem_data(pem, &bytes);
+                identity = [NSData dataWithBytes:bytes length:static_cast<NSUInteger>(size)];
+                bool saved = [identity writeToFile:identityPath options:NSDataWritingAtomic error:NULL]; BIO_free(pem); require(saved, "Save service identity");
+            }
+            context = miosContext(1); datagram = miosDatagramContext(1);
+            require(context && datagram && miosIdentity(context, identity.bytes, static_cast<int>(identity.length)) &&
+                miosIdentity(datagram, identity.bytes, static_cast<int>(identity.length)) && srtp_init() == srtp_err_status_ok, "Initialize native transport security");
+            listener = socket(AF_INET, SOCK_STREAM, 0); require(listener >= 0, "Create native service listener");
+            int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+            sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(MIOS_SERVICE_PORT);
+            require(bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0 && listen(listener, 8) == 0, "Listen on native service port");
+            struct sigaction action{}; action.sa_handler = serviceSignal; sigemptyset(&action.sa_mask);
+            for (int value : {SIGTERM, SIGINT, SIGHUP, SIGCHLD}) sigaction(value, &action, nullptr);
+            while (!terminateService) {
+                if (reloadClients) { for (pid_t pid : clients) kill(pid, SIGTERM); reloadClients = 0; }
+                if (reapClients) { int status; pid_t pid; while ((pid = waitpid(-1, &status, WNOHANG)) > 0) clients.erase(pid); reapClients = 0; }
+                pollfd ready{listener, POLLIN, 0}; int result = poll(&ready, 1, -1);
+                if (result < 0 && errno == EINTR) continue;
+                require(result > 0, "Wait for service connection");
+                int socket = accept(listener, nullptr, nullptr);
+                if (socket < 0 && errno == EINTR) continue;
+                require(socket >= 0, "Accept native connection");
+                if (clients.size() >= 12) { close(socket); continue; }
+                setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+                pid_t child = fork();
+                if (!child) { close(listener); terminateService = 0; signal(SIGCHLD, SIG_DFL); signal(SIGHUP, SIG_IGN); connection(socket, context, datagram, state, executable); _exit(0); }
+                close(socket); require(child > 0, "Start native connection"); clients.insert(child);
+            }
+        } catch (const std::exception &error) { fprintf(stderr, "mios service: %s\n", error.what()); terminateService = 1; }
+        if (listener >= 0) close(listener);
+        for (pid_t pid : clients) kill(pid, SIGTERM);
+        SSL_CTX_free(datagram); SSL_CTX_free(context);
+        return 0;
+    }
+}

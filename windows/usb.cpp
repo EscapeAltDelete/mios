@@ -1,4 +1,5 @@
 #include "usb.h"
+#include "../common/tls.h"
 #include <ws2tcpip.h>
 #include <xmllite.h>
 #include <shlwapi.h>
@@ -40,11 +41,16 @@ static std::map<std::wstring, std::wstring> message(SOCKET socket) {
     uint32_t header[4]; readBytes(socket, header, sizeof header);
     if (header[0] < 16 || header[0] > 1048576 || header[1] != 1 || header[2] != 8) throw std::runtime_error("Invalid USB mux message");
     std::vector<BYTE> bytes(header[0] - 16); readBytes(socket, bytes.data(), static_cast<int>(bytes.size()));
+    std::string xml(bytes.begin(), bytes.end());
+    const std::string doctype = "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">";
+    auto dtd = xml.find(doctype);
+    if (dtd != std::string::npos) xml.erase(dtd, doctype.size());
+    bytes.assign(xml.begin(), xml.end());
     Microsoft::WRL::ComPtr<IStream> stream;
     stream.Attach(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
     Microsoft::WRL::ComPtr<IXmlReader> reader;
     if (!stream || FAILED(CreateXmlReader(IID_PPV_ARGS(&reader), nullptr)) ||
-        FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Parse)) || FAILED(reader->SetInput(stream.Get())))
+        FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) || FAILED(reader->SetInput(stream.Get())))
         throw std::runtime_error("Initialize USB property reader failed");
     std::map<std::wstring, std::wstring> values;
     std::wstring key, element;
@@ -65,86 +71,38 @@ static std::map<std::wstring, std::wstring> message(SOCKET socket) {
     return values;
 }
 
-SOCKET USB::own(SOCKET socket) {
-    socketCheck(socket != INVALID_SOCKET, "Create USB socket");
-    std::lock_guard lock(mutex);
-    sockets.push_back(socket);
-    if (WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0 || WaitForSingleObject(finished.get(), 0) == WAIT_OBJECT_0)
-        shutdown(socket, SD_BOTH);
-    return socket;
-}
-
-SOCKET USB::mux() {
-    SOCKET socket = own(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+static SOCKET muxSocket() {
+    SOCKET value = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    socketCheck(value != INVALID_SOCKET, "Create USBMux socket");
+    DWORD timeout = 4000;
+    setsockopt(value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof timeout);
+    setsockopt(value, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeout), sizeof timeout);
     sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_port = htons(27015); endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socketCheck(connect(socket, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0, "Connect Apple USB service");
-    if (WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
-    return socket;
+    if (connect(value, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint)) {
+        closesocket(value);
+        throw std::runtime_error("Apple USB service is unavailable. Install official Apple Devices or Apple Mobile Device Support from Apple; Wi-Fi works independently.");
+    }
+    return value;
 }
 
-USB::USB(HANDLE stop, std::function<void(const std::string &)> failure):cancellation(stop),finished(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
-    if (!finished.get()) throw std::runtime_error("Create USB cancellation event failed");
-    monitor = std::thread([this] {
-        HANDLE waits[] = {cancellation, finished.get()};
-        WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-        std::lock_guard lock(mutex);
-        for (SOCKET socket : sockets) shutdown(socket, SD_BOTH);
-    });
+SOCKET connectUSB(HANDLE cancellation) {
+    SOCKET discovery = muxSocket(), remote = INVALID_SOCKET;
     try {
-        SOCKET discovery = mux();
         request(discovery, "<key>MessageType</key><string>Listen</string>");
-        auto response = message(discovery);
-        if (response[L"Number"] != L"0") throw std::runtime_error("Apple USB discovery was rejected");
+        if (message(discovery)[L"Number"] != L"0") throw std::runtime_error("Apple USB discovery was rejected");
         std::wstring device;
         for (;;) {
+            if (WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
             auto attached = message(discovery);
             if (attached[L"MessageType"] == L"Attached" && attached[L"ConnectionType"] == L"USB") { device = attached[L"DeviceID"]; break; }
         }
         if (device.empty() || device.find_first_not_of(L"0123456789") != std::wstring::npos) throw std::runtime_error("Invalid USB device ID");
-        SOCKET remote = mux();
+        remote = muxSocket();
         request(remote, "<key>MessageType</key><string>Connect</string><key>DeviceID</key><integer>" +
-            std::to_string(std::stoul(device)) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(22)) + "</integer>");
+            std::to_string(std::stoul(device)) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(MIOS_SERVICE_PORT)) + "</integer>");
         auto result = message(remote)[L"Number"];
-        if (result != L"0") throw std::runtime_error("The USB device rejected SSH: mux status " + std::to_string(std::stoul(result)));
-        SOCKET listener = own(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-        sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        socketCheck(bind(listener, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0 && listen(listener, 1) == 0, "Open local USB bridge");
-        int size = sizeof endpoint;
-        socketCheck(getsockname(listener, reinterpret_cast<sockaddr *>(&endpoint), &size) == 0, "Read USB bridge endpoint");
-        port = ntohs(endpoint.sin_port);
-        bridge = std::thread([this, listener, remote, failed = std::move(failure)] {
-            try {
-                WSAEVENT ready = WSACreateEvent();
-                if (ready == WSA_INVALID_EVENT) throw std::runtime_error("Create USB accept event failed");
-                Handle accepted(ready);
-                socketCheck(WSAEventSelect(listener, ready, FD_ACCEPT | FD_CLOSE) == 0, "Watch USB bridge connection");
-                HANDLE waits[] = {ready, cancellation, finished.get()};
-                if (WaitForMultipleObjects(3, waits, FALSE, INFINITE) != WAIT_OBJECT_0) return;
-                SOCKET local = own(accept(listener, nullptr, nullptr));
-                socketCheck(WSAEventSelect(local, nullptr, 0) == 0, "Detach USB accept notification");
-                u_long blocking = 0;
-                socketCheck(ioctlsocket(local, FIONBIO, &blocking) == 0, "Set USB stream socket mode");
-                auto relay = [this](SOCKET from, SOCKET to) {
-                    char bytes[65536]; int count;
-                    while ((count = recv(from, bytes, sizeof bytes, 0)) > 0) sendBytes(to, bytes, count);
-                    int error = count == SOCKET_ERROR ? WSAGetLastError() : 0;
-                    if (error && WaitForSingleObject(cancellation, 0) != WAIT_OBJECT_0 && WaitForSingleObject(finished.get(), 0) != WAIT_OBJECT_0)
-                        throw std::runtime_error("Read USB stream: socket error " + std::to_string(error));
-                    shutdown(to, SD_SEND);
-                };
-                std::thread upload([&, local, remote] { try { relay(local, remote); } catch (const std::exception &e) { failed(e.what()); shutdown(remote, SD_BOTH); shutdown(local, SD_BOTH); } });
-                try { relay(remote, local); } catch (const std::exception &e) { failed(e.what()); shutdown(remote, SD_BOTH); shutdown(local, SD_BOTH); }
-                upload.join();
-            } catch (const std::exception &e) { if (WaitForSingleObject(finished.get(), 0) != WAIT_OBJECT_0 && WaitForSingleObject(cancellation, 0) != WAIT_OBJECT_0) failed(e.what()); }
-        });
-    } catch (...) { close(); throw; }
+        if (result != L"0") throw std::runtime_error("The USB device has no available mios service. Install mios-roothide.deb, unlock the device and check its jailbreak is active.");
+        closesocket(discovery);
+        return remote;
+    } catch (...) { closesocket(discovery); if (remote != INVALID_SOCKET) closesocket(remote); throw; }
 }
-
-void USB::close() {
-    SetEvent(finished.get());
-    if (monitor.joinable()) monitor.join();
-    if (bridge.joinable()) bridge.join();
-    for (SOCKET socket : sockets) closesocket(socket);
-    sockets.clear();
-}
-USB::~USB() { close(); }
