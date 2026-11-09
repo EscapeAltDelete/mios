@@ -47,6 +47,9 @@ jobs:
           codesign --force --sign - --timestamp=none --entitlements native/capture.entitlements "$HOME/Downloads/mios/build/mios-capture"
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework UIKit -framework Foundation native/pairing.m -o "$HOME/Downloads/mios/build/MiosPair"
           codesign --force --sign - --timestamp=none --entitlements native/pairing.entitlements "$HOME/Downloads/mios/build/MiosPair"
+          codesign --verify --strict "$HOME/Downloads/mios/build/mios-capture"
+          codesign --verify --strict "$HOME/Downloads/mios/build/MiosPair"
+          plutil -lint package/MiosPair-Info.plist
           python3 .github/package.py
           printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
           cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"

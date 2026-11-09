@@ -1,5 +1,6 @@
 """Inspect the complete Debian archive and unpack it with real dpkg in an isolated root."""
 import io
+import plistlib
 import os
 from pathlib import Path, PurePosixPath
 import signal
@@ -47,6 +48,13 @@ with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--fsys-tarfile', str(packa
         *('usr/share/doc/mios/licenses/' + path.name for path in (root / 'licenses').iterdir() if path.is_file()),
     }
     assert archive.extractfile(paths['usr/share/doc/mios/LICENSE']).read() == (root / 'LICENSE').read_bytes()
+    app_info = plistlib.loads(archive.extractfile(paths['Applications/MiosPair.app/Info.plist']).read())
+    assert app_info['CFBundleIdentifier'] == 'com.escapealtdelete.miospair'
+    assert app_info['CFBundleExecutable'] == 'MiosPair'
+    assert app_info['CFBundlePackageType'] == 'APPL'
+    assert app_info['CFBundleShortVersionString'] == (root / 'VERSION').read_text().strip()
+    assert app_info['MinimumOSVersion'] == '17.0'
+    assert app_info['LSRequiresIPhoneOS'] is True
 
 with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--ctrl-tarfile', str(package)))) as archive:
     entries = {str(PurePosixPath(entry.name)): entry for entry in archive.getmembers()}

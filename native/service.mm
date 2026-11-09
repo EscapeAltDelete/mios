@@ -136,6 +136,7 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
 
     unsigned char result = 2; // No independently verified on-device approval.
     int listener = -1, local = -1;
+    bool bound = false;
     @try {
         // Reject directory tampering and avoid exposing private pairing state.
         struct stat directoryInfo;
@@ -158,8 +159,11 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
         address.sun_family = AF_UNIX;
         memcpy(address.sun_path, path, strlen(path) + 1);
         address.sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
-        if (bind(listener, reinterpret_cast<const struct sockaddr *>(&address), address.sun_len) ||
-            chown(path, mobile->pw_uid, 0) || chmod(path, 0600) || listen(listener, 1)) {
+        if (bind(listener, reinterpret_cast<const struct sockaddr *>(&address), address.sun_len)) {
+            result = 4; return result;
+        }
+        bound = true;
+        if (chown(path, mobile->pw_uid, 0) || chmod(path, 0600) || listen(listener, 1)) {
             result = 4; return result;
         }
         char code[40] = {};
@@ -190,7 +194,14 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
                 if (candidate >= 0) {
                     if (local < 0 && pairingAppPeer(candidate, directory)) {
                         local = candidate;
-                        if (send(local, code, sizeof(code), 0) != (ssize_t)sizeof(code)) break;
+                        size_t written = 0;
+                        while (written < sizeof(code)) {
+                            ssize_t count = send(local, code + written, sizeof(code) - written, 0);
+                            if (count < 0 && errno == EINTR) continue;
+                            if (count <= 0) break;
+                            written += static_cast<size_t>(count);
+                        }
+                        if (written != sizeof(code)) break;
                     } else close(candidate);
                 }
             }
@@ -219,7 +230,8 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
         return result;
     } @finally {
         if (local >= 0) close(local);
-        if (listener >= 0) { close(listener); unlink(socketPath.fileSystemRepresentation); }
+        if (listener >= 0) close(listener);
+        if (bound) unlink(socketPath.fileSystemRepresentation);
         close(ownership);
     }
 }

@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
-if [ "$1" = purge ] && [ -d /var/lib/mios ]; then
-    rm -f /var/lib/mios/identity.pem /var/lib/mios/peer /var/lib/mios/pair.lock /var/lib/mios/service.lock
-    rmdir /var/lib/mios
+if [ "$1" = purge ]; then
+    # Installation stores the identity in the active RootHide bootstrap.
+    # Never touch the host iOS /var/lib path during package removal.
+    state=$(jbroot /var/lib/mios)
+    if [ -d "$state" ]; then
+        rm -f "$state/identity.pem" "$state/peer" "$state/pair.lock" "$state/service.lock"
+        rmdir "$state"
+    fi
 fi
