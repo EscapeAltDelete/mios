@@ -75,6 +75,22 @@ jobs:
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
+  package:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ipad-runtime
+          path: native-runtime
+      - name: Validate package structure and unpack with real dpkg
+        run: |
+          sudo -n env GITHUB_ACTIONS=true MIOS_PACKAGE_TEST_ROOT="$HOME/Downloads/mios/package-tests" \
+            timeout --kill-after=1s 17s python3 tests/package.py "$PWD/native-runtime/mios-roothide.deb"
   windows:
     if: ${{ !inputs.native_only }}
     runs-on: windows-2025-vs2026
@@ -183,9 +199,10 @@ jobs:
           $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
           New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
           $version = (Get-Content VERSION -Raw).Trim()
-          if ($version -notmatch '^0\.[1-9][0-9]*$') { throw 'Invalid application version' }
-          $resourceVersion = $version.Replace('.', ',') + ',0,0'
-          (Get-Content windows/mios.manifest -Raw).Replace('@MIOS_VERSION@', "$version.0.0") | Set-Content -Encoding utf8 (Join-Path $env:MIOS_BUILD 'mios.manifest')
+          if ($version -notmatch '^0\.[1-9][0-9]*(\.[1-9][0-9]*)?$') { throw 'Invalid application version' }
+          $numericVersion = ($version.Split('.') + @('0', '0'))[0..3] -join '.'
+          $resourceVersion = $numericVersion.Replace('.', ',')
+          (Get-Content windows/mios.manifest -Raw).Replace('@MIOS_VERSION@', $numericVersion) | Set-Content -Encoding utf8 (Join-Path $env:MIOS_BUILD 'mios.manifest')
           & ./windows/assets.ps1 -OutputDirectory $env:MIOS_BUILD
           $assetPath = $env:MIOS_BUILD.Replace('\', '/')
           $libraryPath = $env:MIOS_FFMPEG.Replace('\', '/') + '/bin'
