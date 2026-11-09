@@ -21,24 +21,70 @@
 extern char **environ;
 
 static volatile sig_atomic_t terminateService, reloadClients, reapClients;
-static volatile sig_atomic_t pairingWake = -1;
+static volatile sig_atomic_t signalWrite = -1;
+static int signalRead = -1;
 static void serviceSignal(int value) {
     int saved = errno;
     if (value == SIGCHLD) reapClients = 1;
     else if (value == SIGHUP) reloadClients = 1;
-    else { terminateService = 1; if (pairingWake >= 0) { unsigned char byte = 1; ssize_t ignored = write(pairingWake, &byte, 1); (void)ignored; } }
+    else terminateService = 1;
+    if (signalWrite >= 0) { unsigned char byte = 1; ssize_t ignored = write(signalWrite, &byte, 1); (void)ignored; }
     errno = saved;
+}
+static bool prepareSignals(void) {
+    int descriptors[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, descriptors)) return false;
+    signalRead = descriptors[0]; signalWrite = descriptors[1];
+    for (int fd : descriptors) if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0) return false;
+    struct sigaction action{}; action.sa_handler = serviceSignal; sigemptyset(&action.sa_mask);
+    for (int value : {SIGTERM, SIGINT, SIGHUP, SIGCHLD}) if (sigaction(value, &action, nullptr)) return false;
+    return true;
+}
+static void closeSignals(void) {
+    int output = signalWrite; signalWrite = -1;
+    if (signalRead >= 0) { close(signalRead); signalRead = -1; }
+    if (output >= 0) close(output);
 }
 static void require(bool valid, const char *message) { if (!valid) throw std::runtime_error(message); }
 static void nonblocking(int fd) { require(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0, "Configure nonblocking service I/O"); }
+static bool waitSocket(int fd, short events, int milliseconds) {
+    require(!terminateService, "Native service is shutting down");
+    pollfd ready[] = {{fd, events, 0}, {signalRead, POLLIN, 0}};
+    int result = poll(ready, 2, milliseconds);
+    if (result < 0 && errno == EINTR) return false;
+    require(result >= 0, "Wait for native network I/O");
+    if (ready[1].revents) { unsigned char signals[32]; while (read(signalRead, signals, sizeof signals) > 0) {} }
+    require(!terminateService, "Native service is shutting down");
+    return ready[0].revents != 0;
+}
+static void waitTLS(SSL *tls, int error, std::chrono::steady_clock::time_point deadline) {
+    require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Native TLS protocol or connection error");
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    require(remaining > 0, "Native authentication or control request timed out");
+    int wait = static_cast<int>(remaining); timeval retry{};
+    if (SSL_is_dtls(tls) && DTLSv1_get_timeout(tls, &retry)) wait = std::min(wait, static_cast<int>(retry.tv_sec * 1000 + (retry.tv_usec + 999) / 1000));
+    if (!waitSocket(SSL_get_fd(tls), error == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, wait) && SSL_is_dtls(tls))
+        require(DTLSv1_handle_timeout(tls) >= 0, "Retransmit DTLS handshake");
+}
 static void tlsWrite(SSL *tls, const void *data, size_t size) {
     auto *bytes = static_cast<const unsigned char *>(data);
-    while (size) { int count = SSL_write(tls, bytes, static_cast<int>(std::min(size, size_t(16384)))); require(count > 0, "Write secure service message"); bytes += count; size -= count; }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (size) {
+        int count = SSL_write(tls, bytes, static_cast<int>(std::min(size, size_t(16384))));
+        if (count > 0) { bytes += count; size -= count; }
+        else waitTLS(tls, SSL_get_error(tls, count), deadline);
+    }
 }
 static void tlsRead(SSL *tls, void *data, size_t size) {
     auto *bytes = static_cast<unsigned char *>(data);
-    while (size) { int count = SSL_read(tls, bytes, static_cast<int>(size)); require(count > 0, "Read secure service request"); bytes += count; size -= count; }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (size) {
+        int count = SSL_read(tls, bytes, static_cast<int>(size));
+        if (count > 0) { bytes += count; size -= count; }
+        else waitTLS(tls, SSL_get_error(tls, count), deadline);
+    }
 }
+
 static void record(std::vector<unsigned char> &output, unsigned type, const void *bytes, unsigned size) {
     MIOSRecord header{type, size};
     output.resize(sizeof header + size); std::memcpy(output.data(), &header, sizeof header);
@@ -95,7 +141,6 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
     CFTypeRef notification = NULL;
     CFRunLoopSourceRef alertSource = NULL, networkSource = NULL, stopSource = NULL;
     CFSocketRef network = NULL, stop = NULL;
-    int wake[2] = {-1, -1};
     int descriptor = SSL_get_fd(tls), flags = fcntl(descriptor, F_GETFL);
     PairApproval approval{tls};
     @try {
@@ -109,10 +154,9 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
         if (!notification || error) return 2;
         pendingApproval = &approval;
         CFSocketContext context{0, &approval, NULL, NULL, NULL};
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, wake)) return 4;
-        nonblocking(wake[1]); pairingWake = wake[1]; nonblocking(descriptor);
+        nonblocking(descriptor);
         network = CFSocketCreateWithNative(kCFAllocatorDefault, descriptor, kCFSocketReadCallBack, approvalNetwork, &context);
-        stop = CFSocketCreateWithNative(kCFAllocatorDefault, wake[0], kCFSocketReadCallBack, approvalNetwork, &context);
+        stop = CFSocketCreateWithNative(kCFAllocatorDefault, signalRead, kCFSocketReadCallBack, approvalNetwork, &context);
         if (network) CFSocketSetSocketFlags(network, CFSocketGetSocketFlags(network) & ~kCFSocketCloseOnInvalidate);
         if (stop) CFSocketSetSocketFlags(stop, CFSocketGetSocketFlags(stop) & ~kCFSocketCloseOnInvalidate);
         if (!network || !stop) return 4;
@@ -130,14 +174,12 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
             accepted = [pin writeToFile:[directory stringByAppendingPathComponent:@"peer"] options:NSDataWritingAtomic error:NULL] ? 1 : 4;
         }
     } @finally {
-        pairingWake = -1;
         if (notification) cancel(notification);
         for (CFRunLoopSourceRef item : {alertSource, networkSource, stopSource}) if (item) { CFRunLoopSourceInvalidate(item); CFRelease(item); }
         if (network) { CFSocketInvalidate(network); CFRelease(network); }
         if (stop) { CFSocketInvalidate(stop); CFRelease(stop); }
         if (notification) CFRelease(notification);
         pendingApproval = nullptr;
-        for (int fd : wake) if (fd >= 0) close(fd);
         fcntl(descriptor, F_SETFL, flags); close(lock);
     }
     return accepted;
@@ -153,6 +195,8 @@ static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const u
     uint32_t port = ntohs(local.sin_port); tlsWrite(control, &port, sizeof port);
     timeval timeout{5, 0}; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     unsigned char first[1500]; sockaddr_in source{}; length = sizeof source;
+    nonblocking(socket);
+    require(waitSocket(socket, POLLIN, 5000), "DTLS peer did not arrive");
     ssize_t count = recvfrom(socket, first, sizeof first, MSG_PEEK, reinterpret_cast<sockaddr *>(&source), &length);
     require(count > 0 && source.sin_addr.s_addr == address.sin_addr.s_addr, "DTLS peer did not match authenticated connection");
     require(connect(socket, reinterpret_cast<sockaddr *>(&source), sizeof source) == 0, "Connect DTLS peer");
@@ -163,20 +207,7 @@ static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const u
     SSL_set_bio(tls, bio, bio); SSL_set_mtu(tls, 1200); nonblocking(socket);
     try {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-        for (;;) {
-            int result = SSL_accept(tls); if (result == 1) break;
-            int error = SSL_get_error(tls, result);
-            require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Authenticate DTLS session");
-            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-            require(remaining > 0 && !terminateService, "DTLS authentication timed out or was cancelled");
-            timeval retry{}; int wait = static_cast<int>(remaining);
-            if (DTLSv1_get_timeout(tls, &retry)) wait = std::min(wait, static_cast<int>(retry.tv_sec * 1000 + (retry.tv_usec + 999) / 1000));
-            pollfd ready{socket, static_cast<short>(error == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN), 0};
-            int event = poll(&ready, 1, wait);
-            if (event < 0 && errno == EINTR) continue;
-            require(event >= 0, "Wait for DTLS authentication");
-            if (!event) require(DTLSv1_handle_timeout(tls) >= 0, "Retransmit DTLS handshake");
-        }
+        for (;;) { int result = SSL_accept(tls); if (result == 1) break; waitTLS(tls, SSL_get_error(tls, result), deadline); }
     } catch (...) { SSL_free(tls); throw; }
     X509 *certificate = SSL_get1_peer_certificate(tls); unsigned char actual[32];
     bool valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(peer, actual, 32) == 0;
@@ -220,10 +251,14 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
             pollfd fds[] = {{network, static_cast<short>((incoming.size() == written ? POLLIN : 0) | (sent < outgoing.size() ? POLLOUT : 0)), 0},
                 {input, static_cast<short>(written < incoming.size() ? POLLOUT : 0), 0},
                 {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0},
-                {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0}};
-            int ready = SSL_pending(tls) && incoming.size() == written ? 1 : poll(fds, 4, -1);
+                {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0}, {signalRead, POLLIN, 0}};
+            int ready = SSL_pending(tls) && incoming.size() == written ? 1 : poll(fds, 5, -1);
             if (ready < 0 && errno == EINTR) { if (terminateService) { networkOpen = false; break; } continue; }
             require(ready >= 0, "Wait for native service I/O");
+            if (fds[4].revents) {
+                unsigned char signals[32]; while (read(signalRead, signals, sizeof signals) > 0) {}
+                if (terminateService) { networkOpen = false; break; }
+            }
             if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) || (SSL_pending(tls) && incoming.size() == written)) {
                 unsigned char bytes[16384]; int count = SSL_read(tls, bytes, sizeof bytes);
                 if (count > 0) {
@@ -310,7 +345,6 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     int status = 0;
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     if (networkOpen) {
-        int flags = fcntl(network, F_GETFL); fcntl(network, F_SETFL, flags & ~O_NONBLOCK);
         uint32_t code = WIFEXITED(status) ? static_cast<uint32_t>(WEXITSTATUS(status)) : 1;
         MIOSRecord end{MIOS_EXIT, sizeof code}; tlsWrite(tls, &end, sizeof end); tlsWrite(tls, &code, sizeof code);
     }
@@ -321,7 +355,9 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
     try {
         require(tls != nullptr && SSL_set_fd(tls, socket), "Create secure service connection");
         timeval timeout{8, 0}; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout); setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
-        require(SSL_accept(tls) == 1, "Authenticate service handshake");
+        nonblocking(socket);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        for (;;) { int result = SSL_accept(tls); if (result == 1) break; waitTLS(tls, SSL_get_error(tls, result), deadline); }
         X509 *certificate = SSL_get1_peer_certificate(tls); unsigned char peer[32];
         bool valid = miosFingerprint(certificate, peer); X509_free(certificate); require(valid, "Missing client identity");
         uint32_t request[3]; tlsRead(tls, request, sizeof request);
@@ -353,11 +389,10 @@ extern "C" int serveConnection(const char *directory, const char *executable) {
         bool valid = identity && context && datagram && miosIdentity(context, identity.bytes, static_cast<int>(identity.length)) &&
             miosIdentity(datagram, identity.bytes, static_cast<int>(identity.length)) && srtp_init() == srtp_err_status_ok;
         if (valid) {
-            struct sigaction action{}; action.sa_handler = serviceSignal; sigemptyset(&action.sa_mask);
-            sigaction(SIGTERM, &action, nullptr); sigaction(SIGINT, &action, nullptr);
-            connection(3, context, datagram, [NSString stringWithUTF8String:directory], executable);
+            valid = prepareSignals();
+            if (valid) connection(3, context, datagram, [NSString stringWithUTF8String:directory], executable);
         }
-        SSL_CTX_free(datagram); SSL_CTX_free(context);
+        closeSignals(); SSL_CTX_free(datagram); SSL_CTX_free(context);
         return valid ? 0 : 1;
     }
 }
@@ -388,15 +423,15 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
             int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
             sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(MIOS_SERVICE_PORT);
             require(bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0 && listen(listener, 8) == 0, "Listen on native service port");
-            struct sigaction action{}; action.sa_handler = serviceSignal; sigemptyset(&action.sa_mask);
-            for (int value : {SIGTERM, SIGINT, SIGHUP, SIGCHLD}) sigaction(value, &action, nullptr);
+            require(prepareSignals(), "Prepare native service lifecycle events");
             puts("mios service ready"); fflush(stdout);
             while (!terminateService) {
                 if (reloadClients) { for (pid_t pid : clients) kill(pid, SIGTERM); reloadClients = 0; }
-                if (reapClients) { int status; pid_t pid; while ((pid = waitpid(-1, &status, WNOHANG)) > 0) clients.erase(pid); reapClients = 0; }
-                pollfd ready{listener, POLLIN, 0}; int result = poll(&ready, 1, -1);
+                if (reapClients) { reapClients = 0; int status; pid_t pid; while ((pid = waitpid(-1, &status, WNOHANG)) > 0) clients.erase(pid); }
+                pollfd ready[] = {{listener, POLLIN, 0}, {signalRead, POLLIN, 0}}; int result = poll(ready, 2, -1);
                 if (result < 0 && errno == EINTR) continue;
                 require(result > 0, "Wait for service connection");
+                if (ready[1].revents) { unsigned char signals[32]; while (read(signalRead, signals, sizeof signals) > 0) {} continue; }
                 int socket = accept(listener, nullptr, nullptr);
                 if (socket < 0 && errno == EINTR) continue;
                 require(socket >= 0, "Accept native connection");
@@ -416,6 +451,8 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
         } catch (const std::exception &error) { fprintf(stderr, "mios service: %s\n", error.what()); exitCode = 1; }
         if (listener >= 0) close(listener);
         for (pid_t pid : clients) kill(pid, SIGTERM);
+        for (pid_t pid : clients) { while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {} }
+        closeSignals();
         SSL_CTX_free(datagram); SSL_CTX_free(context);
         if (ownership >= 0) close(ownership);
         return exitCode;
