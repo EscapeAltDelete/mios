@@ -18,7 +18,6 @@
 #include <os/log.h>
 #include <sys/un.h>
 #include <pwd.h>
-#include <libproc.h>
 #include <limits.h>
 #include <stddef.h>
 #include <set>
@@ -113,10 +112,13 @@ static bool pairingAppPeer(int socket, NSString *directory) {
     NSString *expected = [bootstrap stringByAppendingPathComponent:@"Applications/MiosPair.app/MiosPair"];
     char installed[PATH_MAX] = {0}, actual[PATH_MAX] = {0}, observed[PATH_MAX] = {0};
     struct stat binary;
-    if (!realpath(expected.fileSystemRepresentation, installed) ||
+    using ProcessPath = int (*)(int, void *, uint32_t);
+    auto processPath = reinterpret_cast<ProcessPath>(dlsym(RTLD_DEFAULT, "proc_pidpath"));
+    if (!processPath ||
+        !realpath(expected.fileSystemRepresentation, installed) ||
         stat(installed, &binary) || binary.st_uid != 0 || !S_ISREG(binary.st_mode) ||
         (binary.st_mode & 0022) ||
-        proc_pidpath(pid, observed, sizeof(observed)) <= 0 ||
+        processPath(pid, observed, sizeof(observed)) <= 0 ||
         !realpath(observed, actual)) return false;
     return strcmp(installed, actual) == 0;
 }
