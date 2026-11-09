@@ -545,7 +545,13 @@ void App::audioStream(Preferences prefs) {
         stream.setActivity(audioCommand.get(), commandAudio);
         stream.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
         audioActive = true; commandAudio();
-        if (!stopping) { uint64_t start = MIOS_AUDIO_START; stream.write(&start, sizeof start); }
+        if (!stopping) {
+            uint64_t start = MIOS_AUDIO_START;
+            stream.write(&start, sizeof start);
+            // A system-audio tap may be silent indefinitely; the 15-second limit is startup-only.
+            stream.setTimeout(0);
+            post(L"Audio connected - waiting for iPad samples", AudioStatusMessage);
+        }
         for (;;) {
             if (audioStopRequested.load()) commandAudio();
             MIOSWireAudioBlock block{};
