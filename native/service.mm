@@ -15,6 +15,7 @@
 #include <spawn.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <os/log.h>
 #include <set>
 #include <memory>
 #include <chrono>
@@ -124,15 +125,10 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
     auto create = reinterpret_cast<Create>(dlsym(RTLD_DEFAULT, "CFUserNotificationCreate"));
     auto source = reinterpret_cast<Source>(dlsym(RTLD_DEFAULT, "CFUserNotificationCreateRunLoopSource"));
     auto cancel = reinterpret_cast<Cancel>(dlsym(RTLD_DEFAULT, "CFUserNotificationCancel"));
-    const char *names[] = {"kCFUserNotificationAlertHeaderKey", "kCFUserNotificationAlertMessageKey",
-        "kCFUserNotificationDefaultButtonTitleKey", "kCFUserNotificationAlternateButtonTitleKey"};
-    CFStringRef keys[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        auto key = static_cast<CFStringRef *>(dlsym(RTLD_DEFAULT, names[i]));
-        if (!key || !*key) return 2;
-        keys[i] = *key;
+    if (!create || !source || !cancel) {
+        os_log_error(OS_LOG_DEFAULT, "mios pairing: CFUserNotification API unavailable");
+        return 2;
     }
-    if (!create || !source || !cancel) return 2;
     NSString *lockPath = [directory stringByAppendingPathComponent:@"pair.lock"];
     int lock = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
     if (lock < 0) return 4;
@@ -147,11 +143,20 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
         char code[40];
         if (!miosPairCode(tls, code)) return 4;
         NSString *message = [NSString stringWithFormat:@"Only approve if Windows shows exactly this code:\n\n%s\n\nApproving replaces the previously paired computer and permits screen, audio and touch access.", code];
-        NSDictionary *content = @{(__bridge id)keys[0]:@"Pair mios with this computer?", (__bridge id)keys[1]:message,
-            (__bridge id)keys[2]:@"Reject", (__bridge id)keys[3]:@"Approve"};
+        NSDictionary *content = @{
+            @"AlertHeader": @"Pair mios with this computer?",
+            @"AlertMessage": message,
+            @"DefaultButtonTitle": @"Reject",
+            @"AlternateButtonTitle": @"Approve",
+            @"AlertTopMost": @YES
+        };
         SInt32 error = 0;
         notification = create(kCFAllocatorDefault, 45, 3, &error, (__bridge CFDictionaryRef)content);
-        if (!notification || error) return 2;
+        if (!notification || error) {
+            os_log_error(OS_LOG_DEFAULT, "mios pairing: notification creation failed (%{public}ld)", (long)error);
+            return 2;
+        }
+        os_log_info(OS_LOG_DEFAULT, "mios pairing: notification created; awaiting visible user approval");
         pendingApproval = &approval;
         CFSocketContext context{0, &approval, NULL, NULL, NULL};
         nonblocking(descriptor);
