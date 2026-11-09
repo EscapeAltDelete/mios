@@ -2,7 +2,7 @@
 
 Native hardware video, optional system audio and touch control from a jailbroken iPad to Windows. One portable Windows executable; one RootHide iPad package.
 
-## v0.4.1 development preview
+## v0.4.2 development build (not yet published as a release)
 
 Short real-device Wi-Fi checks using an explicitly pre-enrolled development fixture demonstrated displayed hardware-decoded video, actual overlay dragging/tapping, default control, default audio with Windows playback submission, unauthorized-client rejection and temporary-service cleanup. The fixture does not establish first-time pairing or package installation. Detailed evidence stays local.
 
@@ -18,8 +18,6 @@ The new service uses direct Apple USBMux with TLS for USB. Wi-Fi video and audio
 USB requires Apple's official Windows device/mux service, available through [Apple Devices](https://support.apple.com/guide/devices-windows/welcome/windows). mios does not bundle, install or replace Apple USB drivers. Wi-Fi works independently of Apple USB software. The service listens on TCP49177; authenticated media sessions negotiate their UDP ports. Do not expose the service to the public Internet.
 
 Mouse control and audio default on for an authorized connection. Click to tap, hold for long press and drag to swipe. Wheel events map to touch drags. **Ctrl+Alt+Escape** immediately disables input. Disable Control whenever you do not want remote interaction. Input loss has a ten-second maximum touch lease. Audio failure is reported independently and must not stop video or input. Audio volume, mute and playback-device settings remain independent.
-
-Advanced settings expose negotiated codec, resolution, frame rate, bitrate, rotation and fit/fill. Streaming resolution does not change the iPad's physical display mode. Static screens need not generate continuously changing frames. Keyboard injection remains disabled; A/V synchronization is unfinished. Native display writeback is not direct physical scanout interception. Video is hardware-encoded SDR lossy4:2:0, not lossless screenshots or HDR. Package installation, first-time pairing, USB, wheel and end-user setup acceptance remain pending; no performance or compatibility claim follows from compilation.
 
 ## Portable dependencies and licences
 
