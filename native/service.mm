@@ -12,11 +12,13 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include <set>
 #include <memory>
 #include <chrono>
+extern char **environ;
 
 static volatile sig_atomic_t terminateService, reloadClients, reapClients;
 static volatile sig_atomic_t pairingWake = -1;
@@ -186,14 +188,18 @@ static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const u
 static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls) {
     int pipes[3][2];
     for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
-    pid_t child = fork(); require(child >= 0, "Start isolated native worker");
-    if (!child) {
-        dup2(pipes[0][0], 0); dup2(pipes[1][1], 1); dup2(pipes[2][1], 2);
-        for (auto &p : pipes) { close(p[0]); close(p[1]); }
-        close(network); if (udp >= 0) close(udp);
-        execl(executable, executable, channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input", NULL);
-        _exit(127);
-    }
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    require(posix_spawn_file_actions_init(&actions) == 0 && posix_spawnattr_init(&attributes) == 0, "Prepare native worker launch");
+    int error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    for (int index = 0; index < 3 && !error; ++index)
+        error = posix_spawn_file_actions_adddup2(&actions, pipes[index][index ? 1 : 0], index);
+    const char *mode = channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input";
+    char *arguments[] = {const_cast<char *>(executable), const_cast<char *>(mode), NULL};
+    pid_t child = 0;
+    if (!error) error = posix_spawn(&child, executable, &actions, &attributes, arguments, environ);
+    posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
+    require(error == 0, "Start isolated native worker");
     close(pipes[0][0]); close(pipes[1][1]); close(pipes[2][1]);
     int input = pipes[0][1], output = pipes[1][0], errors = pipes[2][0];
     std::vector<unsigned char> outgoing, incoming, media, workerControl, requests;
@@ -340,6 +346,22 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
     SSL_free(dtls); SSL_free(tls); if (udp >= 0) close(udp); close(socket);
 }
 
+extern "C" int serveConnection(const char *directory, const char *executable) {
+    @autoreleasepool {
+        SSL_CTX *context = miosContext(1), *datagram = miosDatagramContext(1);
+        NSData *identity = [NSData dataWithContentsOfFile:[[NSString stringWithUTF8String:directory] stringByAppendingPathComponent:@"identity.pem"]];
+        bool valid = identity && context && datagram && miosIdentity(context, identity.bytes, static_cast<int>(identity.length)) &&
+            miosIdentity(datagram, identity.bytes, static_cast<int>(identity.length)) && srtp_init() == srtp_err_status_ok;
+        if (valid) {
+            struct sigaction action{}; action.sa_handler = serviceSignal; sigemptyset(&action.sa_mask);
+            sigaction(SIGTERM, &action, nullptr); sigaction(SIGINT, &action, nullptr);
+            connection(3, context, datagram, [NSString stringWithUTF8String:directory], executable);
+        }
+        SSL_CTX_free(datagram); SSL_CTX_free(context);
+        return valid ? 0 : 1;
+    }
+}
+
 extern "C" int serveDaemon(const char *directory, const char *executable) {
     @autoreleasepool {
         umask(0077);
@@ -380,9 +402,16 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
                 require(socket >= 0, "Accept native connection");
                 if (clients.size() >= 12) { close(socket); continue; }
                 setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
-                pid_t child = fork();
-                if (!child) { close(listener); terminateService = 0; signal(SIGCHLD, SIG_DFL); signal(SIGHUP, SIG_IGN); connection(socket, context, datagram, state, executable); _exit(0); }
-                close(socket); require(child > 0, "Start native connection"); clients.insert(child);
+                posix_spawn_file_actions_t actions; posix_spawnattr_t attributes;
+                require(posix_spawn_file_actions_init(&actions) == 0 && posix_spawnattr_init(&attributes) == 0, "Prepare native connection launch");
+                int error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+                if (!error) error = posix_spawn_file_actions_adddup2(&actions, socket, 3);
+                for (int fd = 0; fd < 3 && !error; ++fd) error = posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0);
+                char *arguments[] = {const_cast<char *>(executable), const_cast<char *>("--connection"), const_cast<char *>(directory), NULL};
+                pid_t child = 0;
+                if (!error) error = posix_spawn(&child, executable, &actions, &attributes, arguments, environ);
+                posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
+                close(socket); require(error == 0, "Start native connection"); clients.insert(child);
             }
         } catch (const std::exception &error) { fprintf(stderr, "mios service: %s\n", error.what()); exitCode = 1; }
         if (listener >= 0) close(listener);

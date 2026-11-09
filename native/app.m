@@ -12,12 +12,14 @@ extern int readInitialMode(MIOSWireMode *);
 extern int serveAudio(void);
 extern int serveInput(void);
 extern int serveDaemon(const char *, const char *);
+extern int serveConnection(const char *, const char *);
 extern int writeAll(const void *, size_t);
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         if (argc == 3 && !strcmp(argv[1], "--daemon")) return serveDaemon(argv[2], argv[0]);
+        if (argc == 3 && !strcmp(argv[1], "--connection")) return serveConnection(argv[2], argv[0]);
         if (argc == 2 && !strcmp(argv[1], "--version")) { puts(MIOS_COMMIT); return 0; }
         if (argc == 2 && !strcmp(argv[1], "--capabilities")) return exportCapabilities();
         if (argc == 2 && !strcmp(argv[1], "--audio")) return serveAudio();

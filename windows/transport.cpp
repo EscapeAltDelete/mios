@@ -192,7 +192,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
                 DWORD event = WaitForMultipleObjects(2, events, FALSE, timeout);
                 if (event == WAIT_OBJECT_0 + 1) throw std::runtime_error("Connection cancelled");
                 if (event == WAIT_TIMEOUT) require(DTLSv1_handle_timeout(dtls) >= 0, "Retransmit DTLS handshake failed");
-                else { WSANETWORKEVENTS activity{}; require(event == WAIT_OBJECT_0 && WSAEnumNetworkEvents(datagram, udpReady.get(), &activity) == 0, "Wait for DTLS authentication failed"); }
+                else { WSANETWORKEVENTS eventsReady{}; require(event == WAIT_OBJECT_0 && WSAEnumNetworkEvents(datagram, udpReady.get(), &eventsReady) == 0, "Wait for DTLS authentication failed"); }
             }
             certificate = SSL_get1_peer_certificate(dtls); unsigned char actual[32]; valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(fingerprint, actual, 32) == 0;
             X509_free(certificate); require(valid, "Media identity does not match paired device");
