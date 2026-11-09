@@ -37,10 +37,12 @@ with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--fsys-tarfile', str(packa
         for parent in path.parents:
             assert str(parent) in paths and paths[str(parent)].isdir(), f'Missing preceding directory: {parent}'
         paths[name] = entry
-        assert stat.S_IMODE(entry.mode) == (0o700 if name == 'var/lib/mios' else 0o755 if entry.isdir() or name == 'usr/libexec/mios-service' else 0o644)
+        assert stat.S_IMODE(entry.mode) == (0o700 if name == 'var/lib/mios' else 0o755 if entry.isdir() or name in ('usr/libexec/mios-service', 'Applications/MiosPair.app/MiosPair') else 0o644)
     assert paths['var/lib/mios'].isdir()
+    assert paths['var/mp'].isdir()
     assert set(name for name, entry in paths.items() if entry.isfile()) == {
         'usr/libexec/mios-service', 'Library/LaunchDaemons/com.escapealtdelete.mios.plist',
+        'Applications/MiosPair.app/MiosPair', 'Applications/MiosPair.app/Info.plist',
         'usr/share/doc/mios/LICENSE', 'usr/share/doc/mios/THIRD-PARTY-NOTICES.txt',
         *('usr/share/doc/mios/licenses/' + path.name for path in (root / 'licenses').iterdir() if path.is_file()),
     }
@@ -73,6 +75,7 @@ with tempfile.TemporaryDirectory(prefix='unpack-', dir=base) as temporary:
         assert stat.S_IMODE(installed.stat().st_mode) == stat.S_IMODE(entry.mode)
     assert (target / 'usr/share/doc/mios/LICENSE').read_bytes() == (root / 'LICENSE').read_bytes()
     assert (target / 'var/lib/mios').stat().st_uid == 0
+    assert (target / 'Applications/MiosPair.app/MiosPair').is_file()
 signal.alarm(0)
 assert time.monotonic() - started < 17
 print('Complete archive, parent ordering, ownership/modes, control/dependencies, script syntax and real dpkg unpack passed.')

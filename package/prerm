@@ -1,5 +1,8 @@
 #!/bin/sh
 set -eu
+if [ "$1" = remove ] || [ "$1" = deconfigure ]; then
+    if command -v uicache >/dev/null 2>&1; then uicache -u com.escapealtdelete.miospair; fi
+fi
 if launchctl list com.escapealtdelete.mios >/dev/null 2>&1; then
     launchctl unload /Library/LaunchDaemons/com.escapealtdelete.mios.plist
 fi

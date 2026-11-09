@@ -34,7 +34,10 @@ for name in ['control', 'postinst', 'prerm', 'postrm']:
     data = (root / 'package' / name).read_bytes().replace(b'@VERSION@', version.encode())
     control.append((name, data, 0o644 if name == 'control' else 0o755))
 payload = [('usr/libexec/mios-service', (build / 'mios-capture').read_bytes(), 0o755),
-           ('Library/LaunchDaemons/com.escapealtdelete.mios.plist', (root / 'package/com.escapealtdelete.mios.plist').read_bytes(), 0o644)]
+           ('Library/LaunchDaemons/com.escapealtdelete.mios.plist', (root / 'package/com.escapealtdelete.mios.plist').read_bytes(), 0o644),
+           ('Applications/MiosPair.app/MiosPair', (build / 'MiosPair').read_bytes(), 0o755),
+           ('Applications/MiosPair.app/Info.plist',
+            (root / 'package/MiosPair-Info.plist').read_bytes().replace(b'@VERSION@', version.encode()), 0o644)]
 for name in ['LICENSE', 'THIRD-PARTY-NOTICES.txt']:
     payload.append(('usr/share/doc/mios/' + name, (root / name).read_bytes(), 0o644))
 for path in sorted((root / 'licenses').glob('*')):
@@ -42,7 +45,7 @@ for path in sorted((root / 'licenses').glob('*')):
 with (build / 'mios-roothide.deb').open('wb') as output:
     output.write(b'!<arch>\n')
     for name, data in [('debian-binary', b'2.0\n'), ('control.tar.xz', archive(control)),
-                       ('data.tar.xz', archive(payload, {'var/lib/mios': 0o700}))]:
+                       ('data.tar.xz', archive(payload, {'var/lib/mios': 0o700, 'var/mp': 0o755}))]:
         header = f'{name + "/":<16}{epoch:<12}{0:<6}{0:<6}{0o100644:<8o}{len(data):<10}`\n'.encode('ascii')
         assert len(header) == 60
         output.write(header + data + (b'\n' if len(data) % 2 else b''))

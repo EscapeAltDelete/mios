@@ -10,4 +10,6 @@ if [ "$1" = configure ]; then
     mv -f "$temporary" "$plist"
     trap - EXIT HUP INT TERM
     launchctl load /Library/LaunchDaemons/com.escapealtdelete.mios.plist
+    command -v uicache >/dev/null 2>&1 || { echo 'mios requires uicache to register the pairing app' >&2; exit 1; }
+    uicache -p "$(jbroot /Applications/MiosPair.app)"
 fi
