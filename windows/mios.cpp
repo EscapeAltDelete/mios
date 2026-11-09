@@ -86,7 +86,8 @@ static Preferences load() {
     prefs.mode.bitrate = number(L"bitrate", prefs.mode.bitrate);
     prefs.rotation = number(L"rotation", 0) % 4;
     prefs.stretch = number(L"stretch", 0) != 0;
-    prefs.audio = number(L"audio", 1) != 0; prefs.mute = number(L"audio_mute", 0) != 0;
+    prefs.audio = ini(L"native_transport_version") != L"4" || number(L"audio", 1) != 0;
+    prefs.mute = number(L"audio_mute", 0) != 0;
     prefs.volume = (std::min)(100u, number(L"audio_volume", 100)); prefs.audioDevice = ini(L"audio_device");
     return prefs;
 }
@@ -97,6 +98,7 @@ static void save(const Preferences &prefs) {
         if (!WritePrivateProfileStringW(L"mios", name, value.c_str(), path.c_str())) throw std::runtime_error("Save application preferences failed");
     };
     put(L"host", prefs.connection.host);
+    put(L"native_transport_version", L"4");
     for (const wchar_t *obsolete : {L"user", L"key", L"known_hosts"})
         if (!WritePrivateProfileStringW(L"mios", obsolete, nullptr, path.c_str())) throw std::runtime_error("Remove obsolete connection preferences failed");
     put(L"transport", prefs.usb ? L"usb" : L"lan");
@@ -936,9 +938,15 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case WM_SYSCOMMAND:
             if ((w & 0xfff0) == ForgetCommand) {
                 if (app->running) throw std::runtime_error("Disconnect before revoking pairing");
-                Handle cancel(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-                Transport::forget(app->preferences.connection, app->preferences.usb, cancel.get());
-                app->post(L"Pairing revoked. Connect to approve a new pairing."); return 0;
+                if (app->worker.joinable()) app->worker.join();
+                ResetEvent(app->cancel.get()); app->running = true; app->disconnect = false;
+                auto connection = app->preferences.connection; bool usb = app->preferences.usb;
+                app->worker = std::thread([app, connection, usb] {
+                    try { Transport::forget(connection, usb, app->cancel.get()); app->post(L"Pairing revoked. Connect to approve a new pairing."); }
+                    catch (const std::exception &error) { app->post(L"Pairing revocation failed: " + widen(error.what())); }
+                    PostMessageW(app->window, FinishedMessage, 0, 0);
+                });
+                return 0;
             }
             if ((w & 0xfff0) == AboutCommand) {
                 MessageBoxW(window, L"mios native iPad mirroring\nDeveloped by escapealtdelete.\n\nUses FFmpeg libraries under LGPL version 2.1 or later.\nSource, licences and compatible-library replacement instructions:\ngithub.com/EscapeAltDelete/mios", L"About mios", MB_OK | MB_ICONINFORMATION);

@@ -1,6 +1,11 @@
 name: Build mios
 on:
   workflow_dispatch:
+    inputs:
+      native_only:
+        description: Compile/package only the iPad component during native development
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -14,12 +19,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ~/Downloads/mios/security
+          path: ~/Downloads/mios/security/install
           key: ios17-arm64-security-v1-${{ hashFiles('.github/dependencies.py') }}
       - name: Build pinned TLS and SRTP libraries
         run: python3 .github/dependencies.py ios
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Downloads/mios/security/install
+          key: ios17-arm64-security-v1-${{ hashFiles('.github/dependencies.py') }}
       - name: Build iPad runtime
         run: |
           mkdir -p "$HOME/Downloads/mios/build"
@@ -67,6 +76,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   windows:
+    if: ${{ !inputs.native_only }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 15
     permissions:
@@ -115,9 +125,9 @@ jobs:
           $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
           New-Item -ItemType Directory -Force $build | Out-Null
           "MIOS_BUILD=$build" >> $env:GITHUB_ENV
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ~/Downloads/mios/security
+          path: ~/Downloads/mios/security/install
           key: windows-msvc14.44-security-v1-${{ hashFiles('.github/dependencies.py') }}
       - name: Build pinned TLS and SRTP libraries
         shell: pwsh
@@ -125,6 +135,10 @@ jobs:
           python .github/dependencies.py windows
           if ($LASTEXITCODE) { throw 'Security dependency build failed' }
           "MIOS_SECURITY=$(Join-Path $env:USERPROFILE 'Downloads/mios/security/install')" >> $env:GITHUB_ENV
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Downloads/mios/security/install
+          key: windows-msvc14.44-security-v1-${{ hashFiles('.github/dependencies.py') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: objects
         with:

@@ -182,8 +182,16 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
 }
 
 bool Transport::next() {
+    unsigned packets = 0;
     for (;;) {
+        require(WaitForSingleObject(stop, 0) != WAIT_OBJECT_0, "Connection cancelled");
         if (ended) return false;
+        if (++packets == 16) {
+            packets = 0;
+            if (activity && WaitForSingleObject(activity, 0) == WAIT_OBJECT_0) onActivity();
+            if (completion && (WaitForSingleObject(completion, 0) == WAIT_OBJECT_0 ||
+                (completionDeadline && GetTickCount64() >= completionDeadline))) onCompletion();
+        }
         if (receiver) {
             std::array<unsigned char, 1500> packet;
             int length = recv(datagram, reinterpret_cast<char *>(packet.data()), static_cast<int>(packet.size()), 0);

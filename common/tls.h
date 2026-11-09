@@ -25,6 +25,7 @@ static inline SSL_CTX *miosContext(int server) {
     SSL_CTX_set_num_tickets(context, 0);
     SSL_CTX_set_verify(context, SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), miosVerify);
     SSL_CTX_set_verify_depth(context, 1);
+    SSL_CTX_set_max_cert_list(context, 16384);
     return context;
 }
 
@@ -36,6 +37,7 @@ static inline SSL_CTX *miosDatagramContext(int server) {
     SSL_CTX_set_options(context, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_verify(context, SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), miosVerify);
     SSL_CTX_set_verify_depth(context, 1);
+    SSL_CTX_set_max_cert_list(context, 16384);
     return context;
 }
 

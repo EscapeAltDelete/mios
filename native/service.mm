@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <set>
 #include <memory>
 
@@ -48,10 +49,14 @@ static bool approvePair(SSL *tls, NSString *directory, const unsigned char peer[
         if (miosPairCode(tls, code)) {
             NSString *message = [NSString stringWithFormat:@"Only approve if Windows shows exactly this code:\n\n%s\n\nApproving replaces the previously paired computer and permits screen, audio and touch access.", code];
             CFOptionFlags response = 0;
-            SInt32 error = CFUserNotificationDisplayAlert(45, kCFUserNotificationPlainAlertLevel, NULL, NULL, NULL,
-                CFSTR("Pair mios with this computer?"), (__bridge CFStringRef)message, CFSTR("Reject"), CFSTR("Approve"), NULL, &response);
+            // This exported CoreFoundation interface is private on iPadOS.
+            using Alert = SInt32 (*)(CFTimeInterval, CFOptionFlags, CFURLRef, CFURLRef, CFURLRef,
+                CFStringRef, CFStringRef, CFStringRef, CFStringRef, CFStringRef, CFOptionFlags *);
+            auto alert = reinterpret_cast<Alert>(dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayAlert"));
+            SInt32 error = alert ? alert(45, 3, NULL, NULL, NULL, CFSTR("Pair mios with this computer?"),
+                (__bridge CFStringRef)message, CFSTR("Reject"), CFSTR("Approve"), NULL, &response) : -1;
             unsigned char confirmation = 0;
-            if (!error && (response & 3) == kCFUserNotificationAlternateResponse) {
+            if (!error && (response & 3) == 1) {
                 tlsRead(tls, &confirmation, 1);
                 if (confirmation == 1) {
                     NSData *pin = [NSData dataWithBytes:peer length:32];
@@ -251,11 +256,15 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
 extern "C" int serveDaemon(const char *directory, const char *executable) {
     @autoreleasepool {
         umask(0077);
-        SSL_CTX *context = nullptr, *datagram = nullptr; int listener = -1;
+        SSL_CTX *context = nullptr, *datagram = nullptr; int listener = -1, ownership = -1;
         std::set<pid_t> clients;
+        int exitCode = 0;
         try {
             NSString *state = [NSString stringWithUTF8String:directory];
             require([[NSFileManager defaultManager] createDirectoryAtPath:state withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL], "Create native service state");
+            ownership = open([[state stringByAppendingPathComponent:@"service.lock"] fileSystemRepresentation], O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+            require(ownership >= 0 && flock(ownership, LOCK_EX | LOCK_NB) == 0, "Another mios service owns this identity");
+            fcntl(ownership, F_SETFD, FD_CLOEXEC);
             NSString *identityPath = [state stringByAppendingPathComponent:@"identity.pem"];
             NSData *identity = [NSData dataWithContentsOfFile:identityPath];
             if (!identity) {
@@ -287,10 +296,11 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
                 if (!child) { close(listener); terminateService = 0; signal(SIGCHLD, SIG_DFL); signal(SIGHUP, SIG_IGN); connection(socket, context, datagram, state, executable); _exit(0); }
                 close(socket); require(child > 0, "Start native connection"); clients.insert(child);
             }
-        } catch (const std::exception &error) { fprintf(stderr, "mios service: %s\n", error.what()); terminateService = 1; }
+        } catch (const std::exception &error) { fprintf(stderr, "mios service: %s\n", error.what()); exitCode = 1; }
         if (listener >= 0) close(listener);
         for (pid_t pid : clients) kill(pid, SIGTERM);
         SSL_CTX_free(datagram); SSL_CTX_free(context);
-        return 0;
+        if (ownership >= 0) close(ownership);
+        return exitCode;
     }
 }
