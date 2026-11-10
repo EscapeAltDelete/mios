@@ -23,10 +23,6 @@ function Finish-Mios([Diagnostics.Process]$Process, [bool]$Success = $true) {
             Write-Output "Portable subprocess stderr: $($log.Name)"
             Get-Content -LiteralPath $log.FullName
         }
-        if ($Process.ExitCode -eq -1073741819) {
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $Process.StartTime } -MaxEvents 3 -ErrorAction SilentlyContinue |
-                ForEach-Object { Write-Output $_.ToXml() }
-        }
         throw "Unexpected portable runtime exit: $($Process.ExitCode)"
     }
 }
@@ -73,7 +69,6 @@ try {
             Assert-Hash (Join-Path $version 'avutil-61.dll') (Join-Path $build 'avutil-61.dll')
         }
         'replacement' {
-            $env:MIOS_TEST_DECODER = '1'
             Invoke-Mios '--reset-decoder'; Invoke-Mios '--runtime-check'
             $oldVersion = Version-Path
             $gui = Start-Process -FilePath $exe -WorkingDirectory $stage -WindowStyle Normal -PassThru

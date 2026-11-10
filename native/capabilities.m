@@ -17,7 +17,8 @@ int exportCapabilities(void) {
     }
     NSMutableArray *encoders = [NSMutableArray array];
     if (bounds.size.width != 1620 || bounds.size.height != 2160 || maximumFPS != 60) {
-        fprintf(stderr, "This capture component requires the target native display\n"); return 1;
+        fprintf(stderr, "This capture component requires a 1620x2160 native display at 60 Hz; reported %.0fx%.0f at %ld Hz\n",
+            bounds.size.width, bounds.size.height, (long)maximumFPS); return 1;
     }
     OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSArray *heights = @[@2160, @1440, @960], *rates = @[@(maximumFPS), @(maximumFPS / 2)], *bitrates = @[@10000000, @20000000, @40000000];
