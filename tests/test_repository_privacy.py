@@ -21,7 +21,7 @@ class RepositoryPrivacy(unittest.TestCase):
             path = ROOT / name
             with self.subTest(path=name):
                 self.assertNotIn(Path(name).parts[0], forbidden)
-                self.assertNotIn(path.suffix.lower(), {".raw", ".mios", ".etl", ".pcap", ".pcapng", ".dmp", ".pem", ".key", ".enc"})
+                self.assertNotIn(path.suffix.lower(), {".raw", ".mios", ".etl", ".pcap", ".pcapng", ".dmp", ".pem", ".key", ".enc", ".yuv", ".h264", ".hevc", ".mp4", ".mov", ".p12", ".pfx"})
                 if not path.is_file():
                     continue
                 content = path.read_text(encoding="utf-8")

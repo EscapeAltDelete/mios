@@ -12,10 +12,115 @@ static void closesocket(int socket) { close(socket); }
 #endif
 #include <thread>
 #include <cstdio>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+extern "C" {
+#include <libavcodec/avcodec.h>
+}
+#ifdef _WIN32
+#include <psapi.h>
+#endif
 
-static void check(bool valid) { if (!valid) throw std::runtime_error("DTLS-SRTP contract failed"); }
+static void check(bool valid, const char *operation = "DTLS-SRTP contract failed") { if (!valid) throw std::runtime_error(operation); }
 
-int main() {
+
+static void statistics(const char *name, std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    auto percentile = [&](double q) { return values[static_cast<size_t>(std::ceil(q * values.size())) - 1]; };
+    std::printf("%s: n=%zu median_ms=%.4f p95_ms=%.4f p99_ms=%.4f worst_ms=%.4f\n",
+        name, values.size(), percentile(.5), percentile(.95), percentile(.99), values.back());
+}
+
+static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem::path &root) {
+    std::ifstream stream(root / "stream.mios", std::ios::binary), golden(root / "reference.yuv", std::ios::binary), original(root / "source.yuv", std::ios::binary);
+    check(stream.good() && golden.good() && original.good());
+    MIOSWireFrame header{}; check(static_cast<bool>(stream.read(reinterpret_cast<char *>(&header), sizeof header)));
+    check(header.width >= 2 && header.height >= 2 && header.width <= 4096 && header.height <= 4096 && !(header.width % 2) && !(header.height % 2));
+    check(header.codec == MIOS_CODEC_H264 || header.codec == MIOS_CODEC_HEVC);
+    unsigned width = header.width, height = header.height, codec = header.codec;
+    const AVCodec *implementation = avcodec_find_decoder(codec == MIOS_CODEC_H264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
+    check(implementation != nullptr);
+    AVCodecContext *decoder = avcodec_alloc_context3(implementation);
+    AVFrame *image = av_frame_alloc(); AVPacket *packet = av_packet_alloc();
+    try {
+        check(decoder && image && packet);
+        decoder->thread_count = 1; decoder->thread_type = 0; decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        decoder->pkt_timebase = {1, 1000000000};
+        decoder->get_format = [](AVCodecContext *, const AVPixelFormat *formats) {
+            for (; *formats != AV_PIX_FMT_NONE; ++formats) if (*formats == AV_PIX_FMT_YUV420P) return *formats;
+            return AV_PIX_FMT_NONE;
+        };
+        check(avcodec_open2(decoder, implementation, nullptr) >= 0, "Open bundled software decoder");
+        RTPSender rtp(sender); RTPReceiver assembly(receiver, false);
+        std::vector<unsigned char> payload, expected(width * height * 3 / 2), source(expected.size());
+        std::vector<double> packetize, reassemble, decode;
+        uint64_t frames = 0, totalBytes = 0, totalPackets = 0, squareError = 0;
+        using Clock = std::chrono::steady_clock;
+        auto milliseconds = [](auto begin, auto end) { return std::chrono::duration<double, std::milli>(end - begin).count(); };
+        for (;;) {
+            check(header.magic == MIOS_FRAME_MAGIC && header.sequence == frames && header.codec == codec && header.width == width && header.height == height);
+            check(header.visible_width == width && header.visible_height == height && header.nominal_fps && header.bytes && header.bytes <= MIOS_MAX_ACCESS_UNIT);
+            check(header.color_primaries == 1 && header.transfer_function == 1 && header.ycbcr_matrix == 1 && !header.full_range);
+            payload.resize(header.bytes); check(static_cast<bool>(stream.read(reinterpret_cast<char *>(payload.data()), header.bytes)));
+            std::vector<std::vector<unsigned char>> packets;
+            auto begin = Clock::now();
+            check(rtp.send(&header, sizeof header, payload.data(), header.bytes, codec,
+                static_cast<uint32_t>(header.presentation_ns / 100000 * 9), [&](const void *data, int count) {
+                    const auto *bytes = static_cast<const unsigned char *>(data); packets.emplace_back(bytes, bytes + count); return true;
+                }));
+            auto packed = Clock::now();
+            if (frames % 2) for (size_t i = 0; i < packets.size(); i += 8)
+                std::reverse(packets.begin() + i, packets.begin() + std::min(i + 8, packets.size()));
+            auto receiveBegin = Clock::now();
+            unsigned complete = 0;
+            for (auto &bytes : packets) complete += assembly.receive(bytes.data(), static_cast<int>(bytes.size())) ? 1u : 0u;
+            auto received = Clock::now();
+            check(complete == 1 && !assembly.lost && assembly.frame.size() == sizeof header + header.bytes);
+            check(!std::memcmp(assembly.frame.data(), &header, sizeof header) && !std::memcmp(assembly.frame.data() + sizeof header, payload.data(), payload.size()));
+            assembly.frame.resize(assembly.frame.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+            packet->data = assembly.frame.data() + sizeof header; packet->size = static_cast<int>(header.bytes);
+            packet->pts = packet->dts = header.presentation_ns;
+            auto decodeBegin = Clock::now();
+            check(avcodec_send_packet(decoder, packet) >= 0, "Submit complete generated access unit");
+            check(avcodec_receive_frame(decoder, image) == 0, "Software low-delay decoder did not output the current frame");
+            auto decoded = Clock::now();
+            check(image->format == AV_PIX_FMT_YUV420P && image->width == static_cast<int>(width) && image->height == static_cast<int>(height) && image->pts == header.presentation_ns);
+            check(image->color_primaries == AVCOL_PRI_BT709 && image->color_trc == AVCOL_TRC_BT709 && image->colorspace == AVCOL_SPC_BT709 && image->color_range == AVCOL_RANGE_MPEG);
+            check(static_cast<bool>(golden.read(reinterpret_cast<char *>(expected.data()), static_cast<std::streamsize>(expected.size()))));
+            check(static_cast<bool>(original.read(reinterpret_cast<char *>(source.data()), static_cast<std::streamsize>(source.size()))));
+            size_t at = 0;
+            for (unsigned plane = 0; plane < 3; ++plane) {
+                unsigned columns = width >> (plane ? 1 : 0), rows = height >> (plane ? 1 : 0);
+                for (unsigned y = 0; y < rows; ++y) {
+                    const auto *row = image->data[plane] + static_cast<size_t>(y) * image->linesize[plane];
+                    check(!std::memcmp(row, expected.data() + at, columns), "Decoded pixels differ from the independent reference");
+                    for (unsigned x = 0; x < columns; ++x) { int difference = row[x] - source[at + x]; squareError += static_cast<unsigned>(difference * difference); }
+                    at += columns;
+                }
+            }
+            av_frame_unref(image); av_packet_unref(packet);
+            packetize.push_back(milliseconds(begin, packed)); reassemble.push_back(milliseconds(receiveBegin, received)); decode.push_back(milliseconds(decodeBegin, decoded));
+            totalBytes += header.bytes; totalPackets += packets.size(); ++frames;
+            if (!stream.read(reinterpret_cast<char *>(&header), sizeof header)) { check(stream.eof() && !stream.gcount()); break; }
+        }
+        check(frames >= 100 && golden.peek() == std::char_traits<char>::eof() && original.peek() == std::char_traits<char>::eof());
+        check(avcodec_send_packet(decoder, nullptr) >= 0 && avcodec_receive_frame(decoder, image) == AVERROR_EOF);
+        std::printf("scope=generated_software_media codec=%s frames=%llu packets=%llu encoded_bytes=%llu pixel_mismatches=0 missing_frames=0\n",
+            codec == MIOS_CODEC_H264 ? "h264" : "hevc", static_cast<unsigned long long>(frames), static_cast<unsigned long long>(totalPackets), static_cast<unsigned long long>(totalBytes));
+        statistics("in_process_packetize_cpu", packetize); statistics("in_process_reassembly_cpu", reassemble); statistics("software_decode_cpu", decode);
+        double samples = static_cast<double>(frames) * width * height * 1.5;
+        std::printf("generated_clip_psnr_db=%.4f (software fixture encoding; not device quality)\n", squareError ? 10 * std::log10(255.0 * 255 * samples / static_cast<double>(squareError)) : INFINITY);
+    } catch (...) { av_packet_free(&packet); av_frame_free(&image); avcodec_free_context(&decoder); throw; }
+    av_packet_free(&packet); av_frame_free(&image); avcodec_free_context(&decoder);
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX memory{}; check(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&memory), sizeof memory) != FALSE);
+    std::printf("software_test_process_private_bytes=%llu peak_working_set_bytes=%llu\n", static_cast<unsigned long long>(memory.PrivateUsage), static_cast<unsigned long long>(memory.PeakWorkingSetSize));
+#endif
+}
+
+int main(int argc, char **argv) {
     SSL_CTX *server = nullptr, *client = nullptr;
     SSL *a = nullptr, *b = nullptr;
     SOCKET sa = static_cast<SOCKET>(-1), sb = static_cast<SOCKET>(-1);
@@ -48,6 +153,9 @@ int main() {
         std::thread listener([&] { accepted = SSL_accept(a); });
         int connected = SSL_connect(b); listener.join(); check(accepted == 1 && connected == 1);
         SecureRTP sender(a, true), receiver(b, false);
+        if (argc == 3 && !std::strcmp(argv[1], "--media")) media(sender, receiver, argv[2]);
+        else {
+        check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test")));
         RTPSender rtp(sender);
         for (unsigned codec : {MIOS_CODEC_H264, MIOS_CODEC_HEVC}) {
             RTPReceiver assembly(receiver, false);
@@ -76,6 +184,7 @@ int main() {
             }
         }
         puts("Real DTLS-SRTP handshake, H264/HEVC reconstruction, reordering, authentication, replay and loss contracts passed");
+        }
         SSL_free(a); SSL_free(b); SSL_CTX_free(server); SSL_CTX_free(client); closesocket(sa); closesocket(sb);
         return 0;
     } catch (const std::exception &error) {

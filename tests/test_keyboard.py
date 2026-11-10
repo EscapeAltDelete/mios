@@ -11,6 +11,33 @@ PROTOCOL = (ROOT / "common/protocol.h").read_text(encoding="utf-8")
 
 
 class KeyboardContracts(unittest.TestCase):
+    def test_home_report_is_a_single_consumer_menu_bit(self):
+        match = re.search(r"homeDescriptor\[\] = \{([^}]*)\}", NATIVE)
+        self.assertIsNotNone(match)
+        data = bytes(int(value, 16) for value in re.findall(r"0x([0-9a-f]+)", match.group(1)))
+        at = total = 0
+        page = usage = size = count = None
+        fields = []
+        while at < len(data):
+            prefix = data[at]
+            length = (0, 1, 2, 4)[prefix & 3]
+            value = int.from_bytes(data[at + 1:at + 1 + length], "little")
+            at += 1 + length
+            if prefix == 0x05: page = value
+            elif prefix == 0x09: usage = value
+            elif prefix == 0x75: size = value
+            elif prefix == 0x95: count = value
+            elif prefix == 0x85: self.fail("Home report unexpectedly requires a report ID")
+            elif prefix == 0x81:
+                total += size * count
+                if not value & 1: fields.append((page, usage, size, count))
+        self.assertEqual(fields, [(12, 64, 1, 1)])
+        self.assertEqual(total, 8)
+        home = WINDOWS.split("if (message == WM_RBUTTONDOWN", 1)[1].split("if (message == WM_LBUTTONDOWN", 1)[0]
+        self.assertIn("WM_RBUTTONUP", home)
+        self.assertIn("MIOS_INPUT_HOME", home)
+        self.assertNotIn("MIOS_INPUT_KEY", home)
+
     def test_wire_packet_keeps_fixed_size_and_has_capability(self):
         self.assertIn("#define MIOS_INPUT_KEY UINT32_C(2)", PROTOCOL)
         self.assertIn("#define MIOS_INPUT_CAP_KEYBOARD UINT32_C(2)", PROTOCOL)

@@ -17,6 +17,29 @@ permissions:
   contents: read
   actions: read
 jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned software fixture encoder (test toolchain only)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg=7:6.1.1-3ubuntu5
+      - name: Generate independent public H.264 and HEVC motion fixtures
+        run: |
+          for codec in h264 hevc; do
+            timeout --kill-after=1s 17s python3 tests/generate_media.py "$codec" "$HOME/Downloads/mios/test-media"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: generated-video-fixtures
+          path: ~/Downloads/mios/test-media
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
   contracts:
     name: Fast source regression contracts
     runs-on: ubuntu-24.04
@@ -201,10 +224,10 @@ jobs:
           do {
             $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts" | ConvertFrom-Json
             if ($LASTEXITCODE) { throw 'Native artifact lookup failed' }
-            if ($artifacts.artifacts.name -contains 'ipad-runtime') { break }
+            if (($artifacts.artifacts.name -contains 'ipad-runtime') -and ($artifacts.artifacts.name -contains 'generated-video-fixtures')) { break }
             $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs" | ConvertFrom-Json
             if ($LASTEXITCODE) { throw 'Native job lookup failed' }
-            if ($jobs.jobs | Where-Object { $_.name -eq 'native' -and $_.status -eq 'completed' -and $_.conclusion -ne 'success' }) { throw 'Native build failed' }
+            if ($jobs.jobs | Where-Object { ($_.name -in @('native', 'fixtures')) -and $_.status -eq 'completed' -and $_.conclusion -ne 'success' }) { throw 'Native build or software fixture generation failed' }
             if ([DateTime]::UtcNow -ge $deadline) { throw 'Native build artifact unavailable' }
             Start-Sleep -Seconds 2
           } while ($true)
@@ -212,6 +235,10 @@ jobs:
         with:
           name: ipad-runtime
           path: native-runtime
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: generated-video-fixtures
+          path: test-media
       - name: Build Windows application and decoder acceptance test
         shell: pwsh
         run: |
@@ -278,7 +305,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-decoder-test.exe" "$env:MIOS_BUILD\decoder.obj" d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\rtp.obj" /LIBPATH:"$env:MIOS_SECURITY\lib" libssl.lib libcrypto.lib srtp2.lib crypt32.lib ws2_32.lib advapi32.lib bcrypt.lib user32.lib
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\rtp.obj" /LIBPATH:"$env:MIOS_SECURITY\lib" libssl.lib libcrypto.lib srtp2.lib crypt32.lib ws2_32.lib advapi32.lib bcrypt.lib user32.lib psapi.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio.obj" ole32.lib uuid.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -296,6 +323,17 @@ jobs:
             if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw "$name contract test exceeded its 10-second execution budget" }
             Get-Content $output, $errors
             if ($process.ExitCode -ne 0) { throw "$name contract tests failed: $($process.ExitCode)" }
+          }
+      - name: Test generated motion media through real SRTP and bundled software decoders
+        shell: pwsh
+        run: |
+          foreach ($codec in @('h264', 'hevc')) {
+            $fixture = (Resolve-Path "test-media/$codec").Path
+            $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/media.ps1', '-Fixture', $fixture -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $build "media-$codec.txt") -RedirectStandardError (Join-Path $build "media-$codec-errors.txt")
+            if (-not $process.WaitForExit(18000)) { $process.Kill($true); $process.WaitForExit(1000) | Out-Null; throw "Software $codec test exceeded its external deadline" }
+            Get-Content (Join-Path $build "media-$codec.txt"), (Join-Path $build "media-$codec-errors.txt")
+            if ($process.ExitCode -ne 0) { throw "Software $codec media regression failed" }
           }
       - name: Test standalone runtime extraction and library ownership
         shell: pwsh
@@ -352,7 +390,7 @@ jobs:
 
   downloads:
     name: Publish direct EXE and DEB downloads
-    needs: [native, package, windows, contracts]
+    needs: [native, package, windows, contracts, fixtures]
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     permissions:
@@ -403,7 +441,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
-            --jq '.artifacts[] | select(.name == "ipad-runtime" or .name == "ci-windows-binaries") | .id' |
+            --jq '.artifacts[] | select(.name == "ipad-runtime" or .name == "ci-windows-binaries" or .name == "generated-video-fixtures") | .id' |
           while read -r id; do
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
           done
