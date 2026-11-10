@@ -42,7 +42,7 @@ packets = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0", "-s
     "-show_entries", "packet=pos,size,flags", "-of", "json", str(encoded)))["packets"]
 assert len(packets) == count
 run("ffmpeg", "-v", "error", "-nostdin", "-y", "-threads", "1", "-i", str(encoded),
-    "-fps_mode", "passthrough", "-pixel_format", "yuv420p", "-f", "rawvideo", str(root / "reference.yuv"))
+    "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", str(root / "reference.yuv"))
 assert (root / "reference.yuv").stat().st_size == width * height * 3 // 2 * count
 payload = encoded.read_bytes()
 header = struct.Struct("<IIQqQQQIHHHHIQI4B")
