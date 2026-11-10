@@ -1,0 +1,63 @@
+"""Source-level enrollment migration and per-device trust regression contracts.
+
+These contracts supplement native compilation and Windows runtime tests.
+No hardware success is inferred from their passing.
+"""
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVICE = (ROOT / "native/service.mm").read_text(encoding="utf-8")
+TRANSPORT = (ROOT / "windows/transport.cpp").read_text(encoding="utf-8")
+PURGE = (ROOT / "package/postrm").read_text(encoding="utf-8")
+
+
+class MultiDeviceContracts(unittest.TestCase):
+    def test_each_approved_computer_gets_independent_record(self):
+        self.assertIn("static NSString *pairedPeerPath(", SERVICE)
+        self.assertIn('stringByAppendingPathComponent:@"peers"', SERVICE)
+        self.assertIn("name[64] = '\\0';", SERVICE)
+        self.assertIn("writeToFile:pairedPeerPath(directory, peer)", SERVICE)
+        self.assertNotIn('writeToFile:[directory stringByAppendingPathComponent:@"peer"]', SERVICE)
+        self.assertIn("S_ISDIR(peersInfo.st_mode) && peersInfo.st_uid == 0", SERVICE)
+        self.assertIn("(peersInfo.st_mode & 077) == 0", SERVICE)
+
+    def test_existing_single_device_pairing_is_accepted_without_reenrollment(self):
+        self.assertIn('stringByAppendingPathComponent:@"peer"', SERVICE)
+        self.assertIn("bool authorized = trustedPeer(state, peer);", SERVICE)
+        self.assertIn("legacy.length == 32 && CRYPTO_memcmp(legacy.bytes, peer, 32) == 0", SERVICE)
+
+    def test_revocation_only_removes_matching_computer(self):
+        self.assertIn("NSString *record = pairedPeerPath(state, peer);", SERVICE)
+        self.assertIn("unlink(record.fileSystemRepresentation)", SERVICE)
+        self.assertIn('NSString *old = [state stringByAppendingPathComponent:@"peer"]', SERVICE)
+        self.assertIn("CRYPTO_memcmp(legacy.bytes, peer, 32) == 0", SERVICE)
+        self.assertNotIn('require(unlink([[state stringByAppendingPathComponent:@"peer"]', SERVICE)
+
+    def test_pc_pins_the_actual_cert_per_target(self):
+        self.assertIn("static std::wstring pairedDeviceName(", TRANSPORT)
+        self.assertIn('L"paired-device-"', TRANSPORT)
+        self.assertIn('name += L".bin"', TRANSPORT)
+        self.assertIn("auto pin = protectedFile(record.c_str())", TRANSPORT)
+        self.assertIn("saveProtected(record.c_str(), fingerprint, sizeof fingerprint)", TRANSPORT)
+        self.assertNotIn('saveProtected(L"paired-device.bin", fingerprint', TRANSPORT)
+        self.assertIn('auto legacy = protectedFile(L"paired-device.bin")', TRANSPORT)
+        self.assertIn("legacy.size() == 32 && CRYPTO_memcmp(legacy.data(), fingerprint, 32) == 0", TRANSPORT)
+
+    def test_windows_revoke_targets_peer_certificate_not_all_pins(self):
+        method = TRANSPORT.split("void Transport::forget(", 1)[1]
+        self.assertIn("miosFingerprint(certificate, peer)", method)
+        self.assertIn("std::wstring name = pairedDeviceName(peer)", method)
+        self.assertIn("DeleteFileW(path.c_str())", method)
+        self.assertIn("CRYPTO_memcmp(legacy.data(), peer, 32) == 0", method)
+
+    def test_root_hide_purge_cleans_old_and_new_records(self):
+        self.assertIn('"$state/peer"', PURGE)
+        self.assertIn('if [ -d "$state/peers" ]', PURGE)
+        self.assertIn('rm -f "$state/peers/"*', PURGE)
+        self.assertIn('rmdir "$state/peers"', PURGE)
+
+
+if __name__ == "__main__":
+    unittest.main()

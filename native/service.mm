@@ -123,6 +123,27 @@ static bool pairingAppPeer(int socket, NSString *directory) {
     return strcmp(installed, actual) == 0;
 }
 
+// Each authorized computer has its own immutable certificate fingerprint record.
+static NSString *pairedPeerPath(NSString *directory, const unsigned char peer[32]) {
+    static const char hex[] = "0123456789abcdef";
+    char name[65];
+    for (unsigned index = 0; index < 32; ++index) {
+        name[index * 2] = hex[peer[index] >> 4];
+        name[index * 2 + 1] = hex[peer[index] & 15];
+    }
+    name[64] = '\0';
+    return [[directory stringByAppendingPathComponent:@"peers"]
+        stringByAppendingPathComponent:[NSString stringWithUTF8String:name]];
+}
+
+static bool trustedPeer(NSString *directory, const unsigned char peer[32]) {
+    NSData *record = [NSData dataWithContentsOfFile:pairedPeerPath(directory, peer)];
+    if (record.length == 32 && CRYPTO_memcmp(record.bytes, peer, 32) == 0) return true;
+    // Keep the single-computer trust record from existing installations usable.
+    NSData *legacy = [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:@"peer"]];
+    return legacy.length == 32 && CRYPTO_memcmp(legacy.bytes, peer, 32) == 0;
+}
+
 static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned char peer[32]) {
     if (![directory hasSuffix:@"/var/lib/mios"]) return 4;
     NSString *bootstrap = [[[directory stringByDeletingLastPathComponent]
@@ -223,7 +244,7 @@ static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned c
         }
         if (windowsConfirmed && ipadApproved && !terminateService) {
             NSData *pin = [NSData dataWithBytes:peer length:32];
-            result = [pin writeToFile:[directory stringByAppendingPathComponent:@"peer"]
+            result = [pin writeToFile:pairedPeerPath(directory, peer)
                 options:NSDataWritingAtomic error:NULL] ? 1 : 4;
         }
         if (local >= 0) { unsigned char answer = result == 1 ? 1 : 0; send(local, &answer, 1, 0); }
@@ -413,8 +434,7 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
         bool valid = miosFingerprint(certificate, peer); X509_free(certificate); require(valid, "Missing client identity");
         uint32_t request[3]; tlsRead(tls, request, sizeof request);
         require(request[0] == MIOS_SERVICE_MAGIC && request[1] >= MIOS_VIDEO && request[1] <= MIOS_REVOKE && request[2] <= 1, "Unsupported native service request");
-        NSData *pin = [NSData dataWithContentsOfFile:[state stringByAppendingPathComponent:@"peer"]];
-        bool authorized = pin.length == 32 && CRYPTO_memcmp(pin.bytes, peer, 32) == 0;
+        bool authorized = trustedPeer(state, peer);
         if (request[1] == MIOS_PAIR) {
             timeout.tv_sec = 50; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
             unsigned char result = approvePair(tls, state, peer); bool approved = result == 1;
@@ -422,7 +442,14 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
         } else {
             require(authorized, "Computer is not paired");
             if (request[1] == MIOS_REVOKE) {
-                require(unlink([[state stringByAppendingPathComponent:@"peer"] fileSystemRepresentation]) == 0, "Revoke paired computer");
+                NSString *record = pairedPeerPath(state, peer);
+                if (unlink(record.fileSystemRepresentation) != 0)
+                    require(errno == ENOENT, "Revoke paired computer");
+                // Remove only the requesting computer's legacy trust record.
+                NSString *old = [state stringByAppendingPathComponent:@"peer"];
+                NSData *legacy = [NSData dataWithContentsOfFile:old];
+                if (legacy.length == 32 && CRYPTO_memcmp(legacy.bytes, peer, 32) == 0)
+                    require(unlink(old.fileSystemRepresentation) == 0, "Revoke legacy paired computer");
                 unsigned char result = 1; tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);
             } else {
                 if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }
@@ -462,6 +489,13 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
                 S_ISDIR(privateState.st_mode) && privateState.st_uid == 0 &&
                 (privateState.st_mode & 077) == 0,
                 "The native service identity directory must be root-owned and private");
+            NSString *peersPath = [state stringByAppendingPathComponent:@"peers"];
+            require([[NSFileManager defaultManager] createDirectoryAtPath:peersPath withIntermediateDirectories:NO
+                attributes:@{NSFilePosixPermissions:@0700} error:NULL], "Create per-computer pairing directory");
+            struct stat peersInfo{};
+            require(lstat(peersPath.fileSystemRepresentation, &peersInfo) == 0 &&
+                S_ISDIR(peersInfo.st_mode) && peersInfo.st_uid == 0 &&
+                (peersInfo.st_mode & 077) == 0, "Verify private per-computer pairing directory");
             ownership = open([[state stringByAppendingPathComponent:@"service.lock"] fileSystemRepresentation], O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
             require(ownership >= 0 && flock(ownership, LOCK_EX | LOCK_NB) == 0, "Another mios service owns this identity");
             fcntl(ownership, F_SETFD, FD_CLOEXEC);

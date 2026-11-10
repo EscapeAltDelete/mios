@@ -6,6 +6,10 @@ if [ "$1" = purge ]; then
     state=$(jbroot /var/lib/mios)
     if [ -d "$state" ]; then
         rm -f "$state/identity.pem" "$state/peer" "$state/pair.lock" "$state/service.lock"
+        if [ -d "$state/peers" ]; then
+            rm -f "$state/peers/"*
+            rmdir "$state/peers"
+        fi
         rmdir "$state"
     fi
 fi

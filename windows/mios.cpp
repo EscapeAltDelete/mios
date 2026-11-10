@@ -5,6 +5,7 @@
 #include "control.h"
 #include "trace.h"
 #include <windowsx.h>
+#include <ws2tcpip.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shlobj.h>
@@ -103,6 +104,43 @@ static void save(const Preferences &prefs) {
     put(L"rotation", std::to_wstring(prefs.rotation)); put(L"stretch", prefs.stretch ? L"1" : L"0");
     put(L"audio_mute", prefs.mute ? L"1" : L"0");
     put(L"audio_volume", std::to_wstring(prefs.volume)); put(L"audio_device", prefs.audioDevice);
+}
+
+// Retain a bounded set of previously connected Wi-Fi iPads in local settings.
+static std::vector<std::wstring> savedHosts() {
+    std::vector<std::wstring> hosts;
+    for (unsigned index = 0; index < 8; ++index) {
+        std::wstring value = ini((L"device_" + std::to_wstring(index)).c_str());
+        IN_ADDR address{};
+        if (InetPtonW(AF_INET, value.c_str(), &address) == 1 &&
+            std::find(hosts.begin(), hosts.end(), value) == hosts.end())
+            hosts.push_back(std::move(value));
+    }
+    return hosts;
+}
+
+static void rememberHost(const std::wstring &host) {
+    IN_ADDR address{};
+    if (InetPtonW(AF_INET, host.c_str(), &address) != 1) return;
+    std::vector<std::wstring> hosts{host};
+    for (auto &old : savedHosts()) {
+        if (old != host && hosts.size() < 8) hosts.push_back(std::move(old));
+    }
+    auto path = configFile();
+    for (unsigned index = 0; index < 8; ++index) {
+        std::wstring key = L"device_" + std::to_wstring(index);
+        const wchar_t *value = index < hosts.size() ? hosts[index].c_str() : nullptr;
+        if (!WritePrivateProfileStringW(L"mios", key.c_str(), value, path.c_str()))
+            throw std::runtime_error("Remember connected iPad failed");
+    }
+}
+
+static void refreshHosts(HWND combo, const std::wstring &selected) {
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (const auto &host : savedHosts())
+        if (SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(host.c_str())) == CB_ERR)
+            throw std::runtime_error("Populate saved devices failed");
+    SetWindowTextW(combo, selected.c_str());
 }
 
 static HFONT windowFont(HWND window) {
@@ -778,7 +816,7 @@ void App::layout() {
     }
     for (int id : {QuickTransport, QuickHost}) ShowWindow(GetDlgItem(window, id), fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), TRUE);
-    MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), rowHeight, TRUE);
+    MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), scale(210), TRUE);
     ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(status, edge, rect.bottom - scale(38),
         (std::max)(1, width - 2 * edge), scale(24), TRUE);
@@ -1008,6 +1046,23 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             if (LOWORD(w) == QuickTransport && HIWORD(w) == CBN_SELCHANGE) {
                 EnableWindow(GetDlgItem(window, QuickHost),
                     SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 1);
+                if (app->running) { app->reconnect = true; app->stop(); }
+                return 0;
+            }
+            if (LOWORD(w) == QuickHost && HIWORD(w) == CBN_SELCHANGE) {
+                HWND combo = GetDlgItem(window, QuickHost);
+                LRESULT index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+                if (index != CB_ERR) {
+                    wchar_t host[32]{};
+                    if (SendMessageW(combo, CB_GETLBTEXTLEN, static_cast<WPARAM>(index), 0) < 32) {
+                        SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(index), reinterpret_cast<LPARAM>(host));
+                        SetWindowTextW(combo, host);
+                        if (app->running && !app->preferences.usb) {
+                            app->reconnect = true;
+                            app->stop();
+                        }
+                    }
+                }
                 return 0;
             }
             switch (LOWORD(w)) {
@@ -1022,6 +1077,10 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             }
             return 0;
         case StreamStartedMessage:
+            if (!app->sessionUSB) {
+                rememberHost(app->sessionConnection.host);
+                refreshHosts(GetDlgItem(window, QuickHost), content(GetDlgItem(window, QuickHost)));
+            }
             app->controlSuppressed = false;
             app->controlRetries = 0; app->audioRetries = 0;
             app->startControl(); app->startAudio(); return 0;
@@ -1208,8 +1267,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         HWND transport = control(app.window, QuickTransport, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, app.font);
         addChoice(transport, L"USB", 0); addChoice(transport, L"Wi-Fi", 1);
         SendMessageW(transport, CB_SETCURSEL, app.preferences.usb ? 0 : 1, 0);
-        HWND address = control(app.window, QuickHost, L"EDIT", app.preferences.connection.host.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, app.font);
-        SendMessageW(address, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad IPv4 address"));
+        HWND address = control(app.window, QuickHost, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, app.font);
+        SendMessageW(address, CB_LIMITTEXT, 15, 0);
+        refreshHosts(address, app.preferences.connection.host);
+        COMBOBOXINFO input{sizeof input};
+        if (GetComboBoxInfo(address, &input) && input.hwndItem)
+            SendMessageW(input.hwndItem, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad IPv4"));
         EnableWindow(address, !app.preferences.usb);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
         app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);

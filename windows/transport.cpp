@@ -39,6 +39,18 @@ static void saveProtected(const wchar_t *name, const unsigned char *bytes, size_
     require(saved, "Save private pairing credentials failed");
 }
 
+static std::wstring pairedDeviceName(const unsigned char fingerprint[32]) {
+    static constexpr wchar_t digits[] = L"0123456789abcdef";
+    std::wstring name = L"paired-device-";
+    name.reserve(82);
+    for (size_t index = 0; index < 32; ++index) {
+        name += digits[fingerprint[index] >> 4];
+        name += digits[fingerprint[index] & 15];
+    }
+    name += L".bin";
+    return name;
+}
+
 static std::vector<unsigned char> identity() {
     static std::mutex lock; std::lock_guard guard(lock);
     auto bytes = protectedFile(L"identity.bin");
@@ -138,7 +150,15 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
         }
         X509 *certificate = SSL_get1_peer_certificate(session); unsigned char fingerprint[32];
         bool valid = miosFingerprint(certificate, fingerprint); X509_free(certificate); require(valid, "The device supplied no identity");
-        auto pin = protectedFile(L"paired-device.bin");
+        std::wstring record = pairedDeviceName(fingerprint);
+        auto pin = protectedFile(record.c_str());
+        if (pin.empty()) {
+            auto legacy = protectedFile(L"paired-device.bin");
+            if (legacy.size() == 32 && CRYPTO_memcmp(legacy.data(), fingerprint, 32) == 0) {
+                saveProtected(record.c_str(), fingerprint, sizeof fingerprint);
+                pin = std::move(legacy);
+            }
+        }
         if (pin.empty()) {
             require(pairingWindow != nullptr && requested == MIOS_VIDEO, "Pair this iPad from the video connection first");
             uint32_t pair[] = {MIOS_SERVICE_MAGIC, MIOS_PAIR, 0}; rawWrite(pair, sizeof pair);
@@ -154,7 +174,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             if (confirmation == 3) throw std::runtime_error("Another pairing request is already awaiting approval on the iPad");
             if (confirmation == 4) throw std::runtime_error("The iPad could not prepare or save secure pairing credentials");
             require(confirmation == 1, "Pairing was not approved on the iPad");
-            saveProtected(L"paired-device.bin", fingerprint, sizeof fingerprint);
+            saveProtected(record.c_str(), fingerprint, sizeof fingerprint);
             cleanup(); OPENSSL_cleanse(credentials.data(), credentials.size());
             Transport connected(connection, usb, requested, cancellation, status, nullptr);
             socket = std::exchange(connected.socket, INVALID_SOCKET); datagram = std::exchange(connected.datagram, INVALID_SOCKET);
@@ -164,7 +184,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             security = std::move(connected.security); receiver = std::move(connected.receiver); responseTimeout = 0;
             return;
         }
-        require(pin.size() == 32 && CRYPTO_memcmp(pin.data(), fingerprint, 32) == 0, "Device identity changed. Refusing the connection; verify the iPad and forget the old pairing before pairing again.");
+        require(pin.size() == 32 && CRYPTO_memcmp(pin.data(), fingerprint, 32) == 0, "Saved device fingerprint mismatch; refusing the connection.");
         bool udp = !usb && (requested == MIOS_VIDEO || requested == MIOS_AUDIO);
         uint32_t request[] = {MIOS_SERVICE_MAGIC, requested, udp ? 1u : 0u}; rawWrite(request, sizeof request);
         if (requested == MIOS_REVOKE) { unsigned char result = 0; rawRead(&result, 1); require(result == 1, "Revoke device pairing failed"); ended = true; return; }
@@ -284,5 +304,16 @@ void Transport::finishInput() { std::lock_guard lock(writes); MIOSRecord end{4, 
 DWORD Transport::wait() { while (!ended) { if (!next()) break; offset = pending.size(); } return exitCode; }
 void Transport::forget(const Connection &connection, bool usb, HANDLE cancellation) {
     Transport revoke(connection, usb, MIOS_REVOKE, cancellation, [](const std::string &) {});
-    require(DeleteFileW((applicationDirectory() / L"paired-device.bin").c_str()), "Forget device credentials failed");
+    X509 *certificate = SSL_get1_peer_certificate(revoke.session);
+    unsigned char peer[32];
+    bool valid = miosFingerprint(certificate, peer);
+    X509_free(certificate);
+    require(valid, "Read device identity to revoke pairing");
+    std::wstring name = pairedDeviceName(peer);
+    auto path = applicationDirectory() / name;
+    if (!DeleteFileW(path.c_str()))
+        require(GetLastError() == ERROR_FILE_NOT_FOUND, "Forget device credentials failed");
+    auto legacy = protectedFile(L"paired-device.bin");
+    if (legacy.size() == 32 && CRYPTO_memcmp(legacy.data(), peer, 32) == 0)
+        require(DeleteFileW((applicationDirectory() / L"paired-device.bin").c_str()), "Forget legacy device credentials failed");
 }

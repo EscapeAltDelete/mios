@@ -70,10 +70,15 @@ class NativeWindowsUIContracts(unittest.TestCase):
 
     def test_ip_field_is_compact_and_wifi_only(self):
         layout = section(SOURCE, "void App::layout() {", "void App::theme() {")
-        self.assertRegex(layout, r"MoveWindow\(GetDlgItem\(window,\s*QuickHost\),[\s\S]*?scale\(184\),\s*rowHeight")
+        self.assertRegex(layout, r"MoveWindow\(GetDlgItem\(window,\s*QuickHost\),[\s\S]*?scale\(184\),\s*scale\(210\)")
         self.assertIn("EnableWindow(address, !app.preferences.usb)", SOURCE)
         self.assertIn("if (LOWORD(w) == QuickTransport && HIWORD(w) == CBN_SELCHANGE)", SOURCE)
         self.assertNotIn("control(settings, HostField,", SOURCE)
+        self.assertIn("CBS_DROPDOWN | WS_VSCROLL", SOURCE)
+        self.assertIn("void rememberHost(", SOURCE)
+        self.assertIn("void refreshHosts(", SOURCE)
+        self.assertIn("QuickHost && HIWORD(w) == CBN_SELCHANGE", SOURCE)
+        self.assertIn("app->reconnect = true;", SOURCE)
 
     def test_dark_and_light_colors_apply_to_real_controls(self):
         theme = section(SOURCE, "void App::theme() {", "static HBRUSH controlColors(")
