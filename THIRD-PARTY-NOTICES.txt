@@ -9,8 +9,16 @@ reverse engineering for debugging modifications to these libraries is permitted.
 
 Exact unmodified source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
 SHA-256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
-The same source archive accompanies the release. The complete build configuration
-is windows/ffmpeg.sh, with verified downloads in windows/ffmpeg.ps1.
+The exact unmodified source is available at the upstream URL above. The complete
+build configuration is windows/ffmpeg.sh, with verified downloads in
+windows/ffmpeg.ps1.
+
+Compatible decoder replacement (Windows): prepare a directory containing
+avutil-61.dll and avcodec-63.dll, calculate their SHA-256 hashes, then run:
+mios.exe --install-decoder DIRECTORY AVUTIL_SHA256 AVCODEC_SHA256
+Replacement is explicit and verifies the supplied hashes, ABI and private-cache
+permissions. Run mios.exe --reset-decoder to restore the bundled libraries.
+No source or licence download is required for normal application operation.
 
 
 OpenSSL 3.5.9 (Apache-2.0), statically linked.
