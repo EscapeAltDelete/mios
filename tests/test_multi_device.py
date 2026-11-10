@@ -23,6 +23,13 @@ class MultiDeviceContracts(unittest.TestCase):
         self.assertIn("S_ISDIR(peersInfo.st_mode) && peersInfo.st_uid == 0", SERVICE)
         self.assertIn("(peersInfo.st_mode & 077) == 0", SERVICE)
 
+    def test_existing_private_peer_directory_does_not_prevent_service_restart(self):
+        self.assertIn("createDirectoryAtPath:peersPath withIntermediateDirectories:YES", SERVICE)
+        self.assertNotIn("createDirectoryAtPath:peersPath withIntermediateDirectories:NO", SERVICE)
+        self.assertIn("S_ISDIR(peersInfo.st_mode) && peersInfo.st_uid == 0", SERVICE)
+        self.assertIn("(peersInfo.st_mode & 077) == 0", SERVICE)
+        self.assertIn("mios daemon startup failed:", SERVICE)
+
     def test_existing_single_device_pairing_is_accepted_without_reenrollment(self):
         self.assertIn('stringByAppendingPathComponent:@"peer"', SERVICE)
         self.assertIn("bool authorized = trustedPeer(state, peer);", SERVICE)

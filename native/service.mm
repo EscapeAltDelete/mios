@@ -490,7 +490,7 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
                 (privateState.st_mode & 077) == 0,
                 "The native service identity directory must be root-owned and private");
             NSString *peersPath = [state stringByAppendingPathComponent:@"peers"];
-            require([[NSFileManager defaultManager] createDirectoryAtPath:peersPath withIntermediateDirectories:NO
+            require([[NSFileManager defaultManager] createDirectoryAtPath:peersPath withIntermediateDirectories:YES
                 attributes:@{NSFilePosixPermissions:@0700} error:NULL], "Create per-computer pairing directory");
             struct stat peersInfo{};
             require(lstat(peersPath.fileSystemRepresentation, &peersInfo) == 0 &&
@@ -538,7 +538,11 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
                 posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
                 close(socket); require(error == 0, "Start native connection"); clients.insert(child);
             }
-        } catch (const std::exception &error) { fprintf(stderr, "mios service: %s\n", error.what()); exitCode = 1; }
+        } catch (const std::exception &error) {
+            fprintf(stderr, "mios service: %s\n", error.what());
+            os_log_error(OS_LOG_DEFAULT, "mios daemon startup failed: %{public}s", error.what());
+            exitCode = 1;
+        }
         if (listener >= 0) close(listener);
         for (pid_t pid : clients) kill(pid, SIGTERM);
         for (pid_t pid : clients) { while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {} }
