@@ -19,7 +19,14 @@ function Finish-Mios([Diagnostics.Process]$Process, [bool]$Success = $true) {
     $remaining = [Math]::Min(3000, 14000 - $watch.ElapsedMilliseconds)
     if ($remaining -le 0 -or -not $Process.WaitForExit($remaining)) { $Process.Kill($true); throw 'Portable runtime test exceeded its deadline' }
     if (($Process.ExitCode -eq 0) -ne $Success) {
-        Get-ChildItem $stage -Filter '*-error.txt' | Get-Content
+        foreach ($log in Get-ChildItem $stage -Filter '*-error.txt' | Sort-Object Name) {
+            Write-Output "Portable subprocess stderr: $($log.Name)"
+            Get-Content -LiteralPath $log.FullName
+        }
+        if ($Process.ExitCode -eq -1073741819) {
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $Process.StartTime } -MaxEvents 3 -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Output $_.ToXml() }
+        }
         throw "Unexpected portable runtime exit: $($Process.ExitCode)"
     }
 }
