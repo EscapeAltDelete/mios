@@ -25,12 +25,12 @@ TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0
 constexpr UINT AboutCommand = 0x1ff0, ForgetCommand = 0x1fe0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
-constexpr UINT GeometryMessage = WM_APP + 10;
-enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, ControlButton };
+constexpr UINT GeometryMessage = WM_APP + 10, ThemeChangedMessage = WM_APP + 11;
+enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton };
 enum { QuickTransport = 150, QuickHost };
 enum { TransportField = 200, HostField, CodecField = 205, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton };
-enum { AudioField = 214, VolumeField, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
+enum { VolumeField = 215, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
 
 struct Mode {
     uint32_t codec;
@@ -45,7 +45,7 @@ struct Preferences {
     Mode mode{0x61766331, 2160, 60, 40000000};
     unsigned rotation = 0;
     bool stretch = false;
-    bool audio = true, mute = false;
+    bool mute = false;
     unsigned volume = 100;
     std::wstring audioDevice;
 };
@@ -86,7 +86,6 @@ static Preferences load() {
     prefs.mode.bitrate = number(L"bitrate", prefs.mode.bitrate);
     prefs.rotation = number(L"rotation", 0) % 4;
     prefs.stretch = number(L"stretch", 0) != 0;
-    prefs.audio = number(L"audio", 1) != 0;
     prefs.mute = number(L"audio_mute", 0) != 0;
     prefs.volume = (std::min)(100u, number(L"audio_volume", 100)); prefs.audioDevice = ini(L"audio_device");
     return prefs;
@@ -102,7 +101,7 @@ static void save(const Preferences &prefs) {
     put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"height", std::to_wstring(prefs.mode.height));
     put(L"fps", std::to_wstring(prefs.mode.fps)); put(L"bitrate", std::to_wstring(prefs.mode.bitrate));
     put(L"rotation", std::to_wstring(prefs.rotation)); put(L"stretch", prefs.stretch ? L"1" : L"0");
-    put(L"audio", prefs.audio ? L"1" : L"0"); put(L"audio_mute", prefs.mute ? L"1" : L"0");
+    put(L"audio_mute", prefs.mute ? L"1" : L"0");
     put(L"audio_volume", std::to_wstring(prefs.volume)); put(L"audio_device", prefs.audioDevice);
 }
 
@@ -142,7 +141,7 @@ static std::string line(Transport &stream, size_t limit = 1048576) {
 struct App {
     HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
     HFONT font = nullptr, settingsFont = nullptr, titleFont = nullptr;
-    HBRUSH background = nullptr;
+    HBRUSH background = nullptr, inputBackground = nullptr;
     bool dark = false, fullscreen = false, closing = false, reconnect = false;
     WINDOWPLACEMENT placement{sizeof placement};
     Preferences preferences;
@@ -168,7 +167,8 @@ struct App {
     std::wstring audioStatus = L"Audio off";
     std::unique_ptr<RemoteInput> input;
     uint64_t sourceGeometry = 0;
-    bool touching = false, pinching = false, controlRestart = false;
+    bool touching = false, pinching = false, controlRestart = false, controlSuppressed = false;
+    unsigned controlRetries = 0, audioRetries = 0;
     std::wstring videoStatus, controlStatus;
 
     ~App() {
@@ -178,7 +178,7 @@ struct App {
         if (audioWorker.joinable()) audioWorker.join();
         if (worker.joinable()) worker.join();
         if (IsWindow(window)) DestroyWindow(window);
-        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(titleFont); DeleteObject(background);
+        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(titleFont); DeleteObject(background); DeleteObject(inputBackground);
     }
 
     HWND field(int id) { return GetDlgItem(settings, id); }
@@ -476,7 +476,7 @@ void App::stream(Preferences prefs) {
 }
 
 void App::startControl() {
-    if (!streaming.load()) { SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_UNCHECKED, 0); return; }
+    if (!streaming.load() || controlSuppressed) return;
     if (input) { controlRestart = true; return; }
     controlRestart = false; controlStatus = L"Connecting control..."; updateStatus();
     input = std::make_unique<RemoteInput>(window, sessionConnection, sessionUSB);
@@ -485,7 +485,6 @@ void App::startControl() {
 void App::stopControl(bool abort) {
     controlRestart = false; touching = false; pinching = false;
     if (GetCapture() == videoWindow) ReleaseCapture();
-    SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_UNCHECKED, 0);
     if (input) input->stop(abort);
 }
 
@@ -510,7 +509,7 @@ bool App::touch(LONG x, LONG y, bool down, bool move) {
 }
 
 void App::startAudio() {
-    if (audioRunning || !preferences.audio || !streaming.load()) return;
+    if (audioRunning || !streaming.load()) return;
     if (audioWorker.joinable()) audioWorker.join();
     audioCancel.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     audioCommand.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -621,11 +620,12 @@ void App::connect() {
     preferences.connection.host = content(GetDlgItem(window, QuickHost));
     save(preferences);
     if (!preferences.usb && preferences.connection.host.empty()) {
-        showSettings(); SetWindowTextW(status, L"Enter the iPad’s Wi-Fi address in Settings, or choose USB."); return;
+        SetWindowTextW(status, L"Enter the iPad Wi-Fi IPv4 address above, or choose USB.");
+        SetFocus(GetDlgItem(window, QuickHost)); return;
     }
     if (worker.joinable()) worker.join();
     sessionConnection = preferences.connection; sessionUSB = preferences.usb;
-    if (audioRunning) { audioRestart = preferences.audio; stopAudio(true); }
+    if (audioRunning) { audioRestart = true; stopAudio(true); }
     ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
     { std::lock_guard lock(mutex); change.reset(); }
     disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
@@ -706,26 +706,23 @@ void App::apply() {
 }
 
 void App::applyAudio() {
-    bool enabled = SendMessageW(field(AudioField), BM_GETCHECK, 0, 0) == BST_CHECKED;
     bool muted = SendMessageW(field(MuteField), BM_GETCHECK, 0, 0) == BST_CHECKED;
     unsigned volume = static_cast<unsigned>(SendMessageW(field(VolumeField), TBM_GETPOS, 0, 0));
     LRESULT index = SendMessageW(field(AudioDeviceField), CB_GETCURSEL, 0, 0);
     std::wstring device;
     if (index > 0 && static_cast<size_t>(index) <= audioDevices.size()) device = audioDevices[static_cast<size_t>(index) - 1].id;
-    else if (enabled && index == CB_ERR) throw std::runtime_error("Choose an available audio playback device");
+    else if (index == CB_ERR) throw std::runtime_error("Choose an available audio playback device");
     bool deviceChanged = device != preferences.audioDevice;
-    preferences.audio = enabled; preferences.mute = muted; preferences.volume = volume; preferences.audioDevice = device;
+    preferences.mute = muted; preferences.volume = volume; preferences.audioDevice = device;
     save(preferences);
-    if (!enabled) {
-        audioRestart = false;
-        if (audioRunning) stopAudio();
-        else post(L"Audio off", AudioStatusMessage);
-    }
-    else if (audioRunning && (deviceChanged || audioStopRequested.load())) { audioRestart = true; stopAudio(); }
-    else if (audioRunning) {
+    if (audioRunning && (deviceChanged || audioStopRequested.load())) {
+        audioRestart = true; stopAudio();
+    } else if (audioRunning) {
         { std::lock_guard lock(audioMutex); audioChange = std::make_pair(volume, muted); }
         SetEvent(audioCommand.get());
-    } else startAudio();
+    } else {
+        audioRetries = 0; startAudio();
+    }
 }
 
 void App::listAudioDevices() {
@@ -736,7 +733,6 @@ void App::listAudioDevices() {
     if (preferences.audioDevice.empty()) selectChoice(field(AudioDeviceField), 0);
     else for (size_t i = 0; i < audioDevices.size(); ++i)
         if (audioDevices[i].id == preferences.audioDevice) selectChoice(field(AudioDeviceField), static_cast<LPARAM>(i + 1));
-    EnableWindow(field(AudioField), !audioDevices.empty());
     SetWindowTextW(field(AudioStatusField), audioDevices.empty() ? L"No active Windows playback device" : audioStatus.c_str());
 }
 
@@ -769,10 +765,9 @@ void App::layout() {
     // Connection is the primary action; less frequent controls live above it.
     struct Placement { int id, x, y, width, height; };
     const Placement actions[] = {
-        {SettingsButton, width - scale(448), top, scale(92), actionHeight},
-        {FullscreenButton, width - scale(348), top, scale(94), actionHeight},
-        {PerformanceButton, width - scale(246), top, scale(110), actionHeight},
-        {ControlButton, width - scale(128), top, scale(110), actionHeight},
+        {SettingsButton, width - scale(336), top, scale(92), actionHeight},
+        {FullscreenButton, width - scale(236), top, scale(94), actionHeight},
+        {PerformanceButton, width - scale(134), top, scale(116), actionHeight},
         {ReconnectButton, width - scale(252), row, scale(108), rowHeight},
         {ConnectButton, width - scale(136), row, scale(118), rowHeight}
     };
@@ -783,8 +778,7 @@ void App::layout() {
     }
     for (int id : {QuickTransport, QuickHost}) ShowWindow(GetDlgItem(window, id), fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), TRUE);
-    MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row,
-        (std::max)(scale(130), width - scale(414)), rowHeight, TRUE);
+    MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), rowHeight, TRUE);
     ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(status, edge, rect.bottom - scale(38),
         (std::max)(1, width - 2 * edge), scale(24), TRUE);
@@ -796,19 +790,46 @@ void App::layout() {
 void App::theme() {
     winrt::Windows::UI::ViewManagement::UISettings colors;
     auto foreground = colors.GetColorValue(winrt::Windows::UI::ViewManagement::UIColorType::Foreground);
-    dark = foreground.R + foreground.G + foreground.B > 384;
+    // Microsoft's documented weighted foreground-lightness check.
+    dark = 5 * foreground.G + 2 * foreground.R + foreground.B > 8 * 128;
     BOOL useDark = dark;
     check(DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set window appearance");
     if (settings) check(DwmSetWindowAttribute(settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set settings appearance");
-    // Cosmetic Windows 11 preference only: lack of support must not affect mirroring.
     DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
     DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
     if (settings) DwmSetWindowAttribute(settings, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
-    if (background) DeleteObject(background);
-    background = CreateSolidBrush(dark ? RGB(29, 30, 34) : RGB(247, 248, 250));
-    if (!background) throw std::runtime_error("Create native window theme failed");
+    HBRUSH page = CreateSolidBrush(dark ? RGB(29,30,34) : RGB(247,248,250));
+    HBRUSH field = CreateSolidBrush(dark ? RGB(44,46,52) : RGB(255,255,255));
+    if (!page || !field) {
+        if (page) DeleteObject(page);
+        if (field) DeleteObject(field);
+        throw std::runtime_error("Create application theme brushes failed");
+    }
+    DeleteObject(background); DeleteObject(inputBackground);
+    background = page; inputBackground = field;
+    // DarkMode_Explorer is an optional visual style; manually drawn input colors
+    // remain readable even when the system has no matching dark common-control style.
+    auto apply = [](HWND child, LPARAM darkMode) -> BOOL {
+        SetWindowTheme(child, darkMode ? L"DarkMode_Explorer" : nullptr, nullptr);
+        InvalidateRect(child, nullptr, TRUE);
+        return TRUE;
+    };
+    EnumChildWindows(window, apply, dark ? 1 : 0);
+    if (settings) EnumChildWindows(settings, apply, dark ? 1 : 0);
     InvalidateRect(window, nullptr, TRUE);
     if (settings) InvalidateRect(settings, nullptr, TRUE);
+}
+
+static HBRUSH controlColors(const App &app, UINT message, HDC dc) {
+    SetTextColor(dc, app.dark ? RGB(231,232,237) : RGB(38,41,48));
+    if (message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX) {
+        SetBkMode(dc, OPAQUE);
+        SetBkColor(dc, app.dark ? RGB(44,46,52) : RGB(255,255,255));
+        return app.inputBackground;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetBkColor(dc, app.dark ? RGB(29,30,34) : RGB(247,248,250));
+    return app.background;
 }
 
 static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *label, DWORD style, HFONT font) {
@@ -875,15 +896,14 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
         }
         if (message == WM_HSCROLL && reinterpret_cast<HWND>(l) == app->field(VolumeField)) { app->applyAudio(); return 0; }
         if (message == WM_COMMAND) {
-            if (LOWORD(w) == AudioField || LOWORD(w) == MuteField ||
+            if (LOWORD(w) == MuteField ||
                 (LOWORD(w) == AudioDeviceField && HIWORD(w) == CBN_SELCHANGE)) { app->applyAudio(); return 0; }
             if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) >= CodecField && LOWORD(w) <= FPSField) { app->fillModes(true); return 0; }
             if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
         }
-        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
-            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(231,232,237) : RGB(38,41,48));
-            SetBkColor(dc, app->dark ? RGB(29,30,34) : RGB(247,248,250)); return reinterpret_cast<LRESULT>(app->background);
-        }
+        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG ||
+            message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX || message == WM_CTLCOLORBTN)
+            return reinterpret_cast<LRESULT>(controlColors(*app, message, reinterpret_cast<HDC>(w)));
         if (message == WM_ERASEBKGND) { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
     } catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
     return DefWindowProcW(window, message, w, l);
@@ -907,15 +927,14 @@ void App::layoutSettings() {
     }
     ShowWindow(field(ApplyButton), audioPage ? SW_HIDE : SW_SHOW);
     MoveWindow(field(ApplyButton), scale(510), scale(469), scale(114), scale(32), TRUE);
-    for (int id : std::array<int, 7>{AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413})
+    for (int id : std::array<int, 6>{VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413})
         ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
-    MoveWindow(field(AudioField), scale(32), scale(122), scale(560), scale(30), TRUE);
-    MoveWindow(GetDlgItem(settings, 412), scale(32), scale(184), scale(128), scale(24), TRUE);
-    MoveWindow(field(VolumeField), scale(174), scale(176), scale(318), scale(36), TRUE);
-    MoveWindow(field(MuteField), scale(514), scale(176), scale(88), scale(30), TRUE);
-    MoveWindow(GetDlgItem(settings, 413), scale(32), scale(244), scale(140), scale(24), TRUE);
-    MoveWindow(field(AudioDeviceField), scale(174), scale(236), scale(440), scale(200), TRUE);
-    MoveWindow(field(AudioStatusField), scale(32), scale(313), scale(576), scale(52), TRUE);
+    MoveWindow(GetDlgItem(settings, 412), scale(32), scale(142), scale(128), scale(24), TRUE);
+    MoveWindow(field(VolumeField), scale(174), scale(134), scale(318), scale(36), TRUE);
+    MoveWindow(field(MuteField), scale(514), scale(134), scale(88), scale(30), TRUE);
+    MoveWindow(GetDlgItem(settings, 413), scale(32), scale(205), scale(140), scale(24), TRUE);
+    MoveWindow(field(AudioDeviceField), scale(174), scale(197), scale(440), scale(200), TRUE);
+    MoveWindow(field(AudioStatusField), scale(32), scale(281), scale(576), scale(52), TRUE);
 }
 
 void App::showSettings() {
@@ -930,7 +949,7 @@ void App::showSettings() {
         TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
         tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
         control(settings, 420, L"STATIC", L"Hardware video  ·  Choose a mode supported by the iPad and your GPU.", 0, settingsFont);
-        control(settings, 421, L"STATIC", L"System audio  ·  Enabled by default after pairing; playback stays independent of video.", 0, settingsFont);
+        control(settings, 421, L"STATIC", L"System audio starts automatically after pairing. Configure volume and output here.", 0, settingsFont);
         const wchar_t *labels[] = {L"Codec", L"Resolution", L"Frame rate", L"Bitrate", L"Orientation", L"Scaling"};
         for (int i = 5; i <= 10; ++i) {
             control(settings, 400 + i, L"STATIC", labels[i - 5], 0, settingsFont);
@@ -938,14 +957,12 @@ void App::showSettings() {
                 WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, settingsFont);
         }
         control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);
-        control(settings, AudioField, L"BUTTON", L"Play iPad system audio", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
         control(settings, 412, L"STATIC", L"Audio volume", 0, settingsFont);
         control(settings, VolumeField, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ, settingsFont);
         control(settings, MuteField, L"BUTTON", L"Mute", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
         control(settings, 413, L"STATIC", L"Playback device", 0, settingsFont);
         control(settings, AudioDeviceField, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, settingsFont);
         control(settings, AudioStatusField, L"STATIC", audioStatus.c_str(), SS_LEFT, settingsFont);
-        SendMessageW(field(AudioField), BM_SETCHECK, preferences.audio ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(field(MuteField), BM_SETCHECK, preferences.mute ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(field(VolumeField), TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         SendMessageW(field(VolumeField), TBM_SETPOS, TRUE, preferences.volume);
@@ -1002,15 +1019,11 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 if (app->streaming.load()) { app->requestResources = true; SetEvent(app->command.get()); }
                 else SetWindowTextW(app->status, L"Connect to view capture statistics.");
                 break;
-            case ControlButton:
-                if (SendMessageW(GetDlgItem(window, ControlButton), BM_GETCHECK, 0, 0) == BST_CHECKED) app->startControl();
-                else app->stopControl();
-                break;
             }
             return 0;
         case StreamStartedMessage:
-            EnableWindow(GetDlgItem(window, ControlButton), TRUE);
-            SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_CHECKED, 0);
+            app->controlSuppressed = false;
+            app->controlRetries = 0; app->audioRetries = 0;
             app->startControl(); app->startAudio(); return 0;
         case GeometryMessage:
             if (app->sourceGeometry != w) { app->releaseInput(); app->sourceGeometry = w; }
@@ -1021,8 +1034,9 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case InputFinishedMessage:
             app->input.reset();
-            if (app->controlRestart && app->streaming.load()) app->startControl();
-            else SendMessageW(GetDlgItem(window, ControlButton), BM_SETCHECK, BST_UNCHECKED, 0);
+            if (app->streaming.load() && !app->disconnect.load() && !app->controlSuppressed &&
+                (app->controlRestart || app->controlRetries++ == 0))
+                app->startControl();
             return 0;
         case AudioStatusMessage: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->audioStatus = *text;
@@ -1032,7 +1046,9 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case AudioFinishedMessage:
             if (app->audioWorker.joinable()) app->audioWorker.join();
             app->audioRunning = false;
-            if (app->audioRestart && app->preferences.audio && app->streaming.load()) app->startAudio();
+            if (app->streaming.load() && !app->disconnect.load() && (app->audioRestart ||
+                (!app->audioStopRequested.load() && app->audioRetries++ == 0)))
+                app->startAudio();
             return 0;
         case WM_SIZE: if (app->videoWindow) app->layout(); return 0;
         case WM_DPICHANGED: {
@@ -1044,11 +1060,14 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             DeleteObject(oldTitle);
             app->layout(); InvalidateRect(window, nullptr, TRUE); return 0;
         }
-        case WM_SETTINGCHANGE: app->theme(); return 0;
-        case WM_CTLCOLORSTATIC: {
-            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(231,232,237) : RGB(38,41,48));
-            SetBkColor(dc, app->dark ? RGB(29,30,34) : RGB(247,248,250)); return reinterpret_cast<LRESULT>(app->background);
-        }
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+        case ThemeChangedMessage: app->theme(); return 0;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLORBTN:
+            return reinterpret_cast<LRESULT>(controlColors(*app, message, reinterpret_cast<HDC>(w)));
         case WM_ERASEBKGND: { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
         case WM_PAINT: {
             PAINTSTRUCT paint;
@@ -1090,7 +1109,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case FinishedMessage:
             app->stopAudio(true);
-            app->stopControl(true); app->sourceGeometry = 0; EnableWindow(GetDlgItem(window, ControlButton), FALSE);
+            app->stopControl(true); app->sourceGeometry = 0;
             if (app->worker.joinable()) app->worker.join();
             app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
             InvalidateRect(app->videoWindow, nullptr, TRUE);
@@ -1190,17 +1209,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         addChoice(transport, L"USB", 0); addChoice(transport, L"Wi-Fi", 1);
         SendMessageW(transport, CB_SETCURSEL, app.preferences.usb ? 0 : 1, 0);
         HWND address = control(app.window, QuickHost, L"EDIT", app.preferences.connection.host.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, app.font);
-        SendMessageW(address, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad Wi-Fi IPv4 address (USB detects automatically)"));
-          control(app.window, ControlButton, L"BUTTON", L"Control", WS_TABSTOP | BS_AUTOCHECKBOX, app.font);
-          EnableWindow(GetDlgItem(app.window, ControlButton), FALSE);
+        SendMessageW(address, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad IPv4 address"));
         EnableWindow(address, !app.preferences.usb);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
         app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
         if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
         app.theme(); app.layout(); ShowWindow(app.window, show);
+        // Theme changes arrive asynchronously; marshal only a message to the GUI thread.
+        winrt::Windows::UI::ViewManagement::UISettings systemColors;
+        auto themeChanges = systemColors.ColorValuesChanged(winrt::auto_revoke,
+            [window = app.window](auto const &, auto const &) {
+                PostMessageW(window, ThemeChangedMessage, 0, 0);
+            });
         MSG message; BOOL result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.stopControl(true); continue; }
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.controlSuppressed = true; app.stopControl(true); app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
             if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;

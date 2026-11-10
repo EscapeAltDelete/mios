@@ -17,7 +17,7 @@ The new service uses direct Apple USBMux with TLS for USB. Wi-Fi video and audio
 
 USB requires Apple's official Windows device/mux service, available through [Apple Devices](https://support.apple.com/guide/devices-windows/welcome/windows). mios does not bundle, install or replace Apple USB drivers. Wi-Fi works independently of Apple USB software. The service listens on TCP49177; authenticated media sessions negotiate their UDP ports. Do not expose the service to the public Internet.
 
-Mouse control and audio default on for an authorized connection. Click to tap, hold for long press and drag to swipe. Wheel events map to touch drags. **Ctrl+Alt+Escape** immediately disables input. Disable Control whenever you do not want remote interaction. Input loss has a ten-second maximum touch lease. Audio failure is reported independently and must not stop video or input. Audio volume, mute and playback-device settings remain independent.
+Remote touch control and system audio start automatically on every authenticated connection; neither has an on/off checkbox or persisted disable flag. The application attempts one automatic restart if a connection unexpectedly ends, then reports a persistent failure rather than retrying without limit. Tap by clicking, long-press by holding, swipe by dragging, or use the wheel for a touch drag. **Ctrl+Alt+Escape** immediately disables remote input for the current session; reconnect to re-enable it. Input loss has a ten-second maximum touch lease. Audio failures are reported independently and do not stop video or remote control. Audio volume, mute and Windows playback-device preferences remain available.
 
 ## Portable dependencies and licences
 
