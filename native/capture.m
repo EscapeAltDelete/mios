@@ -355,7 +355,6 @@ int captureSession(MIOSCaptureSettings *settings) {
         specification[(__bridge NSString *)*lowLatencyKey] = @YES;
     }
     NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(receiver->sourceFormat),
-        (__bridge NSString *)kCVPixelBufferWidthKey:@(display->width), (__bridge NSString *)kCVPixelBufferHeightKey:@(display->height),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)receiver->outputHeight,
         receiver->codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, encoded, (__bridge void *)receiver, &receiver->session);

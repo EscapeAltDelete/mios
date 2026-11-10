@@ -74,7 +74,6 @@ int exportCapabilities(void) {
             specification[(__bridge NSString *)*key] = @YES;
         }
         NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(sourceFormat),
-            (__bridge NSString *)kCVPixelBufferWidthKey:@(display->width), (__bridge NSString *)kCVPixelBufferHeightKey:@(display->height),
             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
         unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
         if (visibleWidth < 2) continue;
