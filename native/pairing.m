@@ -121,7 +121,8 @@
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
         BOOL connected = NO;
         char received[40] = {0};
-        if (fd >= 0) {
+        int noSignal = 1;
+        if (fd >= 0 && setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, sizeof(noSignal)) == 0) {
             struct sockaddr_un address = {0};
             address.sun_family = AF_UNIX;
             const char *source = path.fileSystemRepresentation;
