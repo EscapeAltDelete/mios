@@ -110,7 +110,7 @@ static void save(const Preferences &prefs) {
     put(L"audio_volume", std::to_wstring(prefs.volume)); put(L"audio_device", prefs.audioDevice);
 }
 
-// Retain a bounded set of previously connected Wi-Fi iPads in local settings.
+// Retain a bounded set of previously connected Wi-Fi devices in local settings.
 static std::vector<std::wstring> savedHosts() {
     std::vector<std::wstring> hosts;
     for (unsigned index = 0; index < 8; ++index) {
@@ -135,7 +135,7 @@ static void rememberHost(const std::wstring &host) {
         std::wstring key = L"device_" + std::to_wstring(index);
         const wchar_t *value = index < hosts.size() ? hosts[index].c_str() : nullptr;
         if (!WritePrivateProfileStringW(L"mios", key.c_str(), value, path.c_str()))
-            throw std::runtime_error("Remember connected iPad failed");
+            throw std::runtime_error("Remember connected device failed");
     }
 }
 
@@ -331,7 +331,7 @@ void App::stream(Preferences prefs) {
                 if (!item.GetNamedBoolean(L"available")) continue;
                 Mode mode{number(item, L"codec", UINT32_MAX), number(item, L"width", UINT16_MAX - 1), number(item, L"height", UINT16_MAX - 1),
                     number(item, L"fps", maximumFPS), number(item, L"bitrate", UINT32_MAX)};
-                if ((mode.codec != MIOS_CODEC_H264 && mode.codec != MIOS_CODEC_HEVC) || mode.width > nativeWidth || mode.height > nativeHeight ||
+                if (!MIOSModeIsValid(mode.wire()) || mode.width < 2 || mode.width > nativeWidth || mode.height > nativeHeight ||
                     number(item, L"coded_width", UINT16_MAX - 1) != MIOSCodedDimension(mode.width) ||
                     number(item, L"coded_height", UINT16_MAX - 1) != MIOSCodedDimension(mode.height))
                     throw std::runtime_error("Device reported an invalid encoded geometry or codec");
@@ -1023,7 +1023,7 @@ void App::showSettings() {
         TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Video");
         TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
         tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
-        control(settings, 420, L"STATIC", L"Hardware video  ·  Choose a mode supported by the iPad and your GPU.", 0, settingsFont);
+        control(settings, 420, L"STATIC", L"Hardware video  ·  Choose a mode supported by the device and your GPU.", 0, settingsFont);
         control(settings, 421, L"STATIC", L"System audio starts automatically after pairing. Configure volume and output here.", 0, settingsFont);
         const wchar_t *labels[] = {L"Codec", L"Resolution", L"Frame rate", L"Bitrate", L"Orientation", L"Scaling"};
         for (int i = 5; i <= 10; ++i) {

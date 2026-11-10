@@ -1,6 +1,6 @@
 # mios
 
-Native hardware video, optional system audio and touch control from a jailbroken iPad to Windows. One portable Windows executable; one RootHide iPad package.
+Native hardware video, optional system audio and touch control from compatible jailbroken iOS devices to Windows. One portable Windows executable; one RootHide package.
 
 ## v0.5 development
 
@@ -16,7 +16,7 @@ The new service uses direct Apple USBMux with TLS for USB. Wi-Fi video and audio
 
 1. Install the matching `mios-roothide.deb` through Sileo on the supported RootHide bootstrap. The package installs and starts the native service when the jailbreak is active. Install updates through the package manager too.
 2. Launch `mios.exe` on Windows11 with a compatible D3D11 hardware decoder. Application libraries are embedded and prepared automatically; no installer or manual DLL extraction is required.
-3. Choose USB, or choose Wi-Fi and enter the iPad's IPv4 address. Click **Connect**.
+3. Choose USB, or choose Wi-Fi and enter the device's IPv4 address. Click **Connect**.
 4. On first pairing, keep the Windows code window open, then open **mios Pairing** on the iPad and tap **Check for pairing request**. Compare every character of both codes and approve on both devices only if they match. Subsequent connections use the saved peer identity automatically.
 
 USB requires Apple's official Windows device/mux service, available through [Apple Devices](https://support.apple.com/guide/devices-windows/welcome/windows). mios does not bundle, install or replace Apple USB drivers. Wi-Fi works independently of Apple USB software. The service listens on TCP49177; authenticated media sessions negotiate their UDP ports. Do not expose the service to the public Internet.

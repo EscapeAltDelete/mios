@@ -130,13 +130,13 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
         require(WSAEventSelect(socket, ready.get(), FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE) == 0, "Watch native connection failed");
         sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_port = htons(MIOS_SERVICE_PORT);
         if (!usb) {
-            require(InetPtonW(AF_INET, connection.host.c_str(), &endpoint.sin_addr) == 1, "Enter the iPad's Wi-Fi IPv4 address");
+            require(InetPtonW(AF_INET, connection.host.c_str(), &endpoint.sin_addr) == 1, "Enter the device's Wi-Fi IPv4 address");
             int result = connect(socket, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint);
             if (result) {
-                require(WSAGetLastError() == WSAEWOULDBLOCK, "Connect to native iPad service failed");
+                require(WSAGetLastError() == WSAEWOULDBLOCK, "Connect to native iOS service failed");
                 waitReady(false, GetTickCount64() + 5000);
                 int error = 0, size = sizeof error;
-                require(getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&error), &size) == 0 && !error, "Native service is unavailable. Install mios-roothide.deb and check the iPad address and active jailbreak.");
+                require(getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&error), &size) == 0 && !error, "Native service is unavailable. Install mios-roothide.deb and check the device address and active jailbreak.");
             }
         }
         int yes = 1; setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&yes), sizeof yes);
@@ -164,17 +164,17 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             require(pairingWindow != nullptr && requested == MIOS_VIDEO, "Pair this device from the video connection first");
             uint32_t pair[] = {MIOS_SERVICE_MAGIC, MIOS_PAIR, 0}; rawWrite(pair, sizeof pair);
             char code[40]; require(miosPairCode(session, code), "Create pairing verification code failed");
-            std::wstring message = L"Compare this code with the approval shown on your iPad:\n\n";
+            std::wstring message = L"Compare this code with the approval shown on your device:\n\n";
             for (char c : std::string(code)) message += static_cast<wchar_t>(c);
-            message += L"\n\nOnly choose Yes if every character matches, then approve on the iPad. Reject unknown or mismatched requests.";
+            message += L"\n\nOnly choose Yes if every character matches, then approve on the device. Reject unknown or mismatched requests.";
             bool accepted = MessageBoxW(pairingWindow, message.c_str(), L"Verify mios pairing", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
             unsigned char confirmation = accepted ? 1 : 0; rawWrite(&confirmation, 1);
             require(accepted, "Pairing cancelled"); responseTimeout = 50000;
             rawRead(&confirmation, 1);
-            if (confirmation == 2) throw std::runtime_error("The installed iPad environment cannot display a secure pairing approval");
-            if (confirmation == 3) throw std::runtime_error("Another pairing request is already awaiting approval on the iPad");
+            if (confirmation == 2) throw std::runtime_error("The installed iOS environment cannot display a secure pairing approval");
+            if (confirmation == 3) throw std::runtime_error("Another pairing request is already awaiting approval on the device");
             if (confirmation == 4) throw std::runtime_error("The iPad could not prepare or save secure pairing credentials");
-            require(confirmation == 1, "Pairing was not approved on the iPad");
+            require(confirmation == 1, "Pairing was not approved on the device");
             saveProtected(record.c_str(), fingerprint, sizeof fingerprint);
             cleanup(); OPENSSL_cleanse(credentials.data(), credentials.size());
             Transport connected(connection, usb, requested, cancellation, status, nullptr);

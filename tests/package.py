@@ -54,6 +54,7 @@ with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--fsys-tarfile', str(packa
     assert app_info['CFBundlePackageType'] == 'APPL'
     assert app_info['CFBundleShortVersionString'] == (root / 'VERSION').read_text().strip()
     assert app_info['MinimumOSVersion'] == '17.0'
+    assert app_info['UIDeviceFamily'] == [1, 2]
     assert app_info['LSRequiresIPhoneOS'] is True
 
 with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--ctrl-tarfile', str(package)))) as archive:
