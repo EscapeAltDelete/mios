@@ -9,7 +9,6 @@ on:
       - 'package/**'
       - 'tests/**'
       - '.github/dependencies.py'
-      - '.github/development.py'
       - '.github/package.py'
       - '.github/workflows/build.yml'
       - 'VERSION'
@@ -324,54 +323,82 @@ jobs:
         shell: pwsh
         run: |
           $buildPath = Join-Path $env:USERPROFILE 'Downloads/mios/build'
-          Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.txt -Destination $buildPath
-          Copy-Item licenses -Destination $buildPath -Recurse
-          Copy-Item (Join-Path $env:USERPROFILE 'Downloads/mios/ffmpeg/ffmpeg-9.0.2.tar.xz') -Destination $buildPath
-          Copy-Item native-runtime/mios-ipad.zip, native-runtime/mios-roothide.deb -Destination $buildPath
-          Compress-Archive -Path (Join-Path $buildPath 'LICENSE'), (Join-Path $buildPath 'THIRD-PARTY-NOTICES.txt'), (Join-Path $buildPath 'licenses'), windows/ffmpeg.ps1, windows/ffmpeg.sh -DestinationPath (Join-Path $buildPath 'mios-licenses.zip') -CompressionLevel Fastest
+          # The portable executable already embeds all necessary decoder DLLs and notices.
+          # CI handoff keeps provenance, while the published downloads are exactly two files.
+          Copy-Item native-runtime/mios-roothide.deb -Destination $buildPath
           $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-FileHash native-runtime/mios-capture -Algorithm SHA256).Hash.ToLowerInvariant(); exe_sha256 = (Get-FileHash (Join-Path $buildPath 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); deb_sha256 = (Get-FileHash (Join-Path $buildPath 'mios-roothide.deb') -Algorithm SHA256).Hash.ToLowerInvariant(); openssl = '3.5.9'; libsrtp = '2.8.1' }
           $provenance | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $buildPath 'build-provenance.json')
-          $names = @('mios.exe', 'mios-roothide.deb', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz', 'build-provenance.json')
+          $names = @('mios.exe', 'mios-roothide.deb', 'build-provenance.json')
           $names | ForEach-Object { (Get-FileHash (Join-Path $buildPath $_) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_ } | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')
+      # Temporary internal ZIP: necessary for cross-job handoff only; deleted
+      # once the two non-archived end-user artifacts have been uploaded.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: windows-app
+          name: ci-windows-binaries
           path: |
-            ~/Downloads/mios/build/avcodec-63.dll
-            ~/Downloads/mios/build/avutil-61.dll
-            ~/Downloads/mios/build/ffmpeg-9.0.2.tar.xz
             ~/Downloads/mios/build/mios.exe
             ~/Downloads/mios/build/mios-roothide.deb
-            ~/Downloads/mios/build/mios-decoder-test.exe
-            ~/Downloads/mios/build/mios-transport-test.exe
-            ~/Downloads/mios/build/mios-audio-test.exe
-            ~/Downloads/mios/build/mios-trace-test.exe
-            ~/Downloads/mios/build/mios-licenses.zip
             ~/Downloads/mios/build/build-provenance.json
             ~/Downloads/mios/build/SHA256SUMS.txt
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
 
-
-  development-downloads:
-    name: Publish direct development downloads
+  downloads:
+    name: Publish direct EXE and DEB downloads
     if: ${{ !inputs.native_only }}
     needs: [native, package, windows]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
     permissions:
       contents: read
-      actions: read
+      actions: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: windows-app
-          path: build-assets
-      - name: Publish two direct binaries as immutable development prerelease
+          name: ci-windows-binaries
+          path: deliver
+      - name: Verify the two binaries match this complete source build
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path('deliver')
+          meta = json.loads((root / 'build-provenance.json').read_text(encoding='utf-8-sig'))
+          assert meta['repository'] == os.environ['GITHUB_REPOSITORY']
+          assert meta['commit'] == os.environ['GITHUB_SHA']
+          assert str(meta['run_id']) == os.environ['GITHUB_RUN_ID']
+          expected = {}
+          for line in (root / 'SHA256SUMS.txt').read_text().splitlines():
+              digest, name = line.split('  ', 1)
+              expected[name] = digest
+          assert set(expected) == {'mios.exe', 'mios-roothide.deb', 'build-provenance.json'}
+          for name in ('mios.exe', 'mios-roothide.deb'):
+              checksum = hashlib.sha256((root / name).read_bytes()).hexdigest()
+              assert checksum == expected[name]
+              assert checksum == meta['exe_sha256' if name == 'mios.exe' else 'deb_sha256']
+          print('Verified matching portable EXE and RootHide DEB')
+          PY
+      - name: Upload mios.exe directly, without a ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: deliver/mios.exe
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload mios-roothide.deb directly, without a ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: deliver/mios-roothide.deb
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+      - name: Remove internal CI ZIP handoff artifacts
         env:
-          MIOS_RELEASE_TOKEN: ${{ secrets.MIOS_RELEASE_TOKEN }}
-        run: python3 .github/development.py
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "ipad-runtime" or .name == "ci-windows-binaries") | .id' |
+          while read -r id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done

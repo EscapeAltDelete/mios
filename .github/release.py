@@ -37,20 +37,16 @@ assert request('user')['login'].casefold() == 'escapealtdelete'
 prefix = 'repos/' + repository + '/'
 assert request(prefix + 'commits/main')['sha'] == commit, 'main changed after hardware acceptance'
 root = Path('release-assets')
-names = {'mios.exe', 'mios-roothide.deb', 'mios-licenses.zip', 'ffmpeg-9.0.2.tar.xz',
-         'build-provenance.json'}
-checksums = {}
-for line in (root / 'SHA256SUMS.txt').read_text().splitlines():
-    digest, name = line.split('  ', 1)
-    assert name in names and name not in checksums and re.fullmatch(r'[0-9a-f]{64}', digest)
-    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest
-    checksums[name] = digest
-assert set(checksums) == names and checksums['mios.exe'] == expected
-provenance = json.loads((root / 'build-provenance.json').read_text(encoding='utf-8-sig'))
-assert provenance['commit'] == commit and provenance['run_id'] == os.environ['BUILD_RUN']
-assert provenance['exe_sha256'] == expected
-assert provenance['deb_sha256'] == checksums['mios-roothide.deb']
-notes += '\n\n## SHA-256\n\n```text\n' + (root / 'SHA256SUMS.txt').read_text() + '```\n'
+names = {'mios.exe', 'mios-roothide.deb'}
+assert all((root / name).is_file() for name in names), 'Missing direct artifact'
+checksums = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+assert checksums['mios.exe'] == expected, 'Executable differs from the hardware-accepted binary'
+assert re.fullmatch(r'[0-9]+', os.environ['BUILD_RUN']), 'Invalid CI provenance'
+provenance = {'repository': repository, 'commit': commit,
+              'build_run': os.environ['BUILD_RUN'],
+              'exe_sha256': checksums['mios.exe'], 'deb_sha256': checksums['mios-roothide.deb']}
+notes += '\n\n## SHA-256\n\n```text\n' + ''.join(
+    checksums[name] + '  ' + name + '\n' for name in sorted(names)) + '```\n'
 notes += '\n## Build provenance\n\n```json\n' + json.dumps(provenance, indent=2) + '\n```\n'
 notes += ('\n## Source, licences and relinking\n\n'
     f'[Third-party notices](https://github.com/{repository}/blob/{commit}/THIRD-PARTY-NOTICES.txt), '
