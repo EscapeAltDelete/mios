@@ -89,17 +89,42 @@ int serveInput(void) {
     };
     int result = ready(touch);
     if (result) { fprintf(stderr, "Publish native digitizer: %d\n", result); CFRelease(touch); return 1; }
+    // Standard USB HID six-key keyboard. The keyboard is optional so a missing
+    // iOS HID service cannot disable otherwise working remote touch.
+    const uint8_t keyboardDescriptor[] = {
+        0x05,0x01,0x09,0x06,0xa1,0x01,0x05,0x07,0x19,0xe0,0x29,0xe7,
+        0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,
+        0x75,0x08,0x95,0x01,0x81,0x03,
+        0x05,0x07,0x19,0x00,0x2a,0xff,0x00,0x15,0x00,0x26,0xff,0x00,
+        0x75,0x08,0x95,0x06,0x81,0x00,0xc0
+    };
+    NSDictionary *keyboardProperties = @{
+        @"ReportDescriptor":[NSData dataWithBytes:keyboardDescriptor length:sizeof keyboardDescriptor],
+        @"Product":@"mios remote keyboard", @"Transport":@"Virtual",
+        @"Built-In":@YES, @"PrimaryUsagePage":@1, @"PrimaryUsage":@6
+    };
+    CFTypeRef keyboard = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)keyboardProperties);
+    if (keyboard) {
+        int status = ready(keyboard);
+        if (status) {
+            fprintf(stderr, "Publish native keyboard: %d\n", status);
+            CFRelease(keyboard); keyboard = NULL;
+        }
+    } else fprintf(stderr, "Create native keyboard unavailable\n");
     int events = kqueue();
     struct kevent inputEvent;
     EV_SET(&inputEvent, STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
     if (events < 0 || kevent(events, &inputEvent, 1, NULL, 0, NULL) < 0) {
         int failure = errno;
         if (events >= 0) close(events);
+        if (keyboard) CFRelease(keyboard);
         CFRelease(touch); fprintf(stderr, "Register native input readiness: %d\n", failure); return 1;
     }
     uint8_t contacts[13] = {0};
     contacts[0] = contacts[6] = 4; contacts[1] = 1; contacts[7] = 2;
-    MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, MIOS_INPUT_VERSION, xMax + 1, yMax + 1, 2, 1};
+    uint8_t keys[8] = {};
+    MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, MIOS_INPUT_VERSION, xMax + 1, yMax + 1, 2,
+        MIOS_INPUT_CAP_TOUCH | (keyboard ? MIOS_INPUT_CAP_KEYBOARD : 0)};
     result = writeAll(&format, sizeof format);
     uint64_t sequence = 0, deadline = inputTimeNS() + MIOS_INPUT_TIMEOUT_NS;
     while (!result) {
@@ -119,11 +144,39 @@ int serveInput(void) {
             }
             contacts[12] = (input.active & 1) + ((input.active >> 1) & 1);
             result = report(touch, contacts, sizeof contacts);
+        } else if (input.type == MIOS_INPUT_KEY) {
+            if (!keyboard || input.active || input.x0 || input.y0 || input.x1 || input.y1 ||
+                input.down > 1 || !((input.key >= 4 && input.key <= 0xa4) ||
+                (input.key >= 0xe0 && input.key <= 0xe7))) { result = EPROTO; break; }
+            bool changed = false;
+            if (input.key >= 0xe0) {
+                uint8_t mask = (uint8_t)(1u << (input.key - 0xe0));
+                uint8_t next = input.down ? (keys[0] | mask) : (keys[0] & ~mask);
+                changed = keys[0] != next; keys[0] = next;
+            } else {
+                int existing = -1, empty = -1;
+                for (int i = 2; i < 8; ++i) {
+                    if (keys[i] == input.key) existing = i;
+                    if (!keys[i] && empty < 0) empty = i;
+                }
+                if (input.down && existing < 0) {
+                    if (empty < 0) { result = ENOSPC; break; }
+                    keys[empty] = (uint8_t)input.key; changed = true;
+                } else if (!input.down && existing >= 0) {
+                    keys[existing] = 0; changed = true;
+                }
+            }
+            if (changed) result = report(keyboard, keys, sizeof keys);
         } else if (input.type == MIOS_INPUT_RELEASE || input.type == MIOS_INPUT_KEEPALIVE) {
             if (input.active || input.x0 || input.y0 || input.x1 || input.y1 || input.key || input.down) { result = EPROTO; break; }
             if (input.type == MIOS_INPUT_RELEASE) {
                 contacts[0] = contacts[6] = 4; contacts[12] = 0;
                 result = report(touch, contacts, sizeof contacts);
+                if (keyboard) {
+                    memset(keys, 0, sizeof keys);
+                    int released = report(keyboard, keys, sizeof keys);
+                    if (!result) result = released;
+                }
             }
         } else { result = EPROTO; break; }
         if (!result) deadline = inputTimeNS() + MIOS_INPUT_TIMEOUT_NS;
@@ -133,6 +186,13 @@ int serveInput(void) {
     int released = report(touch, contacts, sizeof contacts);
     if (released && result) fprintf(stderr, "Release native contacts: %d\n", released);
     if (!result) result = released;
+    if (keyboard) {
+        memset(keys, 0, sizeof keys);
+        int releasedKeys = report(keyboard, keys, sizeof keys);
+        if (releasedKeys && result) fprintf(stderr, "Release native keys: %d\n", releasedKeys);
+        if (!result) result = releasedKeys;
+        CFRelease(keyboard);
+    }
     CFRelease(touch);
     if (result) fprintf(stderr, "Native remote input: %d\n", result);
     return result ? 1 : 0;

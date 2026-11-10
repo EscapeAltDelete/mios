@@ -13,7 +13,7 @@ class RemoteInput {
     std::mutex mutex;
     Handle cancel, changed;
     std::thread worker;
-    std::atomic<bool> stopping{false}, connected{false}, aborted{false};
+    std::atomic<bool> stopping{false}, connected{false}, aborted{false}, keyboardReady{false};
     HWND window;
     bool measure, haveTouch = false;
     MIOSWireInput lastTouch{};
@@ -24,6 +24,7 @@ public:
     RemoteInput(HWND, Connection, bool usb);
     ~RemoteInput();
     bool active() const { return connected.load(); }
+    bool keyboard() const { return connected.load() && keyboardReady.load(); }
     bool send(MIOSWireInput, bool movement = false);
     void stop(bool abort = false);
 };

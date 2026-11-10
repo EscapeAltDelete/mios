@@ -10,6 +10,4 @@ Download **mios.exe** and **mios-roothide.deb** from the [latest preview](https:
 
 USB requires Apple's official Windows device software. Wi-Fi works independently. No SSH setup is required. Video, audio and display options are available in Settings; Ctrl+Alt+Esc immediately disables remote control until reconnection.
 
-**v0.5.0 is a development preview.** Update both components together. Matching-runtime iPhone streaming, native edge padding and full device acceptance remain unverified. Keyboard forwarding is disabled and precise audio/video synchronization is unfinished. Future iOS compatibility is not guaranteed.
-
 Third-party licences, exact dependency-source links and compatible decoder-library replacement instructions are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and embedded in the downloads.

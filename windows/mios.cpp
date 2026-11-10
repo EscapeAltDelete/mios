@@ -954,6 +954,49 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
     return DefWindowProcW(window, message, w, l);
 }
 
+
+static uint16_t keyUsage(LPARAM parameter) {
+    unsigned scan = (static_cast<uint32_t>(parameter) >> 16) & 0xff;
+    if (static_cast<uint32_t>(parameter) & (1u << 24)) {
+        switch (scan) {
+        case 0x1c: return 0x58; // Keypad Enter
+        case 0x1d: return 0xe4; // Right Control
+        case 0x35: return 0x54; // Keypad /
+        case 0x37: return 0x46; // Print Screen
+        case 0x38: return 0xe6; // Right Alt (AltGr)
+        case 0x47: return 0x4a; // Home
+        case 0x48: return 0x52; // Up
+        case 0x49: return 0x4b; // Page Up
+        case 0x4b: return 0x50; // Left
+        case 0x4d: return 0x4f; // Right
+        case 0x4f: return 0x4d; // End
+        case 0x50: return 0x51; // Down
+        case 0x51: return 0x4e; // Page Down
+        case 0x52: return 0x49; // Insert
+        case 0x53: return 0x4c; // Delete
+        case 0x5b: return 0xe3; // Left GUI / Command
+        case 0x5c: return 0xe7; // Right GUI / Command
+        case 0x5d: return 0x65; // Application
+        default: return 0;
+        }
+    }
+    // Windows set-1 scancodes, not virtual keys: host and device layouts stay independent.
+    static constexpr uint8_t scanToHID[] = {
+        0,0x29,0x1e,0x1f,0x20,0x21,0x22,0x23,
+        0x24,0x25,0x26,0x27,0x2d,0x2e,0x2a,0x2b,
+        0x14,0x1a,0x08,0x15,0x17,0x1c,0x18,0x0c,
+        0x12,0x13,0x2f,0x30,0x28,0xe0,0x04,0x16,
+        0x07,0x09,0x0a,0x0b,0x0d,0x0e,0x0f,0x33,
+        0x34,0x35,0xe1,0x31,0x1d,0x1b,0x06,0x19,
+        0x05,0x11,0x10,0x36,0x37,0x38,0xe5,0x55,
+        0xe2,0x2c,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,
+        0x3f,0x40,0x41,0x42,0x43,0x53,0x47,0x5f,
+        0x60,0x61,0x56,0x5c,0x5d,0x5e,0x57,0x59,
+        0x5a,0x5b,0x62,0x63,0,0,0x64,0x44,0x45
+    };
+    return scan < std::size(scanToHID) ? scanToHID[scan] : 0;
+}
+
 static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
@@ -1328,6 +1371,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.controlSuppressed = true; app.stopControl(true); app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
+            if (GetFocus() == app.videoWindow && app.input && app.input->keyboard() &&
+                (message.message == WM_KEYDOWN || message.message == WM_KEYUP ||
+                 message.message == WM_SYSKEYDOWN || message.message == WM_SYSKEYUP)) {
+                uint16_t usage = keyUsage(message.lParam);
+                if (usage) {
+                    bool down = message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN;
+                    // iOS owns key repetition; suppress Windows autorepeat reports.
+                    if (!down || !(static_cast<uint32_t>(message.lParam) & (1u << 30))) {
+                        MIOSWireInput key{}; key.type = MIOS_INPUT_KEY; key.key = usage; key.down = down;
+                        try { app.input->send(key); }
+                        catch (const std::exception &error) {
+                            app.stopControl(true);
+                            app.controlStatus = L"Control failed: " + widen(error.what());
+                            app.updateStatus();
+                        }
+                    }
+                    continue;
+                }
+            }
             if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;
             if (IsDialogMessageW(app.window, &message)) continue;
             TranslateMessage(&message); DispatchMessageW(&message);
