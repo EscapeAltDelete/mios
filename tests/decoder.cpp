@@ -257,8 +257,8 @@ int wmain(int argc, wchar_t **argv) {
                 MIOSCodedDimension(1125) != 1126 || MIOSCodedDimension(2436) != 2436 || MIOSScaledWidth(8000, 4000, 2000) != 4000)
                 throw std::runtime_error("Native aspect ratio or minimal chroma padding is incorrect");
             auto phone = displayRect(1125, 2436, 1000, 1000, 0, false);
-            uint16_t u = 0, v = 0;
-            if (!displayPoint(phone, 0, phone.right - 1, phone.bottom - 1, u, v, false) || u != 65535 || v != 65535)
+            uint16_t phoneU = 0, phoneV = 0;
+            if (!displayPoint(phone, 0, phone.right - 1, phone.bottom - 1, phoneU, phoneV, false) || phoneU != 65535 || phoneV != 65535)
                 throw std::runtime_error("Tall-device touch mapping lost a visible edge");
             std::puts("Device-independent geometry, protocol range and edge mapping contracts passed (not hardware acceptance)");
               const uint16_t corners[4][4] = {{0,0,65535,65535},{0,65535,65535,0},{65535,65535,0,0},{65535,0,0,65535}};
