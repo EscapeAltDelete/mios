@@ -23,7 +23,10 @@ function Finish-Mios([Diagnostics.Process]$Process, [bool]$Success = $true) {
         throw "Unexpected portable runtime exit: $($Process.ExitCode)"
     }
 }
-function Invoke-Mios([string]$Arguments, [bool]$Success = $true) { Finish-Mios (Start-Mios $Arguments) $Success }
+function Invoke-Mios([string]$Arguments, [bool]$Success = $true) {
+    Write-Output "Portable runtime invoking: $Arguments"
+    Finish-Mios (Start-Mios $Arguments) $Success
+}
 function Version-Path {
     $versions = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'runtime-*')
     if ($versions.Count -ne 1) { throw 'Expected one inactive decoder cache version' }
