@@ -922,7 +922,8 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
     if (app) try {
         if (message == WM_RBUTTONDOWN && app->input && app->input->active()) {
             if (!app->input->home()) { app->post(L"Home button unavailable in the installed device component", InputStatusMessage); return 0; }
-            SetFocus(window); app->releaseInput();
+            SetFocus(window);
+            if (app->touching) app->releaseInput();
             MIOSWireInput button{}; button.type = MIOS_INPUT_HOME; button.down = 1;
             if (app->input->send(button)) { app->homePressed = true; SetCapture(window); }
             return 0;
@@ -1184,7 +1185,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             app->controlStatus = *text; app->updateStatus(); return 0;
         }
         case InputFinishedMessage:
-            app->input.reset();
+            app->releaseInput(); app->input.reset();
             if (app->streaming.load() && !app->disconnect.load() && !app->controlSuppressed &&
                 (app->controlRestart || app->controlRetries++ == 0))
                 app->startControl();
