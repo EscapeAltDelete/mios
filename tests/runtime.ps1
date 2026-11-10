@@ -91,6 +91,7 @@ try {
             Invoke-Mios "--install-decoder `"$custom`" $util $codec"
             Invoke-Mios '--runtime-check'
             if (-not (Test-Path -LiteralPath $oldVersion)) { throw 'A running GUI lost its leased decoder cache' }
+            Write-Output 'Closing GUI after decoder replacement while its original cache remains leased'
             if (-not $gui.CloseMainWindow()) { throw 'Close portable GUI failed' }
             Finish-Mios $gui; $gui = $null
             Invoke-Mios '--runtime-check'

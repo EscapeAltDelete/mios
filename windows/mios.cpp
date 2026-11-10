@@ -1294,6 +1294,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             TranslateMessage(&message); DispatchMessageW(&message);
         }
         if (app.worker.joinable()) { SetEvent(app.cancel.get()); app.worker.join(); }
+        themeChanges.revoke();
+        systemColors = nullptr;
         if (recording) recording->stop();
         TraceLoggingUnregister(trace);
         WSACleanup(); winrt::uninit_apartment();
