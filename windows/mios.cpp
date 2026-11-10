@@ -304,7 +304,8 @@ void App::stream(Preferences prefs) {
                 auto message = std::make_unique<std::wstring>(details);
                 if (PostMessageW(window, PerformanceMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
             }
-            if (!text.empty() && text.rfind("MIOS_", 0) != 0) lastError = text;
+            if (!text.empty() && text.rfind("MIOS_", 0) != 0 &&
+                (text.rfind("Encoder run failed:", 0) != 0 || lastError.empty())) lastError = text;
         };
         post(L"Connecting to native mios service…");
         Transport stream(prefs.connection, prefs.usb, MIOS_VIDEO, cancel.get(), errorLine, window);

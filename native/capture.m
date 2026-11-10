@@ -139,10 +139,13 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         CMTime pts = sample ? CMSampleBufferGetPresentationTimeStamp(sample) : kCMTimeInvalid;
         IOSurfaceRef surface = image ? CVPixelBufferGetIOSurface(image) : NULL;
         if (!surface || !CMSampleBufferDataIsReady(sample) || !CMTIME_IS_NUMERIC(pts) || pts.epoch ||
-            CVPixelBufferGetWidth(image) != display->width || CVPixelBufferGetHeight(image) != display->height ||
+            CVPixelBufferGetWidth(image) < 2 || CVPixelBufferGetHeight(image) < 2 ||
             CVPixelBufferGetPixelFormatType(image) != sourceFormat || IOSurfaceGetPixelFormat(surface) != sourceFormat) {
             error = kCMSampleBufferError_InvalidMediaFormat;
-            fprintf(stderr, "Unexpected encoder source: cv=0x%08x surface=0x%08x\n", image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0);
+            fprintf(stderr, "Unexpected encoder source: %zux%zu cv=0x%08x surface=0x%08x ready=%d pts_flags=%u epoch=%lld\n",
+                image ? CVPixelBufferGetWidth(image) : 0, image ? CVPixelBufferGetHeight(image) : 0,
+                image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0,
+                sample ? CMSampleBufferDataIsReady(sample) : 0, pts.flags, (long long)pts.epoch);
             [condition signal]; [condition unlock]; return;
         }
         if (inFlight == 2 || submitting) {
