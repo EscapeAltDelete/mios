@@ -11,6 +11,9 @@ on:
       exe_sha256:
         description: SHA-256 of the hardware-tested executable
         required: true
+      tidy_release_notes:
+        description: Existing release whose duplicate heading and generated appendices should be removed
+        required: false
       expected_pending_tag:
         description: Exact annotated tag object allowed to move only when no release exists
         required: false
@@ -64,4 +67,5 @@ jobs:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           EXE_SHA256: ${{ inputs.exe_sha256 }}
           EXPECTED_PENDING_TAG: ${{ inputs.expected_pending_tag }}
+          TIDY_RELEASE_NOTES: ${{ inputs.tidy_release_notes }}
         run: python3 .github/release.py

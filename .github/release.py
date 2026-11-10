@@ -42,21 +42,19 @@ assert all((root / name).is_file() for name in names), 'Missing direct artifact'
 checksums = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
 assert checksums['mios.exe'] == expected, 'Executable differs from the hardware-accepted binary'
 assert re.fullmatch(r'[0-9]+', os.environ['BUILD_RUN']), 'Invalid CI provenance'
-provenance = {'repository': repository, 'commit': commit,
-              'build_run': os.environ['BUILD_RUN'],
-              'exe_sha256': checksums['mios.exe'], 'deb_sha256': checksums['mios-roothide.deb']}
-notes += '\n\n## SHA-256\n\n```text\n' + ''.join(
-    checksums[name] + '  ' + name + '\n' for name in sorted(names)) + '```\n'
-notes += '\n## Build provenance\n\n```json\n' + json.dumps(provenance, indent=2) + '\n```\n'
-notes += ('\n## Source, licences and relinking\n\n'
-    f'[Third-party notices](https://github.com/{repository}/blob/{commit}/THIRD-PARTY-NOTICES.txt), '
-    f'[LGPL decoder build instructions](https://github.com/{repository}/blob/{commit}/windows/ffmpeg.ps1), '
-    f'[licence texts](https://github.com/{repository}/tree/{commit}/licenses), and '
-    f'[relinking documentation](https://github.com/{repository}/blob/{commit}/README.md). '
-    f'[Complete FFmpeg 9.0.2 corresponding source](https://github.com/{repository}/releases/download/v0.4/ffmpeg-9.0.2.tar.xz) '
-    'remains available as an unchanged permanent release asset.\n')
+notes = notes.removeprefix('# ' + title + '\n').lstrip()
 
 releases = request(prefix + 'releases?per_page=100')
+tidy_tag = os.environ.get('TIDY_RELEASE_NOTES', '')
+if tidy_tag:
+    previous = next(r for r in releases if r['tag_name'] == tidy_tag)
+    body = previous['body'] or ''
+    body = body.removeprefix('# ' + previous['name'] + '\n').lstrip()
+    sections = [m.start() for m in re.finditer(r'^## (?:SHA-256|Build provenance|Source, licences and relinking)\s*$', body, re.MULTILINE)]
+    if sections:
+        body = body[:min(sections)].rstrip()
+    if body != previous['body']:
+        request(prefix + 'releases/' + str(previous['id']), {'body': body}, method='PATCH')
 release = next((r for r in releases if r['tag_name'] == tag_name), None)
 assert release is None or release['draft'], 'Published releases and tags are immutable'
 try:
