@@ -66,6 +66,7 @@ try {
             Assert-Hash (Join-Path $version 'avutil-61.dll') (Join-Path $build 'avutil-61.dll')
         }
         'replacement' {
+            $env:MIOS_TEST_DECODER = '1'
             Invoke-Mios '--reset-decoder'; Invoke-Mios '--runtime-check'
             $oldVersion = Version-Path
             $gui = Start-Process -FilePath $exe -WorkingDirectory $stage -WindowStyle Normal -PassThru

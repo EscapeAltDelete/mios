@@ -184,13 +184,20 @@ void loadLibraries(const std::filesystem::path &version, HMODULE (&modules)[2]) 
     const char *exports[] = {"avutil_version", "avcodec_version"};
     for (size_t index = 0; index < 2; ++index) {
         required(GetModuleHandleW(specs[index].name) == nullptr, "Reject an already loaded decoder library");
+        if (GetEnvironmentVariableW(L"MIOS_TEST_DECODER", nullptr, 0))
+            std::fprintf(stderr, "mios runtime: loading DLL %zu\n", index);
         modules[index] = LoadLibraryExW((version / specs[index].name).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         required(modules[index] != nullptr, "Load verified private decoder");
         auto function = reinterpret_cast<unsigned (__cdecl *)()>(GetProcAddress(modules[index], exports[index]));
         if (!function || (function() >> 16) != major[index]) throw std::runtime_error("Replacement decoder ABI major version mismatch");
+        if (GetEnvironmentVariableW(L"MIOS_TEST_DECODER", nullptr, 0))
+            std::fprintf(stderr, "mios runtime: DLL %zu ABI verified\n", index);
     }
-    for (const char *name : {"avutil-61.dll", "avcodec-63.dll"})
+    for (const char *name : {"avutil-61.dll", "avcodec-63.dll"}) {
+        if (GetEnvironmentVariableW(L"MIOS_TEST_DECODER", nullptr, 0))
+            std::fprintf(stderr, "mios runtime: binding %s\n", name);
         if (FAILED(__HrLoadAllImportsForDll(name))) throw std::runtime_error("Replacement decoder does not provide the required ABI");
+    }
 }
 FARPROC WINAPI delayHook(unsigned notification, PDelayLoadInfo info) {
     if (notification == dliNotePreLoadLibrary && (!std::strcmp(info->szDll, "avutil-61.dll") || !std::strcmp(info->szDll, "avcodec-63.dll")))
@@ -220,6 +227,8 @@ const std::filesystem::path &applicationDirectory() {
 // Decoder DLLs stay loaded for the process lifetime after delay-import binding.
 // Unloading them while the executable retains resolved import pointers is unsafe.
 void RuntimeLibraries::load() {
+    const bool diagnostic = GetEnvironmentVariableW(L"MIOS_TEST_DECODER", nullptr, 0) != 0;
+    if (diagnostic) std::fputs("mios runtime: load entry\n", stderr);
     for (auto [id, expected] : {std::pair{101u, MIOS_CAPTURE_SHA256}, std::pair{102u, MIOS_ENTITLEMENTS_SHA256}}) {
         auto [data, size] = resource(id);
         if (digest(data, size) != expected) throw std::runtime_error("Embedded iPad component SHA-256 mismatch");
@@ -236,7 +245,9 @@ void RuntimeLibraries::load() {
         else writeFile(root / L"settings.ini", nullptr, 0);
     }
     settings.reset();
+    if (diagnostic) std::fputs("mios runtime: security and settings ready\n", stderr);
     auto hashes = selectedHashes(); auto id = hashPair(hashes);
+    if (diagnostic) std::fputs("mios runtime: selected hashes read\n", stderr);
     auto version = root / (L"runtime-" + std::wstring(id.begin(), id.end())); directories.push_back(directory(version));
     for (size_t index = 0; index < 2; ++index) {
         const auto &spec = specs[index];
@@ -256,8 +267,11 @@ void RuntimeLibraries::load() {
         if (!file.get() || (!verified && fileHash(file.get()) != hashes[index])) throw std::runtime_error("Extracted decoder SHA-256 mismatch");
         files[index] = std::move(file);
     }
+    if (diagnostic) std::fputs("mios runtime: cached DLLs verified, loading\n", stderr);
     loadLibraries(version, modules);
+    if (diagnostic) std::fputs("mios runtime: library binding succeeded\n", stderr);
     cleanCaches(root, version.filename().wstring());
+    if (diagnostic) std::fputs("mios runtime: cleanup succeeded\n", stderr);
 }
 void RuntimeLibraries::install(const std::filesystem::path &source, const std::string &utilHash, const std::string &codecHash) {
     directories.push_back(directory(applicationDirectory().parent_path(), false)); directories.push_back(directory(applicationDirectory()));
