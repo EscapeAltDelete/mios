@@ -15,7 +15,6 @@ public:
     RuntimeLibraries() = default;
     RuntimeLibraries(const RuntimeLibraries &) = delete;
     RuntimeLibraries &operator=(const RuntimeLibraries &) = delete;
-    ~RuntimeLibraries();
     void load();
     void install(const std::filesystem::path &source, const std::string &utilHash, const std::string &codecHash);
     void reset();

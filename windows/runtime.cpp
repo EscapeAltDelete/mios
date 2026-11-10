@@ -217,7 +217,8 @@ const std::filesystem::path &applicationDirectory() {
     }();
     return path;
 }
-RuntimeLibraries::~RuntimeLibraries() { for (int index = 1; index >= 0; --index) if (modules[index]) FreeLibrary(modules[index]); }
+// Decoder DLLs stay loaded for the process lifetime after delay-import binding.
+// Unloading them while the executable retains resolved import pointers is unsafe.
 void RuntimeLibraries::load() {
     for (auto [id, expected] : {std::pair{101u, MIOS_CAPTURE_SHA256}, std::pair{102u, MIOS_ENTITLEMENTS_SHA256}}) {
         auto [data, size] = resource(id);
@@ -259,18 +260,14 @@ void RuntimeLibraries::load() {
     cleanCaches(root, version.filename().wstring());
 }
 void RuntimeLibraries::install(const std::filesystem::path &source, const std::string &utilHash, const std::string &codecHash) {
-    const bool diagnostic = GetEnvironmentVariableW(L"MIOS_TEST_DECODER", nullptr, 0) != 0;
-    if (diagnostic) std::fputs("mios decoder: preparing private directories\n", stderr);
     directories.push_back(directory(applicationDirectory().parent_path(), false)); directories.push_back(directory(applicationDirectory()));
     auto mutex = extractionMutex(); std::unique_ptr<void, decltype(&ReleaseMutex)> unlock(mutex.get(), ReleaseMutex);
-    if (diagnostic) std::fputs("mios decoder: lock acquired\n", stderr);
     std::array<std::string, 2> hashes{validHash(utilHash), validHash(codecHash)};
     std::array<Handle, 2> inputs;
     for (size_t index = 0; index < 2; ++index) {
         inputs[index] = readFile(source / specs[index].name, false);
         if (!inputs[index].get() || fileHash(inputs[index].get()) != hashes[index]) throw std::runtime_error("Replacement decoder does not match the explicitly supplied SHA-256");
     }
-    if (diagnostic) std::fputs("mios decoder: replacement hashes matched\n", stderr);
     auto id = hashPair(hashes); auto version = applicationDirectory() / (L"runtime-" + std::wstring(id.begin(), id.end()));
     directories.push_back(directory(version));
     for (size_t index = 0; index < 2; ++index) {
@@ -280,15 +277,12 @@ void RuntimeLibraries::install(const std::filesystem::path &source, const std::s
         auto copied = readFile(path); if (!copied.get() || fileHash(copied.get()) != hashes[index]) throw std::runtime_error("Replacement decoder copy failed verification");
         files[index] = std::move(copied);
     }
-    if (diagnostic) std::fputs("mios decoder: files copied, loading libraries\n", stderr);
     loadLibraries(version, modules);
-    if (diagnostic) std::fputs("mios decoder: ABI load successful\n", stderr);
     auto selection = applicationDirectory() / L"decoder.txt"; auto pending = applicationDirectory() / L"decoder.pending";
     auto previous = readFile(pending, true, true); if (previous.get()) { remove(previous.get()); previous.reset(); }
     auto old = readFile(selection); old.reset();
     std::string text = hashes[0] + '\n' + hashes[1]; writeFile(pending, text.data(), static_cast<DWORD>(text.size()));
     required(MoveFileExW(pending.c_str(), selection.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH), "Select verified replacement decoder");
-    if (diagnostic) std::fputs("mios decoder: selection committed\n", stderr);
 }
 void RuntimeLibraries::reset() {
     directories.push_back(directory(applicationDirectory().parent_path(), false)); directories.push_back(directory(applicationDirectory()));
