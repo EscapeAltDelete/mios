@@ -237,28 +237,28 @@ int wmain(int argc, wchar_t **argv) {
             }
             std::puts("Colour contract: 2 supported profiles and 4 unsupported profiles passed");
             for (uint64_t codec : {uint64_t{MIOS_CODEC_H264}, uint64_t{MIOS_CODEC_HEVC}})
-                for (uint64_t height : {2160u, 1440u, 960u})
+                for (uint64_t height : {2048u, 1280u, 768u})
                     for (uint64_t fps : {30u, 60u})
                         for (uint64_t bitrate : {10000000u, 20000000u, 40000000u})
                             if (!MIOSModeIsValid({codec, height, fps, bitrate}))
                                 throw std::runtime_error("A supported capture mode was rejected");
             const MIOSWireMode invalidModes[] = {
-                {0, 2160, 60, 40000000}, {MIOS_CODEC_H264, UINT64_MAX, 60, 40000000},
+                {0, 2048, 60, 40000000}, {MIOS_CODEC_H264, UINT64_MAX, 60, 40000000},
                 {MIOS_CODEC_H264, 1, 60, 40000000}, {MIOS_CODEC_H264, UINT16_MAX, 60, 40000000},
-                {MIOS_CODEC_H264, 2160, 0, 40000000}, {MIOS_CODEC_HEVC, 2160, UINT32_MAX, 40000000},
-                {MIOS_CODEC_HEVC, 2160, 60, 0}, {MIOS_CODEC_HEVC, 2160, 60, UINT64_MAX}
+                {MIOS_CODEC_H264, 2048, 0, 40000000}, {MIOS_CODEC_HEVC, 2048, UINT32_MAX, 40000000},
+                {MIOS_CODEC_HEVC, 2048, 60, 0}, {MIOS_CODEC_HEVC, 2048, 60, UINT64_MAX}
             };
             for (const auto &mode : invalidModes)
                 if (MIOSModeIsValid(mode)) throw std::runtime_error("An invalid capture mode was accepted");
             std::puts("Mode contract: 36 supported modes and 8 invalid requests passed");
-            for (auto mode : {MIOSWireMode{MIOS_CODEC_H264, 2436, 120, 80000000}, MIOSWireMode{MIOS_CODEC_HEVC, 4320, 240, 300000000}})
+            for (auto mode : {MIOSWireMode{MIOS_CODEC_H264, 701, 120, 80000000}, MIOSWireMode{MIOS_CODEC_HEVC, 4320, 240, 300000000}})
                 if (!MIOSModeIsValid(mode)) throw std::runtime_error("A device-independent mode was rejected");
-            if (MIOSScaledWidth(1620, 2160, 1440) != 1080 || MIOSScaledWidth(1125, 2436, 2436) != 1125 ||
-                MIOSCodedDimension(1125) != 1126 || MIOSCodedDimension(2436) != 2436 || MIOSScaledWidth(8000, 4000, 2000) != 4000)
+            if (MIOSScaledWidth(1536, 2048, 1280) != 960 || MIOSScaledWidth(321, 701, 701) != 321 ||
+                MIOSCodedDimension(321) != 322 || MIOSCodedDimension(701) != 702 || MIOSScaledWidth(8000, 4000, 2000) != 4000)
                 throw std::runtime_error("Native aspect ratio or minimal chroma padding is incorrect");
-            auto phone = displayRect(1125, 2436, 1000, 1000, 0, false);
-            uint16_t phoneU = 0, phoneV = 0;
-            if (!displayPoint(phone, 0, phone.right - 1, phone.bottom - 1, phoneU, phoneV, false) || phoneU != 65535 || phoneV != 65535)
+            auto portrait = displayRect(321, 701, 1000, 1000, 0, false);
+            uint16_t portraitU = 0, portraitV = 0;
+            if (!displayPoint(portrait, 0, portrait.right - 1, portrait.bottom - 1, portraitU, portraitV, false) || portraitU != 65535 || portraitV != 65535)
                 throw std::runtime_error("Tall-device touch mapping lost a visible edge");
             std::puts("Device-independent geometry, protocol range and edge mapping contracts passed (not hardware acceptance)");
               const uint16_t corners[4][4] = {{0,0,65535,65535},{0,65535,65535,0},{65535,65535,0,0},{65535,0,0,65535}};
@@ -271,9 +271,9 @@ int wmain(int argc, wchar_t **argv) {
                       !displayPoint(rect, rotation, 9, 20, u, v, true) || u != corners[rotation][0] || v != corners[rotation][1])
                       throw std::runtime_error("Rotated touch coordinate or edge contract failed");
               }
-              auto fit = displayRect(1620, 2160, 1200, 900, 0, false);
-              auto landscape = displayRect(1620, 2160, 1200, 900, 1, false);
-              auto fill = displayRect(1620, 2160, 1200, 900, 0, true);
+              auto fit = displayRect(1536, 2048, 1200, 900, 0, false);
+              auto landscape = displayRect(1536, 2048, 1200, 900, 1, false);
+              auto fill = displayRect(1536, 2048, 1200, 900, 0, true);
               if (fit.left != 262 || fit.right != 937 || fit.top || fit.bottom != 900 ||
                   landscape.left || landscape.top || landscape.right != 1200 || landscape.bottom != 900 ||
                   fill.left || fill.top || fill.right != 1200 || fill.bottom != 900)
