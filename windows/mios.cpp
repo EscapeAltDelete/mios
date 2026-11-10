@@ -116,6 +116,17 @@ static HFONT windowFont(HWND window) {
     return font;
 }
 
+static HFONT headingFont(HWND window, HFONT body) {
+    LOGFONTW style{};
+    if (GetObjectW(body, sizeof style, &style) != sizeof style)
+        throw std::runtime_error("Read native application font failed");
+    style.lfHeight = -MulDiv(25, static_cast<int>(GetDpiForWindow(window)), 96);
+    style.lfWeight = FW_SEMIBOLD;
+    HFONT font = CreateFontIndirectW(&style);
+    if (!font) throw std::runtime_error("Create application title font failed");
+    return font;
+}
+
 static std::string line(Transport &stream, size_t limit = 1048576) {
     std::string value;
     char c;
@@ -882,7 +893,7 @@ void App::layoutSettings() {
     const int dpi = static_cast<int>(GetDpiForWindow(settings));
     auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
     const bool audioPage = TabCtrl_GetCurSel(field(SettingsTab)) == 1;
-    MoveWindow(field(SettingsTab), scale(12), scale(12), scale(636), scale(440), TRUE);
+    MoveWindow(field(SettingsTab), scale(12), scale(12), scale(612), scale(440), TRUE);
     ShowWindow(GetDlgItem(settings, 420), audioPage ? SW_HIDE : SW_SHOW);
     ShowWindow(GetDlgItem(settings, 421), audioPage ? SW_SHOW : SW_HIDE);
     MoveWindow(GetDlgItem(settings, 420), scale(32), scale(64), scale(590), scale(40), TRUE);
@@ -1028,7 +1039,10 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
             HFONT old = app->font; app->font = windowFont(window); DeleteObject(old);
-            return 0;
+            HFONT oldTitle = app->titleFont;
+            app->titleFont = headingFont(window, app->font);
+            DeleteObject(oldTitle);
+            app->layout(); InvalidateRect(window, nullptr, TRUE); return 0;
         }
         case WM_SETTINGCHANGE: app->theme(); return 0;
         case WM_CTLCOLORSTATIC: {
@@ -1169,13 +1183,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
             throw std::runtime_error("Create application information menu failed");
         app.font = windowFont(app.window);
-        LOGFONTW brand{};
-        if (GetObjectW(app.font, sizeof brand, &brand) != sizeof brand)
-            throw std::runtime_error("Create application typography failed");
-        brand.lfHeight = -MulDiv(25, static_cast<int>(GetDpiForWindow(app.window)), 96);
-        brand.lfWeight = FW_SEMIBOLD;
-        app.titleFont = CreateFontIndirectW(&brand);
-        if (!app.titleFont) throw std::runtime_error("Create application title font failed");
+        app.titleFont = headingFont(app.window, app.font);
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
         for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
         HWND transport = control(app.window, QuickTransport, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, app.font);
