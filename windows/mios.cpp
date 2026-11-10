@@ -130,7 +130,7 @@ static std::string line(Transport &stream, size_t limit = 1048576) {
 
 struct App {
     HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
-    HFONT font = nullptr, settingsFont = nullptr;
+    HFONT font = nullptr, settingsFont = nullptr, titleFont = nullptr;
     HBRUSH background = nullptr;
     bool dark = false, fullscreen = false, closing = false, reconnect = false;
     WINDOWPLACEMENT placement{sizeof placement};
@@ -167,7 +167,7 @@ struct App {
         if (audioWorker.joinable()) audioWorker.join();
         if (worker.joinable()) worker.join();
         if (IsWindow(window)) DestroyWindow(window);
-        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(background);
+        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(titleFont); DeleteObject(background);
     }
 
     HWND field(int id) { return GetDlgItem(settings, id); }
@@ -668,8 +668,8 @@ void App::fillModes(bool preserveSelection) {
 
 void App::apply() {
     Preferences next = preferences;
-    next.connection.host = content(field(HostField));
-    next.usb = selected(field(TransportField)) == 0;
+    next.connection.host = content(GetDlgItem(window, QuickHost));
+    next.usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
     next.rotation = static_cast<unsigned>(selected(field(RotationField)));
     next.stretch = selected(field(AspectField)) != 0;
     if (!modes.empty()) {
@@ -749,21 +749,36 @@ void App::toggleFullscreen() {
 
 void App::layout() {
     RECT rect; GetClientRect(window, &rect);
-    int dpi = static_cast<int>(GetDpiForWindow(window));
+    const int dpi = static_cast<int>(GetDpiForWindow(window));
     auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
-    int stride = (std::min)(scale(116), static_cast<int>((std::max)(1L, rect.right - scale(24)) / 6));
-    for (int i = 0; i < 6; ++i) {
-        HWND button = GetDlgItem(window, ConnectButton + i);
+    const int width = static_cast<int>(rect.right - rect.left);
+    const int gap = scale(10), edge = scale(18);
+    const int top = scale(19), actionHeight = scale(30);
+    const int row = scale(74), rowHeight = scale(34);
+    // Connection is the primary action; less frequent controls live above it.
+    struct Placement { int id, x, y, width, height; };
+    const Placement actions[] = {
+        {SettingsButton, width - scale(448), top, scale(92), actionHeight},
+        {FullscreenButton, width - scale(348), top, scale(94), actionHeight},
+        {PerformanceButton, width - scale(246), top, scale(110), actionHeight},
+        {ControlButton, width - scale(128), top, scale(110), actionHeight},
+        {ReconnectButton, width - scale(252), row, scale(108), rowHeight},
+        {ConnectButton, width - scale(136), row, scale(118), rowHeight}
+    };
+    for (const auto &action : actions) {
+        HWND button = GetDlgItem(window, action.id);
         ShowWindow(button, fullscreen ? SW_HIDE : SW_SHOW);
-        MoveWindow(button, scale(12) + i * stride, scale(10), (std::max)(1, stride - scale(10)), scale(30), TRUE);
+        MoveWindow(button, action.x, action.y, action.width, action.height, TRUE);
     }
-    ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
-    MoveWindow(status, scale(12), rect.bottom - scale(28), (std::max)(1L, rect.right - scale(24)), scale(24), TRUE);
     for (int id : {QuickTransport, QuickHost}) ShowWindow(GetDlgItem(window, id), fullscreen ? SW_HIDE : SW_SHOW);
-    MoveWindow(GetDlgItem(window, QuickTransport), scale(12), scale(50), scale(110), scale(180), TRUE);
-    MoveWindow(GetDlgItem(window, QuickHost), scale(134), scale(50), (std::max)(1L, rect.right - scale(146)), scale(28), TRUE);
-    MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(90), rect.right,
-        (std::max)(1L, rect.bottom - (fullscreen ? 0 : scale(122))), TRUE);
+    MoveWindow(GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), TRUE);
+    MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row,
+        (std::max)(scale(130), width - scale(414)), rowHeight, TRUE);
+    ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
+    MoveWindow(status, edge, rect.bottom - scale(38),
+        (std::max)(1, width - 2 * edge), scale(24), TRUE);
+    MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(128),
+        width, (std::max)(1, static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(176))), TRUE);
     SetEvent(redraw.get());
 }
 
@@ -774,8 +789,12 @@ void App::theme() {
     BOOL useDark = dark;
     check(DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set window appearance");
     if (settings) check(DwmSetWindowAttribute(settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set settings appearance");
+    // Cosmetic Windows 11 preference only: lack of support must not affect mirroring.
+    DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
+    if (settings) DwmSetWindowAttribute(settings, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
     if (background) DeleteObject(background);
-    background = CreateSolidBrush(dark ? RGB(32, 32, 32) : RGB(249, 249, 249));
+    background = CreateSolidBrush(dark ? RGB(29, 30, 34) : RGB(247, 248, 250));
     if (!background) throw std::runtime_error("Create native window theme failed");
     InvalidateRect(window, nullptr, TRUE);
     if (settings) InvalidateRect(settings, nullptr, TRUE);
@@ -851,8 +870,8 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
             if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
         }
         if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
-            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(240,240,240) : RGB(20,20,20));
-            SetBkColor(dc, app->dark ? RGB(32,32,32) : RGB(249,249,249)); return reinterpret_cast<LRESULT>(app->background);
+            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(231,232,237) : RGB(38,41,48));
+            SetBkColor(dc, app->dark ? RGB(29,30,34) : RGB(247,248,250)); return reinterpret_cast<LRESULT>(app->background);
         }
         if (message == WM_ERASEBKGND) { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
     } catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
@@ -860,48 +879,52 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
 }
 
 void App::layoutSettings() {
-    int dpi = static_cast<int>(GetDpiForWindow(settings)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
-    bool audioPage = TabCtrl_GetCurSel(field(SettingsTab)) == 1;
-    MoveWindow(field(SettingsTab), scale(12), scale(12), scale(616), scale(530), TRUE);
-    for (int i = 0; i < 11; ++i) {
-        if (i >= 2 && i <= 4) continue;
-        int row = i > 4 ? i - 3 : i;
+    const int dpi = static_cast<int>(GetDpiForWindow(settings));
+    auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    const bool audioPage = TabCtrl_GetCurSel(field(SettingsTab)) == 1;
+    MoveWindow(field(SettingsTab), scale(12), scale(12), scale(636), scale(440), TRUE);
+    ShowWindow(GetDlgItem(settings, 420), audioPage ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(settings, 421), audioPage ? SW_SHOW : SW_HIDE);
+    MoveWindow(GetDlgItem(settings, 420), scale(32), scale(64), scale(590), scale(40), TRUE);
+    MoveWindow(GetDlgItem(settings, 421), scale(32), scale(64), scale(590), scale(40), TRUE);
+    for (int i = 5; i <= 10; ++i) {
+        const int y = scale(116 + (i - 5) * 46);
         ShowWindow(GetDlgItem(settings, 400 + i), audioPage ? SW_HIDE : SW_SHOW);
         ShowWindow(field(TransportField + i), audioPage ? SW_HIDE : SW_SHOW);
-        MoveWindow(GetDlgItem(settings, 400 + i), scale(20), scale(68 + 42 * row), scale(140), scale(24), TRUE);
-        bool edit = i == 1;
-        MoveWindow(field(TransportField + i), scale(166), scale(64 + 42 * row), scale(i == 3 || i == 4 ? 370 : 450), scale(edit ? 28 : 240), TRUE);
+        MoveWindow(GetDlgItem(settings, 400 + i), scale(32), y + scale(4), scale(158), scale(26), TRUE);
+        MoveWindow(field(TransportField + i), scale(198), y, scale(416), scale(210), TRUE);
     }
-    for (int id : {ApplyButton}) ShowWindow(field(id), audioPage ? SW_HIDE : SW_SHOW);
-    for (int id : std::array<int, 7>{AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413}) ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
-    MoveWindow(field(AudioField), scale(30), scale(72), scale(566), scale(28), TRUE);
-    MoveWindow(GetDlgItem(settings, 412), scale(30), scale(122), scale(130), scale(24), TRUE);
-    MoveWindow(field(VolumeField), scale(166), scale(116), scale(320), scale(34), TRUE);
-    MoveWindow(field(MuteField), scale(516), scale(118), scale(80), scale(28), TRUE);
-    MoveWindow(GetDlgItem(settings, 413), scale(30), scale(172), scale(130), scale(24), TRUE);
-    MoveWindow(field(AudioDeviceField), scale(166), scale(166), scale(430), scale(240), TRUE);
-    MoveWindow(field(AudioStatusField), scale(30), scale(226), scale(566), scale(100), TRUE);
-    MoveWindow(field(ApplyButton), scale(506), scale(560), scale(110), scale(32), TRUE);
+    ShowWindow(field(ApplyButton), audioPage ? SW_HIDE : SW_SHOW);
+    MoveWindow(field(ApplyButton), scale(510), scale(469), scale(114), scale(32), TRUE);
+    for (int id : std::array<int, 7>{AudioField, VolumeField, MuteField, AudioDeviceField, AudioStatusField, 412, 413})
+        ShowWindow(field(id), audioPage ? SW_SHOW : SW_HIDE);
+    MoveWindow(field(AudioField), scale(32), scale(122), scale(560), scale(30), TRUE);
+    MoveWindow(GetDlgItem(settings, 412), scale(32), scale(184), scale(128), scale(24), TRUE);
+    MoveWindow(field(VolumeField), scale(174), scale(176), scale(318), scale(36), TRUE);
+    MoveWindow(field(MuteField), scale(514), scale(176), scale(88), scale(30), TRUE);
+    MoveWindow(GetDlgItem(settings, 413), scale(32), scale(244), scale(140), scale(24), TRUE);
+    MoveWindow(field(AudioDeviceField), scale(174), scale(236), scale(440), scale(200), TRUE);
+    MoveWindow(field(AudioStatusField), scale(32), scale(313), scale(576), scale(52), TRUE);
 }
 
 void App::showSettings() {
     if (!settings) {
         int dpi = static_cast<int>(GetDpiForWindow(window)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
-        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"mios settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(650), window, nullptr, GetModuleHandleW(nullptr), this);
+        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"mios  ·  Settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(550), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!settings) throw std::runtime_error("Create settings window failed");
         settingsFont = windowFont(settings);
         control(settings, SettingsTab, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, settingsFont);
-        TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Connection and video");
+        TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Video");
         TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
         tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
-        const wchar_t *labels[] = {L"Connection", L"Device address", L"", L"", L"", L"Codec", L"Stream resolution", L"Frame rate", L"Bitrate", L"Display rotation", L"Scaling"};
-        for (int i = 0; i < 11; ++i) {
-            if (i >= 2 && i <= 4) continue;
-            control(settings, 400 + i, L"STATIC", labels[i], 0, settingsFont);
-            bool edit = i == 1;
-            control(settings, TransportField + i, edit ? L"EDIT" : L"COMBOBOX", L"",
-                WS_TABSTOP | (edit ? WS_BORDER | ES_AUTOHSCROLL : CBS_DROPDOWNLIST | WS_VSCROLL), settingsFont);
+        control(settings, 420, L"STATIC", L"Hardware video  ·  Choose a mode supported by the iPad and your GPU.", 0, settingsFont);
+        control(settings, 421, L"STATIC", L"System audio  ·  Enabled by default after pairing; playback stays independent of video.", 0, settingsFont);
+        const wchar_t *labels[] = {L"Codec", L"Resolution", L"Frame rate", L"Bitrate", L"Orientation", L"Scaling"};
+        for (int i = 5; i <= 10; ++i) {
+            control(settings, 400 + i, L"STATIC", labels[i - 5], 0, settingsFont);
+            control(settings, TransportField + i, L"COMBOBOX", L"",
+                WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, settingsFont);
         }
         control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);
         control(settings, AudioField, L"BUTTON", L"Play iPad system audio", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
@@ -915,9 +938,6 @@ void App::showSettings() {
         SendMessageW(field(MuteField), BM_SETCHECK, preferences.mute ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(field(VolumeField), TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         SendMessageW(field(VolumeField), TBM_SETPOS, TRUE, preferences.volume);
-        addChoice(field(TransportField), L"USB", 0); addChoice(field(TransportField), L"Local network", 1);
-        selectChoice(field(TransportField), preferences.usb ? 0 : 1);
-        SetWindowTextW(field(HostField), preferences.connection.host.c_str());
         for (unsigned rotation = 0; rotation < 4; ++rotation) addChoice(field(RotationField), std::to_wstring(rotation * 90) + L"°", rotation);
         selectChoice(field(RotationField), preferences.rotation);
         addChoice(field(AspectField), L"Fit — preserve aspect ratio", 0); addChoice(field(AspectField), L"Fill — stretch to window", 1);
@@ -935,7 +955,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         switch (message) {
         case WM_GETMINMAXINFO: {
             auto limits = reinterpret_cast<MINMAXINFO *>(l);
-            limits->ptMinTrackSize = {MulDiv(600, static_cast<int>(GetDpiForWindow(window)), 96), MulDiv(400, static_cast<int>(GetDpiForWindow(window)), 96)};
+            limits->ptMinTrackSize = {MulDiv(790, static_cast<int>(GetDpiForWindow(window)), 96), MulDiv(470, static_cast<int>(GetDpiForWindow(window)), 96)};
             return 0;
         }
         case WM_SYSCOMMAND:
@@ -957,6 +977,11 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             }
             break;
         case WM_COMMAND:
+            if (LOWORD(w) == QuickTransport && HIWORD(w) == CBN_SELCHANGE) {
+                EnableWindow(GetDlgItem(window, QuickHost),
+                    SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 1);
+                return 0;
+            }
             switch (LOWORD(w)) {
             case ConnectButton: if (app->running) app->stop(); else app->connect(); break;
             case SettingsButton: app->showSettings(); break;
@@ -1007,10 +1032,38 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case WM_SETTINGCHANGE: app->theme(); return 0;
         case WM_CTLCOLORSTATIC: {
-            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(240,240,240) : RGB(20,20,20));
-            SetBkColor(dc, app->dark ? RGB(32,32,32) : RGB(249,249,249)); return reinterpret_cast<LRESULT>(app->background);
+            HDC dc = reinterpret_cast<HDC>(w); SetTextColor(dc, app->dark ? RGB(231,232,237) : RGB(38,41,48));
+            SetBkColor(dc, app->dark ? RGB(29,30,34) : RGB(247,248,250)); return reinterpret_cast<LRESULT>(app->background);
         }
         case WM_ERASEBKGND: { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
+        case WM_PAINT: {
+            PAINTSTRUCT paint;
+            HDC dc = BeginPaint(window, &paint);
+            RECT rect; GetClientRect(window, &rect);
+            const int dpi = static_cast<int>(GetDpiForWindow(window));
+            auto scale = [dpi](int pixels) { return MulDiv(pixels, dpi, 96); };
+            if (!app->fullscreen) {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, app->dark ? RGB(240,241,245) : RGB(29,32,39));
+                HFONT old = static_cast<HFONT>(SelectObject(dc, app->titleFont ? app->titleFont : app->font));
+                RECT title{scale(20), scale(13), scale(200), scale(49)};
+                DrawTextW(dc, L"mios", -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, app->font);
+                SetTextColor(dc, app->dark ? RGB(163,166,177) : RGB(111,115,127));
+                RECT subtitle{scale(21), scale(49), scale(250), scale(69)};
+                DrawTextW(dc, L"iPad mirroring", -1, &subtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, old);
+                HPEN separator = CreatePen(PS_SOLID, 1, app->dark ? RGB(58,60,66) : RGB(222,225,231));
+                if (separator) {
+                    HGDIOBJ previous = SelectObject(dc, separator);
+                    MoveToEx(dc, 0, scale(121), nullptr); LineTo(dc, rect.right, scale(121));
+                    MoveToEx(dc, 0, rect.bottom - scale(46), nullptr); LineTo(dc, rect.right, rect.bottom - scale(46));
+                    SelectObject(dc, previous); DeleteObject(separator);
+                }
+            }
+            EndPaint(window, &paint);
+            return 0;
+        }
         case StatusMessage: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->videoStatus = *text; app->updateStatus(); return 0;
         }
@@ -1116,6 +1169,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
             throw std::runtime_error("Create application information menu failed");
         app.font = windowFont(app.window);
+        LOGFONTW brand{};
+        if (GetObjectW(app.font, sizeof brand, &brand) != sizeof brand)
+            throw std::runtime_error("Create application typography failed");
+        brand.lfHeight = -MulDiv(25, static_cast<int>(GetDpiForWindow(app.window)), 96);
+        brand.lfWeight = FW_SEMIBOLD;
+        app.titleFont = CreateFontIndirectW(&brand);
+        if (!app.titleFont) throw std::runtime_error("Create application title font failed");
         const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
         for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
         HWND transport = control(app.window, QuickTransport, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, app.font);
@@ -1125,6 +1185,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         SendMessageW(address, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad Wi-Fi IPv4 address (USB detects automatically)"));
           control(app.window, ControlButton, L"BUTTON", L"Control", WS_TABSTOP | BS_AUTOCHECKBOX, app.font);
           EnableWindow(GetDlgItem(app.window, ControlButton), FALSE);
+        EnableWindow(address, !app.preferences.usb);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
         app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
         if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
