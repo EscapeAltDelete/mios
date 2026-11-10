@@ -35,6 +35,7 @@ class KeyboardContracts(unittest.TestCase):
         for token in ("WM_KEYDOWN", "WM_KEYUP", "WM_SYSKEYDOWN", "WM_SYSKEYUP",
                       "MIOS_INPUT_KEY", "message.lParam", "(1u << 30)"):
             self.assertIn(token, WINDOWS)
+        self.assertIn("(message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) && message.wParam == VK_ESCAPE", WINDOWS)
         self.assertIn("app.controlSuppressed = true; app.stopControl(true);", WINDOWS)
         self.assertLess(WINDOWS.index("app.controlSuppressed = true; app.stopControl(true);"),
                         WINDOWS.index("uint16_t usage = keyUsage(message.lParam);"))

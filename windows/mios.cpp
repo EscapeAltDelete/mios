@@ -1368,7 +1368,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             });
         MSG message; BOOL result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.controlSuppressed = true; app.stopControl(true); app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus(); continue; }
+            if ((message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.controlSuppressed = true; app.stopControl(true); app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
             if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
             if (GetFocus() == app.videoWindow && app.input && app.input->keyboard() &&
