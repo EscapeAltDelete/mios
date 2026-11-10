@@ -218,7 +218,7 @@ jobs:
           $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
           New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
           $version = (Get-Content VERSION -Raw).Trim()
-          if ($version -notmatch '^0\.[1-9][0-9]*(\.[1-9][0-9]*)?$') { throw 'Invalid application version' }
+          if ($version -notmatch '^0\.[1-9][0-9]*(\.(0|[1-9][0-9]*))?$') { throw 'Invalid application version' }
           $numericVersion = ($version.Split('.') + @('0', '0'))[0..3] -join '.'
           $resourceVersion = $numericVersion.Replace('.', ',')
           (Get-Content windows/mios.manifest -Raw).Replace('@MIOS_VERSION@', $numericVersion) | Set-Content -Encoding utf8 (Join-Path $env:MIOS_BUILD 'mios.manifest')
