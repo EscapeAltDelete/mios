@@ -1,5 +1,7 @@
-# mios 0.4.1
+# mios 0.4.2
 
-CI validates the full archive, control metadata, dependencies and maintainer-script syntax, then performs a real dpkg unpack in an isolated filesystem. Actual RootHide configuration, native-service startup and package-manager lifecycle acceptance remain pending. Both Windows and iPad artifacts identify the same commit.
+Install `mios-roothide.deb` through Sileo, then launch the portable `mios.exe`. On first connection, compare the Windows verification code with **mios Pairing** on the iPad and approve both only if every character matches. USB requires Apple's separately installed Windows device support. Production uses direct USBMux/TLS and independent Wi-Fi DTLS-SRTP media channels; it does not require SSH.
 
-This packaging fix does not establish first-time pairing, USB operation or completion of the native-service application. The v0.4 development-preview limitations remain applicable. Existing releases remain unchanged.
+Changes include the foreground pairing app, independent pairing records for multiple computers/devices, the compact Wi-Fi device selector, and automatic audio/control startup after authorization. The package now includes every parent directory, fixing the reported v0.4 documentation-file unpack failure. The Windows theme subscription is released before COM shutdown, fixing the GUI-close crash exposed by decoder replacement acceptance. Pairing handles a disconnected approval socket without terminating the app. Unsupported display errors now report the actual native dimensions and refresh capability.
+
+Capture remains restricted to the validated 1620x2160, 60 Hz native display configuration. Other display geometries are rejected; iPhone video is not advertised as supported. Audio and input are independent of video, but audio fidelity, A/V synchronization, wheel behavior and long-term stability are not established by these checks. Keyboard injection remains disabled. Existing published releases and their assets are unchanged.

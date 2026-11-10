@@ -2,7 +2,7 @@
 
 Native hardware video, optional system audio and touch control from a jailbroken iPad to Windows. One portable Windows executable; one RootHide iPad package.
 
-## v0.4.2 development build (not yet published as a release)
+## v0.4.2 development preview
 
 Short real-device Wi-Fi checks using an explicitly pre-enrolled development fixture demonstrated displayed hardware-decoded video, actual overlay dragging/tapping, default control, default audio with Windows playback submission, unauthorized-client rejection and temporary-service cleanup. The fixture does not establish first-time pairing or package installation. Detailed evidence stays local.
 

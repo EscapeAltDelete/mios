@@ -53,7 +53,8 @@ notes += ('\n## Source, licences and relinking\n\n'
     f'[LGPL decoder build instructions](https://github.com/{repository}/blob/{commit}/windows/ffmpeg.ps1), '
     f'[licence texts](https://github.com/{repository}/tree/{commit}/licenses), and '
     f'[relinking documentation](https://github.com/{repository}/blob/{commit}/README.md). '
-    'The complete FFmpeg 9.0.2 corresponding source is available from the FFmpeg project.\n')
+    f'[Complete FFmpeg 9.0.2 corresponding source](https://github.com/{repository}/releases/download/v0.4/ffmpeg-9.0.2.tar.xz) '
+    'remains available as an unchanged permanent release asset.\n')
 
 releases = request(prefix + 'releases?per_page=100')
 release = next((r for r in releases if r['tag_name'] == tag_name), None)
