@@ -13,11 +13,6 @@ on:
       - '.github/workflows/build.yml'
       - 'VERSION'
   workflow_dispatch:
-    inputs:
-      native_only:
-        description: Compile/package only the iPad component during native development
-        type: boolean
-        default: false
 permissions:
   contents: read
   actions: read
@@ -104,8 +99,9 @@ jobs:
         run: |
           sudo -n env GITHUB_ACTIONS=true MIOS_PACKAGE_TEST_ROOT="$HOME/Downloads/mios/package-tests" \
             timeout --kill-after=1s 17s python3 tests/package.py "$PWD/native-runtime/mios-roothide.deb"
+      - name: Verify release automation source is valid Python
+        run: python3 -m py_compile .github/release.py
   windows:
-    if: ${{ !inputs.native_only }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 15
     permissions:
@@ -346,7 +342,6 @@ jobs:
 
   downloads:
     name: Publish direct EXE and DEB downloads
-    if: ${{ !inputs.native_only }}
     needs: [native, package, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 4
