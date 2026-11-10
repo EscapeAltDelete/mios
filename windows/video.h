@@ -280,6 +280,7 @@ public:
     }
     void redraw() { if (displayed->buf[0]) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
     HANDLE completionEvent() const { return completed.Get(); }
+    HRESULT presentationStatistics(DXGI_FRAME_STATISTICS &statistics) const { return swap->GetFrameStatistics(&statistics); }
     uint64_t completionDeadline() const { return fenceDeadline; }
     bool gpuComplete() const {
         uint64_t value = fence->GetCompletedValue();

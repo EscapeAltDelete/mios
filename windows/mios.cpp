@@ -287,10 +287,11 @@ void App::stream(Preferences prefs) {
             if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
                 auto values = JsonObject::Parse(widen(text.substr(15)));
                 wchar_t details[768];
-                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\nConsumed by Windows: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
+                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\n%ls: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
                     values.GetNamedNumber(L"footprint_bytes") / 1048576.0,
                     (values.GetNamedNumber(L"user_cpu_ns") + values.GetNamedNumber(L"system_cpu_ns")) / 1e9,
-                    values.GetNamedNumber(L"submitted"), values.GetNamedNumber(L"completed"), values.GetNamedNumber(L"acknowledged"),
+                    values.GetNamedNumber(L"submitted"), values.GetNamedNumber(L"completed"),
+                    prefs.usb ? L"GPU-consumed by Windows" : L"Released by UDP sender", values.GetNamedNumber(L"acknowledged"),
                     values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"),
                     values.GetNamedNumber(L"capture_callbacks"), values.GetNamedNumber(L"skipped_credits"),
                     values.GetNamedNumber(L"skipped_submitting"), values.GetNamedNumber(L"encoder_dropped"));
@@ -352,7 +353,7 @@ void App::stream(Preferences prefs) {
                         HANDLE waits[] = {workerDone.get(), command.get()};
                         bool stopped = false;
                         unsigned missed = 0;
-                        uint64_t nextHeartbeat = GetTickCount64() + 5000;
+                        uint64_t nextHeartbeat = GetTickCount64() + (diagnostics ? 0 : 5000);
                         for (;;) {
                             uint64_t now = GetTickCount64();
                             DWORD result = WaitForMultipleObjects(2, waits, FALSE,
@@ -437,6 +438,16 @@ void App::stream(Preferences prefs) {
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
+                        if (diagnostics) {
+                            DXGI_FRAME_STATISTICS statistics{};
+                            HRESULT status = video.presentationStatistics(statistics);
+                            if (SUCCEEDED(status))
+                                TraceLoggingWrite(trace, "PresentationStatistics", TraceLoggingLevel(5),
+                                    TraceLoggingUInt32(statistics.PresentCount, "present_count"), TraceLoggingUInt32(statistics.PresentRefreshCount, "present_refresh_count"),
+                                    TraceLoggingUInt32(statistics.SyncRefreshCount, "sync_refresh_count"), TraceLoggingInt64(statistics.SyncQPCTime.QuadPart, "sync_qpc_ticks"),
+                                    TraceLoggingUInt64(clockNS(), "client_ns"));
+                            else TraceLoggingWrite(trace, "PresentationStatisticsUnavailable", TraceLoggingLevel(5), TraceLoggingHResult(status, "status"));
+                        }
                         gpuPending = true; outputBegin = begin;
                         stream.setCompletionDeadline(video.completionDeadline());
                         if (video.gpuComplete()) finish();

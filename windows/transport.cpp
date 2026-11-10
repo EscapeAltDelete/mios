@@ -1,6 +1,7 @@
 #include "transport.h"
 #include "usb.h"
 #include "runtime.h"
+#include "trace.h"
 #include "../common/tls.h"
 #include <ws2tcpip.h>
 #include <wincrypt.h>
@@ -243,6 +244,10 @@ bool Transport::next() {
                         MIOSWireFrame frame; std::memcpy(&frame, receiver->frame.data(), sizeof frame);
                         if (receiver->lost || (lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1)) needKeyframe = true;
                         lastVideo = frame.sequence;
+                        if (TraceLoggingProviderEnabled(trace, 5, 0))
+                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
+                                TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.keyframe, "keyframe"),
+                                TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
                         if (needKeyframe && !frame.keyframe) { uint64_t request = MIOS_CONSUMER_KEYFRAME; write(&request, sizeof request); continue; }
                         bool boundary = needKeyframe && delivered != 0;
                         needKeyframe = false; receiver->lost = false;
