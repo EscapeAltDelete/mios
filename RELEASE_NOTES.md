@@ -1,7 +1,5 @@
-# mios 0.5.1
+# mios 0.5.2
 
-Development preview hotfix for capture startup on devices whose render buffers differ from physical panel dimensions. Native capture now validates the actual IOSurface-backed sample instead of rejecting it solely for that size difference. Source buffer attributes no longer impose physical-panel dimensions on compositor-owned buffers. The selected output resolution and hardware encoder remain unchanged.
+Unreleased: right-click in the mirrored video holds the native iOS Home button; releasing the mouse releases Home. Focus loss, capture cancellation and disconnect release the button. Mouse-wheel and left-touch behavior are preserved.
 
-Windows preserves a specific native source error instead of overwriting it with the final encoder summary. Rejected-source errors include actual dimensions, pixel format, readiness and timestamp details.
-
-Update both `mios.exe` and `mios-roothide.deb`; install the package through Sileo. Existing pairing records are preserved. Both files are built together in GitHub Actions. Full updated-package iPhone streaming acceptance remains pending; this preview does not claim verified future-device compatibility or performance improvements. Keyboard forwarding uses native HID reports on the independently authenticated input channel when the mirrored video has focus. Modifiers, ordinary keys, navigation keys and release on focus loss/disconnect are implemented. Ctrl+Alt+Esc also handles Windows system-key messages so the emergency control-disable shortcut remains available. Matching updated components are required. On-device text entry and interaction with third-party keyboard hooks remain unverified; precise audio/video synchronization is unfinished.
+Home uses a separate native HID consumer control on the existing authenticated input connection, independent of keyboard injection and video acknowledgements. It is available only when the device advertises the capability. Matching input-protocol4 Windows and iOS components are required. On-device Home behavior remains pending hardware verification; no older release assets are modified.

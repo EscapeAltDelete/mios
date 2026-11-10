@@ -209,7 +209,7 @@ struct App {
     std::wstring audioStatus = L"Audio off";
     std::unique_ptr<RemoteInput> input;
     uint64_t sourceGeometry = 0;
-    bool touching = false, pinching = false, controlRestart = false, controlSuppressed = false;
+    bool touching = false, pinching = false, homePressed = false, controlRestart = false, controlSuppressed = false;
     unsigned controlRetries = 0, audioRetries = 0;
     std::wstring videoStatus, controlStatus;
 
@@ -558,13 +558,13 @@ void App::startControl() {
 }
 
 void App::stopControl(bool abort) {
-    controlRestart = false; touching = false; pinching = false;
+    controlRestart = false; touching = false; pinching = false; homePressed = false;
     if (GetCapture() == videoWindow) ReleaseCapture();
     if (input) input->stop(abort);
 }
 
 void App::releaseInput() {
-    touching = false; pinching = false;
+    touching = false; pinching = false; homePressed = false;
     if (input) { MIOSWireInput packet{}; packet.type = MIOS_INPUT_RELEASE; input->send(packet); }
     if (GetCapture() == videoWindow) ReleaseCapture();
 }
@@ -920,13 +920,24 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
     App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
     if (app) try {
-        if (message == WM_LBUTTONDOWN && app->input && app->input->active()) {
+        if (message == WM_RBUTTONDOWN && app->input && app->input->active()) {
+            if (!app->input->home()) { app->post(L"Home button unavailable in the installed device component", InputStatusMessage); return 0; }
+            SetFocus(window); app->releaseInput();
+            MIOSWireInput button{}; button.type = MIOS_INPUT_HOME; button.down = 1;
+            if (app->input->send(button)) { app->homePressed = true; SetCapture(window); }
+            return 0;
+        }
+        if (message == WM_RBUTTONUP && app->homePressed) {
+            MIOSWireInput button{}; button.type = MIOS_INPUT_HOME;
+            app->input->send(button); app->homePressed = false; ReleaseCapture(); return 0;
+        }
+        if (message == WM_LBUTTONDOWN && !app->homePressed && app->input && app->input->active()) {
             app->pinching = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true)) { app->touching = true; SetFocus(window); SetCapture(window); }
             return 0;
         }
         if (message == WM_MOUSEMOVE && app->touching) { app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true, true); return 0; }
-        if (message == WM_MOUSEWHEEL && app->input && app->input->active() && !app->touching) {
+        if (message == WM_MOUSEWHEEL && app->input && app->input->active() && !app->touching && !app->homePressed) {
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (!ScreenToClient(window, &point)) throw std::runtime_error("Map wheel position failed");
             RECT rect; if (!GetClientRect(window, &rect)) throw std::runtime_error("Read wheel gesture bounds failed");
@@ -942,7 +953,7 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
         if (message == WM_LBUTTONUP && app->touching) {
             app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); app->touching = false; app->pinching = false; ReleaseCapture(); return 0;
         }
-        if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && app->touching)) { app->releaseInput(); return 0; }
+        if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && (app->touching || app->homePressed))) { app->releaseInput(); return 0; }
     } catch (const std::exception &error) { app->stopControl(); app->post(L"Control failed: " + widen(error.what()), InputStatusMessage); return 0; }
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT && app) {

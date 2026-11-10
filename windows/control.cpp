@@ -57,13 +57,13 @@ void RemoteInput::run(Connection connection, bool usb) {
         if (format.magic != MIOS_INPUT_MAGIC || format.version != MIOS_INPUT_VERSION || format.point_width < 2 || format.point_height < 2 ||
             format.point_width > 65536 || format.point_height > 65536 || format.contacts != 2 ||
             !(format.capabilities & MIOS_INPUT_CAP_TOUCH) ||
-            (format.capabilities & ~(MIOS_INPUT_CAP_TOUCH | MIOS_INPUT_CAP_KEYBOARD)))
+            (format.capabilities & ~(MIOS_INPUT_CAP_TOUCH | MIOS_INPUT_CAP_KEYBOARD | MIOS_INPUT_CAP_HOME)))
             throw std::runtime_error("Unsupported native remote input capabilities");
-        keyboardReady = (format.capabilities & MIOS_INPUT_CAP_KEYBOARD) != 0;
+        capabilities = format.capabilities;
         stream.setTimeout(0);
         uint64_t sequence = 0;
         connected = !stopping.load();
-        if (connected.load()) post(keyboardReady.load() ? L"Control on · keyboard on" : L"Control on · keyboard unavailable");
+        if (connected.load()) post(keyboard() ? L"Control on · keyboard on" : L"Control on · keyboard unavailable");
         Handle heartbeat(CreateWaitableTimerW(nullptr, FALSE, nullptr));
         if (!heartbeat.get()) throw std::runtime_error("Create input liveness event failed");
         auto arm = [&] {

@@ -111,12 +111,32 @@ int serveInput(void) {
             CFRelease(keyboard); keyboard = NULL;
         }
     } else fprintf(stderr, "Create native keyboard unavailable\n");
+    const uint8_t homeDescriptor[] = {
+        0x05,0x0c,0x09,0x01,0xa1,0x01,0x09,0x40,
+        0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02,
+        0x75,0x07,0x95,0x01,0x81,0x03,0xc0
+    };
+    NSDictionary *homeProperties = @{
+        @"ReportDescriptor":[NSData dataWithBytes:homeDescriptor length:sizeof homeDescriptor],
+        @"Product":@"mios Home button", @"Transport":@"Virtual",
+        @"Built-In":@YES, @"PrimaryUsagePage":@12, @"PrimaryUsage":@1
+    };
+    CFTypeRef home = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)homeProperties);
+    if (home) {
+        int status = ready(home);
+        if (status) {
+            fprintf(stderr, "Publish native Home button: %d\n", status);
+            CFRelease(home); home = NULL;
+        }
+    } else fprintf(stderr, "Create native Home button unavailable\n");
+    uint8_t homeState = 0;
     int events = kqueue();
     struct kevent inputEvent;
     EV_SET(&inputEvent, STDIN_FILENO, EVFILT_READ, EV_ADD, 0, 0, NULL);
     if (events < 0 || kevent(events, &inputEvent, 1, NULL, 0, NULL) < 0) {
         int failure = errno;
         if (events >= 0) close(events);
+        if (home) CFRelease(home);
         if (keyboard) CFRelease(keyboard);
         CFRelease(touch); fprintf(stderr, "Register native input readiness: %d\n", failure); return 1;
     }
@@ -124,7 +144,7 @@ int serveInput(void) {
     contacts[0] = contacts[6] = 4; contacts[1] = 1; contacts[7] = 2;
     uint8_t keys[8] = {};
     MIOSWireInputFormat format = {MIOS_INPUT_MAGIC, MIOS_INPUT_VERSION, xMax + 1, yMax + 1, 2,
-        MIOS_INPUT_CAP_TOUCH | (keyboard ? MIOS_INPUT_CAP_KEYBOARD : 0)};
+        MIOS_INPUT_CAP_TOUCH | (keyboard ? MIOS_INPUT_CAP_KEYBOARD : 0) | (home ? MIOS_INPUT_CAP_HOME : 0)};
     result = writeAll(&format, sizeof format);
     uint64_t sequence = 0, deadline = inputTimeNS() + MIOS_INPUT_TIMEOUT_NS;
     while (!result) {
@@ -167,11 +187,22 @@ int serveInput(void) {
                 }
             }
             if (changed) result = report(keyboard, keys, sizeof keys);
+        } else if (input.type == MIOS_INPUT_HOME) {
+            if (!home || input.active || input.x0 || input.y0 || input.x1 || input.y1 || input.key || input.down > 1) { result = EPROTO; break; }
+            if (homeState != input.down) {
+                homeState = (uint8_t)input.down;
+                result = report(home, &homeState, sizeof homeState);
+            }
         } else if (input.type == MIOS_INPUT_RELEASE || input.type == MIOS_INPUT_KEEPALIVE) {
             if (input.active || input.x0 || input.y0 || input.x1 || input.y1 || input.key || input.down) { result = EPROTO; break; }
             if (input.type == MIOS_INPUT_RELEASE) {
                 contacts[0] = contacts[6] = 4; contacts[12] = 0;
                 result = report(touch, contacts, sizeof contacts);
+                if (homeState) {
+                    homeState = 0;
+                    int released = report(home, &homeState, sizeof homeState);
+                    if (!result) result = released;
+                }
                 if (keyboard) {
                     memset(keys, 0, sizeof keys);
                     int released = report(keyboard, keys, sizeof keys);
@@ -192,6 +223,15 @@ int serveInput(void) {
         if (releasedKeys && result) fprintf(stderr, "Release native keys: %d\n", releasedKeys);
         if (!result) result = releasedKeys;
         CFRelease(keyboard);
+    }
+    if (home) {
+        if (homeState) {
+            homeState = 0;
+            int releasedHome = report(home, &homeState, sizeof homeState);
+            if (releasedHome && result) fprintf(stderr, "Release native Home button: %d\n", releasedHome);
+            if (!result) result = releasedHome;
+        }
+        CFRelease(home);
     }
     CFRelease(touch);
     if (result) fprintf(stderr, "Native remote input: %d\n", result);

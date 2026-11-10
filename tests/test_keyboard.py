@@ -15,7 +15,7 @@ class KeyboardContracts(unittest.TestCase):
         self.assertIn("#define MIOS_INPUT_KEY UINT32_C(2)", PROTOCOL)
         self.assertIn("#define MIOS_INPUT_CAP_KEYBOARD UINT32_C(2)", PROTOCOL)
         self.assertIn("static_assert(sizeof(MIOSWireInput) == 32", PROTOCOL)
-        self.assertIn("format.capabilities & MIOS_INPUT_CAP_KEYBOARD", CONTROL)
+        self.assertIn("capabilities = format.capabilities;", CONTROL)
 
     def test_scan_code_mapping_and_modifiers(self):
         match = re.search(r"static constexpr uint8_t scanToHID\[\] = \{([^}]*)\}", WINDOWS)
