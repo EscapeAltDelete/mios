@@ -35,3 +35,6 @@ test-media/
 *.pcap
 *.pcapng
 *.etl
+*.bin
+*.der
+*.crt

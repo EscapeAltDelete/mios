@@ -15,7 +15,7 @@ assert codec in ("h264", "hevc")
 root = Path(destination) / codec
 root.mkdir(parents=True, exist_ok=True)
 deadline = time.monotonic() + 15
-width, height, count, fps = 320, 192, 120
+width, height, count, fps = 320, 192, 120, 60
 
 def run(*args):
     return subprocess.check_output(args, stderr=subprocess.PIPE, timeout=max(.1, deadline - time.monotonic()))
