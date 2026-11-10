@@ -76,8 +76,8 @@ static bool readHeader(HANDLE input, MIOSWireFrame &frame) {
 
 static void validateFrame(const MIOSWireFrame &frame, uint64_t sequence) {
     if (!frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT ||
-        !frame.width || !frame.height || frame.width > 2160 || frame.height > 2160 ||
-        static_cast<uint64_t>(frame.width) * frame.height > 2160u * 1620u || frame.sequence != sequence ||
+        !frame.width || !frame.height || frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        !frame.visible_width || !frame.visible_height || frame.visible_width > frame.width || frame.visible_height > frame.height || !frame.nominal_fps || frame.sequence != sequence ||
         (frame.codec != 0x68766331 && frame.codec != 0x61766331)) throw std::runtime_error("Invalid framed access unit");
 }
 
@@ -244,13 +244,23 @@ int wmain(int argc, wchar_t **argv) {
                                 throw std::runtime_error("A supported capture mode was rejected");
             const MIOSWireMode invalidModes[] = {
                 {0, 2160, 60, 40000000}, {MIOS_CODEC_H264, UINT64_MAX, 60, 40000000},
-                {MIOS_CODEC_H264, 65, 60, 40000000}, {MIOS_CODEC_H264, 2168, 60, 40000000},
-                {MIOS_CODEC_H264, 2160, 0, 40000000}, {MIOS_CODEC_HEVC, 2160, 120, 40000000},
-                {MIOS_CODEC_HEVC, 2160, 60, 0}, {MIOS_CODEC_HEVC, 2160, 60, 200000001}
+                {MIOS_CODEC_H264, 1, 60, 40000000}, {MIOS_CODEC_H264, UINT16_MAX, 60, 40000000},
+                {MIOS_CODEC_H264, 2160, 0, 40000000}, {MIOS_CODEC_HEVC, 2160, UINT32_MAX, 40000000},
+                {MIOS_CODEC_HEVC, 2160, 60, 0}, {MIOS_CODEC_HEVC, 2160, 60, UINT64_MAX}
             };
             for (const auto &mode : invalidModes)
                 if (MIOSModeIsValid(mode)) throw std::runtime_error("An invalid capture mode was accepted");
             std::puts("Mode contract: 36 supported modes and 8 invalid requests passed");
+            for (auto mode : {MIOSWireMode{MIOS_CODEC_H264, 2436, 120, 80000000}, MIOSWireMode{MIOS_CODEC_HEVC, 4320, 240, 300000000}})
+                if (!MIOSModeIsValid(mode)) throw std::runtime_error("A device-independent mode was rejected");
+            if (MIOSScaledWidth(1620, 2160, 1440) != 1080 || MIOSScaledWidth(1125, 2436, 2436) != 1125 ||
+                MIOSCodedDimension(1125) != 1126 || MIOSCodedDimension(2436) != 2436 || MIOSScaledWidth(8000, 4000, 2000) != 4000)
+                throw std::runtime_error("Native aspect ratio or minimal chroma padding is incorrect");
+            auto phone = displayRect(1125, 2436, 1000, 1000, 0, false);
+            uint16_t u = 0, v = 0;
+            if (!displayPoint(phone, 0, phone.right - 1, phone.bottom - 1, u, v, false) || u != 65535 || v != 65535)
+                throw std::runtime_error("Tall-device touch mapping lost a visible edge");
+            std::puts("Device-independent geometry, protocol range and edge mapping contracts passed (not hardware acceptance)");
               const uint16_t corners[4][4] = {{0,0,65535,65535},{0,65535,65535,0},{65535,65535,0,0},{65535,0,0,65535}};
               RECT rect{10, 20, 111, 221};
               for (unsigned rotation = 0; rotation < 4; ++rotation) {

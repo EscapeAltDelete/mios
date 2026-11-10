@@ -161,7 +161,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             }
         }
         if (pin.empty()) {
-            require(pairingWindow != nullptr && requested == MIOS_VIDEO, "Pair this iPad from the video connection first");
+            require(pairingWindow != nullptr && requested == MIOS_VIDEO, "Pair this device from the video connection first");
             uint32_t pair[] = {MIOS_SERVICE_MAGIC, MIOS_PAIR, 0}; rawWrite(pair, sizeof pair);
             char code[40]; require(miosPairCode(session, code), "Create pairing verification code failed");
             std::wstring message = L"Compare this code with the approval shown on your iPad:\n\n";

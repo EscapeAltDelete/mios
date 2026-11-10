@@ -2,8 +2,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define MIOS_FRAME_MAGIC UINT32_C(0x3230494d)
-#define MIOS_BOUNDARY_MAGIC UINT32_C(0x324f494d)
+#define MIOS_CAPTURE_PROTOCOL 5u
+#define MIOS_FRAME_MAGIC UINT32_C(0x3530494d)
+#define MIOS_BOUNDARY_MAGIC UINT32_C(0x354f494d)
 #define MIOS_MAX_ACCESS_UNIT (64u * 1024u * 1024u)
 #define MIOS_CONSUMER_STOP UINT64_MAX
 #define MIOS_CONSUMER_RESOURCES (UINT64_MAX - UINT64_C(1))
@@ -31,9 +32,15 @@ typedef struct {
 
 static inline bool MIOSModeIsValid(MIOSWireMode mode) {
     return (mode.codec == MIOS_CODEC_H264 || mode.codec == MIOS_CODEC_HEVC) &&
-        mode.height >= 64 && mode.height <= 2160 && mode.height % 8 == 0 &&
-        (mode.fps == 30 || mode.fps == 60) && mode.bitrate >= 100000 && mode.bitrate <= 200000000;
+        mode.height >= 2 && mode.height < UINT16_MAX && mode.fps >= 1 && mode.fps <= INT32_MAX &&
+        mode.bitrate >= 1 && mode.bitrate <= UINT32_MAX;
 }
+
+static inline unsigned MIOSScaledWidth(unsigned width, unsigned height, unsigned outputHeight) {
+    return (unsigned)(((uint64_t)width * outputHeight + height / 2) / height);
+}
+
+static inline unsigned MIOSCodedDimension(unsigned visible) { return (visible + 1u) & ~1u; }
 
 // Little-endian fixed headers: frame payload is one Annex B access unit.
 // A boundary uses only magic, zero bytes and the next frame sequence.
@@ -68,6 +75,8 @@ typedef struct {
     uint64_t arrival_ns, encode_start_ns, encode_end_ns;
     uint32_t codec;
     uint16_t width, height;
+    uint16_t visible_width, visible_height;
+    uint32_t nominal_fps;
     uint64_t transform_flags;
     uint32_t keyframe;
     // CICP colour identifiers and the encoded video_full_range_flag.
@@ -76,11 +85,11 @@ typedef struct {
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(MIOSWireFrame) == 72);
+static_assert(sizeof(MIOSWireFrame) == 80);
 static_assert(sizeof(MIOSWireInput) == 32 && sizeof(MIOSWireInputFormat) == 24);
 static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32);
 #else
-_Static_assert(sizeof(MIOSWireFrame) == 72, "Unexpected wire layout");
+_Static_assert(sizeof(MIOSWireFrame) == 80, "Unexpected wire layout");
 _Static_assert(sizeof(MIOSWireInput) == 32 && sizeof(MIOSWireInputFormat) == 24, "Unexpected input layout");
 _Static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32, "Unexpected audio layout");
 #endif

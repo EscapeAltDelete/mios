@@ -156,7 +156,7 @@
             owner.pending = NO;
             owner.refresh.enabled = YES;
             if (!connected) {
-                [owner display:@"No pending pairing request. In Windows, click Connect, then tap Check again. Make sure the iPad mios service is running."];
+                [owner display:@"No pending pairing request. In Windows, click Connect, then tap Check again. Make sure the device mios service is running."];
                 return;
             }
             if (owner.connection >= 0) close(owner.connection);

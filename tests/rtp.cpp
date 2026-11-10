@@ -56,6 +56,7 @@ int main() {
                 source[4] = codec == MIOS_CODEC_HEVC ? 0x26 : 0x65;
                 if (codec == MIOS_CODEC_HEVC) source[5] = 1;
                 MIOSWireFrame frame{}; frame.magic = MIOS_FRAME_MAGIC; frame.sequence = sequence; frame.bytes = static_cast<uint32_t>(source.size()); frame.codec = codec;
+                frame.width = frame.visible_width = 1620; frame.height = frame.visible_height = 2160; frame.nominal_fps = 60;
                 std::vector<std::vector<unsigned char>> packets;
                 check(rtp.send(&frame, sizeof frame, source.data(), frame.bytes, codec, 0, [&](const void *p, int n) {
                     const auto *bytes = static_cast<const unsigned char *>(p); packets.emplace_back(bytes, bytes + n); return true;

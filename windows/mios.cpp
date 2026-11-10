@@ -11,6 +11,8 @@
 #include <shlobj.h>
 #include <uxtheme.h>
 #include <TraceLoggingProvider.h>
+#include <cmath>
+#include <tuple>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.ViewManagement.h>
@@ -35,15 +37,16 @@ enum { VolumeField = 215, MuteField, AudioDeviceField, AudioStatusField, Setting
 
 struct Mode {
     uint32_t codec;
-    unsigned height, fps, bitrate;
+    unsigned width, height, fps, bitrate;
     bool operator==(const Mode &) const = default;
     MIOSWireMode wire() const { return {codec, height, fps, bitrate}; }
+    uint64_t dimensions() const { return static_cast<uint64_t>(width) << 32 | height; }
 };
 
 struct Preferences {
     Connection connection;
     bool usb = true;
-    Mode mode{0x61766331, 2160, 60, 40000000};
+    Mode mode{MIOS_CODEC_H264, 0, 0, 0, 0};
     unsigned rotation = 0;
     bool stretch = false;
     bool mute = false;
@@ -82,6 +85,7 @@ static Preferences load() {
         return GetPrivateProfileIntW(L"mios", name, static_cast<int>(value), configFile().c_str());
     };
     prefs.mode.codec = number(L"codec", prefs.mode.codec);
+    prefs.mode.width = number(L"width", prefs.mode.width);
     prefs.mode.height = number(L"height", prefs.mode.height);
     prefs.mode.fps = number(L"fps", prefs.mode.fps);
     prefs.mode.bitrate = number(L"bitrate", prefs.mode.bitrate);
@@ -99,7 +103,7 @@ static void save(const Preferences &prefs) {
     };
     put(L"host", prefs.connection.host);
     put(L"transport", prefs.usb ? L"usb" : L"lan");
-    put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"height", std::to_wstring(prefs.mode.height));
+    put(L"codec", std::to_wstring(prefs.mode.codec)); put(L"width", std::to_wstring(prefs.mode.width)); put(L"height", std::to_wstring(prefs.mode.height));
     put(L"fps", std::to_wstring(prefs.mode.fps)); put(L"bitrate", std::to_wstring(prefs.mode.bitrate));
     put(L"rotation", std::to_wstring(prefs.rotation)); put(L"stretch", prefs.stretch ? L"1" : L"0");
     put(L"audio_mute", prefs.mute ? L"1" : L"0");
@@ -258,7 +262,9 @@ static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
         throw std::runtime_error("Invalid frame sequence or stream message");
     if (frame.magic == MIOS_BOUNDARY_MAGIC) { if (frame.bytes) throw std::runtime_error("Invalid stream boundary"); return; }
     if (!frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT || !frame.width || !frame.height ||
-        frame.width > 2160 || frame.height > 2160 || static_cast<uint64_t>(frame.width) * frame.height > 2160u * 1620u ||
+        frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        !frame.visible_width || !frame.visible_height || frame.visible_width > frame.width || frame.visible_height > frame.height ||
+        !frame.nominal_fps || frame.nominal_fps > INT32_MAX ||
         (frame.codec != 0x61766331 && frame.codec != 0x68766331)) throw std::runtime_error("Invalid encoded frame layout");
 }
 
@@ -308,39 +314,55 @@ void App::stream(Preferences prefs) {
             { std::lock_guard lock(errorMutex); lastError.clear(); }
             auto capabilities = JsonObject::Parse(widen(line(stream)));
             stream.setTimeout(0);
+            if (capabilities.GetNamedNumber(L"protocol_version", 0) != MIOS_CAPTURE_PROTOCOL)
+                throw std::runtime_error("Update the iOS mios package to match this application before streaming");
+            auto number = [](const JsonObject &object, const wchar_t *name, uint32_t maximum) {
+                double value = object.GetNamedNumber(name);
+                if (!std::isfinite(value) || value < 1 || value > maximum || value != static_cast<uint32_t>(value))
+                    throw std::runtime_error("Device reported an invalid capability value");
+                return static_cast<uint32_t>(value);
+            };
+            auto native = capabilities.GetNamedObject(L"display");
+            unsigned maximumFPS = number(native, L"maximum_fps", INT32_MAX);
+            unsigned nativeWidth = number(native, L"native_width", UINT16_MAX - 1), nativeHeight = number(native, L"native_height", UINT16_MAX - 1);
             std::vector<Mode> available;
             for (auto entry : capabilities.GetNamedArray(L"encoders")) {
                 auto item = entry.GetObject();
                 if (!item.GetNamedBoolean(L"available")) continue;
-                Mode mode{static_cast<uint32_t>(item.GetNamedNumber(L"codec")), static_cast<unsigned>(item.GetNamedNumber(L"height")),
-                    static_cast<unsigned>(item.GetNamedNumber(L"fps")), static_cast<unsigned>(item.GetNamedNumber(L"bitrate"))};
-                if ((mode.codec != 0x61766331 && mode.codec != 0x68766331) ||
-                    (mode.height != 2160 && mode.height != 1440 && mode.height != 960) ||
-                    (mode.fps != 30 && mode.fps != 60) ||
-                    (mode.bitrate != 10000000 && mode.bitrate != 20000000 && mode.bitrate != 40000000))
-                    throw std::runtime_error("Device offered a mode outside the hardware-validated set");
+                Mode mode{number(item, L"codec", UINT32_MAX), number(item, L"width", UINT16_MAX - 1), number(item, L"height", UINT16_MAX - 1),
+                    number(item, L"fps", maximumFPS), number(item, L"bitrate", UINT32_MAX)};
+                if ((mode.codec != MIOS_CODEC_H264 && mode.codec != MIOS_CODEC_HEVC) || mode.width > nativeWidth || mode.height > nativeHeight ||
+                    number(item, L"coded_width", UINT16_MAX - 1) != MIOSCodedDimension(mode.width) ||
+                    number(item, L"coded_height", UINT16_MAX - 1) != MIOSCodedDimension(mode.height))
+                    throw std::runtime_error("Device reported an invalid encoded geometry or codec");
                 available.push_back(mode);
             }
             MIOSWireFrame initial{};
             Video video(videoWindow, cancel.get(), &display);
             try {
                 stream.setActivity(redraw.get(), [&video] { video.redraw(); });
-                std::set<std::pair<uint32_t, unsigned>> supported, rejected;
+                std::set<std::tuple<uint32_t, unsigned, unsigned>> supported, rejected;
                 for (const auto &mode : available) {
-                    auto pair = std::make_pair(mode.codec, mode.height);
+                    auto pair = std::make_tuple(mode.codec, mode.width, mode.height);
                     if (supported.contains(pair) || rejected.contains(pair)) continue;
-                    initial.codec = mode.codec; initial.height = static_cast<uint16_t>(mode.height); initial.width = static_cast<uint16_t>(mode.height * 3 / 4);
+                    initial.codec = mode.codec; initial.height = static_cast<uint16_t>(MIOSCodedDimension(mode.height)); initial.width = static_cast<uint16_t>(MIOSCodedDimension(mode.width));
+                    initial.visible_width = static_cast<uint16_t>(mode.width); initial.visible_height = static_cast<uint16_t>(mode.height); initial.nominal_fps = mode.fps;
                     video.drain();
                     try { video.configure(initial); supported.insert(pair); }
                     catch (const std::exception &) { rejected.insert(pair); }
                 }
-                std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.height}); });
+                std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.width, mode.height}); });
                 if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
                 video.drain();
+                auto preference = [&](const Mode &mode) {
+                    bool saved = mode.codec == prefs.mode.codec && mode.height == prefs.mode.height && mode.fps == prefs.mode.fps &&
+                        mode.bitrate == prefs.mode.bitrate && (!prefs.mode.width || mode.width == prefs.mode.width);
+                    return std::tuple{saved, mode.codec == prefs.mode.codec, static_cast<uint64_t>(mode.width) * mode.height, mode.fps, mode.bitrate};
+                };
+                auto best = std::max_element(available.begin(), available.end(), [&](const Mode &a, const Mode &b) { return preference(a) < preference(b); });
+                std::iter_swap(available.begin(), best); prefs.mode = available.front();
                 auto offered = std::make_unique<std::vector<Mode>>(available);
                 if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
-                if (std::find(available.begin(), available.end(), prefs.mode) == available.end())
-                    throw std::runtime_error("The saved stream setting is unsupported; choose an available configuration");
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 stream.write(modeMessage, sizeof modeMessage);
                 const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
@@ -378,7 +400,7 @@ void App::stream(Preferences prefs) {
                             now = GetTickCount64();
                             if (now >= nextHeartbeat) {
                                 if (clockPending.load()) {
-                                    if (++missed == 2) throw std::runtime_error("The iPad capture service did not answer its connection heartbeat");
+                                    if (++missed == 2) throw std::runtime_error("The device capture service did not answer its connection heartbeat");
                                 } else {
                                     missed = 0;
                                     uint64_t heartbeat[2] = {MIOS_CONSUMER_CLOCK, clockNS()};
@@ -402,9 +424,9 @@ void App::stream(Preferences prefs) {
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
                         post(std::wstring(prefs.usb ? L"USB" : L"LAN") + L" · " + (source.codec == 0x61766331 ? L"H.264 " : L"HEVC ") +
-                            std::to_wstring(rotation % 2 ? source.height : source.width) + L" × " + std::to_wstring(rotation % 2 ? source.width : source.height) + L" · Connected");
+                            std::to_wstring(rotation % 2 ? source.visible_height : source.visible_width) + L" × " + std::to_wstring(rotation % 2 ? source.visible_width : source.visible_height) + L" · Connected");
                         announceFrame = false; announcedTransform = source.transform_flags;
-                        uint64_t geometry = source.width | static_cast<uint64_t>(source.height) << 16 | static_cast<uint64_t>(rotation) << 32;
+                        uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
                         PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
                     }
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
@@ -466,6 +488,9 @@ void App::stream(Preferences prefs) {
                         announceFrame = true;
                         continue;
                     }
+                    if (announceFrame && !std::any_of(available.begin(), available.end(), [&](const Mode &mode) {
+                        return mode.codec == frame.codec && mode.width == frame.visible_width && mode.height == frame.visible_height && mode.fps == frame.nominal_fps;
+                    })) throw std::runtime_error("Frame does not match a negotiated hardware mode");
                     video.configure(frame);
                     auto *bytes = video.input(frame.bytes);
                     stream.read(bytes, frame.bytes);
@@ -495,7 +520,7 @@ void App::stream(Preferences prefs) {
                         else wcscpy_s(outputDuration, L"pending");
                         swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  Output/render/ACK %s",
                             prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC",
-                            sourceRotation(frame.transform_flags) % 2 ? frame.height : frame.width, sourceRotation(frame.transform_flags) % 2 ? frame.width : frame.height,
+                            sourceRotation(frame.transform_flags) % 2 ? frame.visible_height : frame.visible_width, sourceRotation(frame.transform_flags) % 2 ? frame.visible_width : frame.visible_height,
                             (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                             encodeNS / (frames * 1e6), outputDuration);
                         post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = outputFrames = 0;
@@ -609,7 +634,7 @@ void App::audioStream(Preferences prefs) {
             stream.write(&start, sizeof start);
             // A system-audio tap may be silent indefinitely; the 15-second limit is startup-only.
             stream.setTimeout(0);
-            post(L"Audio connected - waiting for iPad samples", AudioStatusMessage);
+            post(L"Audio connected - waiting for device samples", AudioStatusMessage);
         }
         for (;;) {
             if (audioStopRequested.load()) commandAudio();
@@ -647,8 +672,8 @@ void App::audioStream(Preferences prefs) {
             }
         }
         stream.setActivity(nullptr, {}); stream.setCompletion(nullptr, {}); output.stop();
-        if (stream.wait()) throw std::runtime_error("The iPad audio service exited with an error");
-        if (!audioStopRequested.load()) throw std::runtime_error("The iPad ended its audio stream unexpectedly");
+        if (stream.wait()) throw std::runtime_error("The device audio service exited with an error");
+        if (!audioStopRequested.load()) throw std::runtime_error("The device ended its audio stream unexpectedly");
     } catch (const winrt::hresult_error &error) {
         if (!audioStopRequested.load()) post(L"Audio failed: " + std::wstring(error.message()), AudioStatusMessage);
     } catch (const std::exception &error) {
@@ -669,7 +694,7 @@ void App::connect() {
     preferences.connection.host = content(GetDlgItem(window, QuickHost));
     save(preferences);
     if (!preferences.usb && preferences.connection.host.empty()) {
-        SetWindowTextW(status, L"Enter the iPad Wi-Fi IPv4 address above, or choose USB.");
+        SetWindowTextW(status, L"Enter the device Wi-Fi IPv4 address above, or choose USB.");
         SetFocus(GetDlgItem(window, QuickHost)); return;
     }
     if (worker.joinable()) worker.join();
@@ -703,23 +728,23 @@ static LPARAM selected(HWND field) {
 
 void App::fillModes(bool preserveSelection) {
     if (!settings) return;
-    LPARAM current[] = {preferences.mode.codec, preferences.mode.height, preferences.mode.fps, preferences.mode.bitrate};
+    LPARAM current[] = {preferences.mode.codec, static_cast<LPARAM>(preferences.mode.dimensions()), preferences.mode.fps, preferences.mode.bitrate};
     if (preserveSelection) for (int i = 0; i < 4; ++i) {
         LRESULT index = SendMessageW(field(CodecField + i), CB_GETCURSEL, 0, 0);
         current[i] = index == CB_ERR ? -1 : SendMessageW(field(CodecField + i), CB_GETITEMDATA, static_cast<WPARAM>(index), 0);
     }
     for (int id : {CodecField, SizeField, FPSField, BitrateField}) SendMessageW(field(id), CB_RESETCONTENT, 0, 0);
-    std::set<uint32_t> codecs; std::set<unsigned> sizes, rates, bitrates;
+    std::set<uint32_t> codecs; std::set<uint64_t> sizes; std::set<unsigned> rates, bitrates;
     for (const auto &mode : modes) {
         codecs.insert(mode.codec);
         if (mode.codec != current[0]) continue;
-        sizes.insert(mode.height);
-        if (mode.height != current[1]) continue;
+        sizes.insert(mode.dimensions());
+        if (mode.dimensions() != static_cast<uint64_t>(current[1])) continue;
         rates.insert(mode.fps);
         if (mode.fps == current[2]) bitrates.insert(mode.bitrate);
     }
     for (auto codec : codecs) addChoice(field(CodecField), codec == 0x61766331 ? L"H.264" : L"HEVC", codec);
-    for (auto height : sizes) addChoice(field(SizeField), std::to_wstring(height) + L" × " + std::to_wstring(height * 3 / 4) + (height == 2160 ? L" (native)" : L""), height);
+    for (auto size : sizes) addChoice(field(SizeField), std::to_wstring(size >> 32) + L" × " + std::to_wstring(size & UINT32_MAX), static_cast<LPARAM>(size));
     for (auto fps : rates) addChoice(field(FPSField), std::to_wstring(fps) + L" fps", fps);
     for (auto bitrate : bitrates) addChoice(field(BitrateField), std::to_wstring(bitrate / 1000000) + L" Mbps", bitrate);
     for (int i = 0; i < 4; ++i) selectChoice(field(CodecField + i), current[i]);
@@ -733,7 +758,8 @@ void App::apply() {
     next.rotation = static_cast<unsigned>(selected(field(RotationField)));
     next.stretch = selected(field(AspectField)) != 0;
     if (!modes.empty()) {
-        next.mode = {static_cast<uint32_t>(selected(field(CodecField))), static_cast<unsigned>(selected(field(SizeField))),
+        uint64_t size = static_cast<uint64_t>(selected(field(SizeField)));
+        next.mode = {static_cast<uint32_t>(selected(field(CodecField))), static_cast<unsigned>(size >> 32), static_cast<unsigned>(size & UINT32_MAX),
             static_cast<unsigned>(selected(field(FPSField))), static_cast<unsigned>(selected(field(BitrateField)))};
         if (std::find(modes.begin(), modes.end(), next.mode) == modes.end()) throw std::runtime_error("This combination is not supported by both devices");
     }
@@ -1049,7 +1075,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 return 0;
             }
             if ((w & 0xfff0) == AboutCommand) {
-                MessageBoxW(window, L"mios native iPad mirroring\nDeveloped by escapealtdelete.\n\nUses FFmpeg libraries under LGPL version 2.1 or later.\nSource, licences and compatible-library replacement instructions:\ngithub.com/EscapeAltDelete/mios", L"About mios", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(window, L"mios native iOS mirroring\nDeveloped by escapealtdelete.\n\nUses FFmpeg libraries under LGPL version 2.1 or later.\nSource, licences and compatible-library replacement instructions:\ngithub.com/EscapeAltDelete/mios", L"About mios", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
             break;
@@ -1154,7 +1180,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 SelectObject(dc, app->font);
                 SetTextColor(dc, app->dark ? RGB(163,166,177) : RGB(111,115,127));
                 RECT subtitle{scale(21), scale(49), scale(250), scale(69)};
-                DrawTextW(dc, L"iPad mirroring", -1, &subtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(dc, L"iOS mirroring", -1, &subtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old);
                 HPEN separator = CreatePen(PS_SOLID, 1, app->dark ? RGB(58,60,66) : RGB(222,225,231));
                 if (separator) {
@@ -1171,7 +1197,8 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->videoStatus = *text; app->updateStatus(); return 0;
         }
         case ModesMessage: {
-            std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes); app->fillModes(); return 0;
+            std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes);
+            app->preferences.mode = app->modes.front(); save(app->preferences); app->fillModes(); return 0;
         }
         case PerformanceMessage: {
             std::unique_ptr<std::wstring> details(reinterpret_cast<std::wstring *>(l));
@@ -1283,7 +1310,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         refreshHosts(address, app.preferences.connection.host);
         COMBOBOXINFO input{sizeof input};
         if (GetComboBoxInfo(address, &input) && input.hwndItem)
-            SendMessageW(input.hwndItem, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"iPad IPv4"));
+            SendMessageW(input.hwndItem, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Device IPv4"));
         EnableWindow(address, !app.preferences.usb);
         app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
         app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);

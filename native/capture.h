@@ -3,6 +3,13 @@
 #include <stddef.h>
 #include "../common/protocol.h"
 
+typedef struct { unsigned width, height, maximumFPS; } MIOSNativeDisplay;
+const MIOSNativeDisplay *nativeDisplay(void);
+#ifdef __OBJC__
+@class NSDictionary;
+NSDictionary *encoderTransferProperties(unsigned, unsigned);
+#endif
+
 typedef enum { MIOSReadCommand, MIOSReadBitrate, MIOSReadMode, MIOSReadClock } MIOSControlKind;
 typedef union { uint64_t word; MIOSWireMode mode; } MIOSControlData;
 typedef struct {

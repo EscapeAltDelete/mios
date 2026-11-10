@@ -107,8 +107,8 @@ void RemoteInput::run(Connection connection, bool usb) {
         arm(); flush();
         unsigned char unexpected;
         if (stream.read(&unexpected, 1, true)) throw std::runtime_error("Unexpected input service payload");
-        if (stream.wait()) throw std::runtime_error("The iPad input service exited with an error");
-        if (!stopping.load()) throw std::runtime_error("The iPad input service ended unexpectedly");
+        if (stream.wait()) throw std::runtime_error("The device input service exited with an error");
+        if (!stopping.load()) throw std::runtime_error("The device input service ended unexpectedly");
         post(L"Control off");
     } catch (const std::exception &error) {
         if (!aborted.load()) {

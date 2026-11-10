@@ -2,6 +2,10 @@
 
 Native hardware video, optional system audio and touch control from a jailbroken iPad to Windows. One portable Windows executable; one RootHide iPad package.
 
+## v0.5 development
+
+The current package targets64-bit RootHide environments on iOS17or later with the required native display-writeback, VideoToolbox and HID interfaces. There is no model allowlist. A future OS that removes those interfaces, or hardware without a compatible H.264/HEVC encoder/decoder, requires additional engineering rather than an invented capability. SDR hardware video remains the supported colour pipeline.
+
 ## v0.4.2 development preview
 
 Short real-device Wi-Fi checks using an explicitly pre-enrolled development fixture demonstrated displayed hardware-decoded video, actual overlay dragging/tapping, default control, default audio with Windows playback submission, unauthorized-client rejection and temporary-service cleanup. The fixture does not establish first-time pairing or package installation. Detailed evidence stays local.

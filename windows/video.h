@@ -100,7 +100,7 @@ class Video {
     DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
-    UINT width = 0, height = 0, outputWidth = 0, outputHeight = 0;
+    UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
     uint32_t codec = 0;
     bool draining = false, started = false;
     HWND window;
@@ -119,9 +119,9 @@ class Video {
         }
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
         content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        content.InputFrameRate = {60, 1};
+        content.InputFrameRate = {frameRate, 1};
         content.InputWidth = width; content.InputHeight = height;
-        content.OutputFrameRate = {60, 1};
+        content.OutputFrameRate = {frameRate, 1};
         content.OutputWidth = w; content.OutputHeight = h;
         content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         check(video->CreateVideoProcessorEnumerator(&content, &enumerator), "Create native video processor enumerator");
@@ -202,15 +202,19 @@ public:
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
     }
     void configure(const MIOSWireFrame &frame) {
-        if (decoder && frame.codec == codec && frame.width == width && frame.height == height) {
+        if (!frame.width || !frame.height || frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            !frame.visible_width || !frame.visible_height || frame.visible_width > frame.width || frame.visible_height > frame.height ||
+            !frame.nominal_fps || frame.nominal_fps > INT32_MAX) throw std::runtime_error("Invalid hardware video dimensions or frame rate");
+        if (decoder && frame.codec == codec && frame.width == width && frame.height == height &&
+            frame.visible_width == visibleWidth && frame.visible_height == visibleHeight && frame.nominal_fps == frameRate) {
             if (draining) { avcodec_flush_buffers(decoder.get()); draining = false; started = false; }
             return;
         }
         if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
         av_frame_unref(displayed.get()); av_frame_unref(output.get());
         inputViews.clear(); inputTexture.Reset(); decoder.reset();
-        if (width != frame.width || height != frame.height) { processor.Reset(); enumerator.Reset(); }
-        width = frame.width; height = frame.height; codec = frame.codec;
+        if (width != frame.width || height != frame.height || frameRate != frame.nominal_fps) { processor.Reset(); enumerator.Reset(); }
+        width = frame.width; height = frame.height; visibleWidth = frame.visible_width; visibleHeight = frame.visible_height; frameRate = frame.nominal_fps; codec = frame.codec;
         D3D11_VIDEO_DECODER_DESC description{};
         description.Guid = codec == MIOS_CODEC_HEVC ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
         description.SampleWidth = width; description.SampleHeight = height; description.OutputFormat = DXGI_FORMAT_NV12;
@@ -232,7 +236,8 @@ public:
             return AV_PIX_FMT_NONE;
         };
         decoder->width = static_cast<int>(width); decoder->height = static_cast<int>(height);
-        decoder->max_pixels = 2176LL * 2176;
+        decoder->max_pixels = int64_t{D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION} * D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        decoder->framerate = {static_cast<int>(frameRate), 1};
         decoder->thread_count = 1; decoder->thread_type = 0;
         decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
         decoder->pkt_timebase = {1, 1000000000};
@@ -340,9 +345,9 @@ public:
             ++inputViewCreations;
 #endif
         }
-        RECT source = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        RECT source = {0, 0, static_cast<LONG>(visibleWidth), static_cast<LONG>(visibleHeight)};
         unsigned rotation = (sourceRotation(transform) + (display ? display->rotation.load() : 0)) % 4;
-        RECT target = displayRect(width, height, w, h, rotation, display && display->stretch.load());
+        RECT target = displayRect(visibleWidth, visibleHeight, w, h, rotation, display && display->stretch.load());
         videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source);
         videoContext->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &target);
         videoContext->VideoProcessorSetStreamRotation(processor.Get(), 0, TRUE, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(rotation));
