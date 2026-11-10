@@ -52,6 +52,13 @@ assert provenance['exe_sha256'] == expected
 assert provenance['deb_sha256'] == checksums['mios-roothide.deb']
 notes += '\n\n## SHA-256\n\n```text\n' + (root / 'SHA256SUMS.txt').read_text() + '```\n'
 notes += '\n## Build provenance\n\n```json\n' + json.dumps(provenance, indent=2) + '\n```\n'
+notes += ('\n## Source, licences and relinking\n\n'
+    f'[Third-party notices](https://github.com/{repository}/blob/{commit}/THIRD-PARTY-NOTICES.txt), '
+    f'[LGPL decoder build instructions](https://github.com/{repository}/blob/{commit}/windows/ffmpeg.ps1), '
+    f'[licence texts](https://github.com/{repository}/tree/{commit}/licenses), and '
+    f'[relinking documentation](https://github.com/{repository}/blob/{commit}/README.md). '
+    'The complete FFmpeg 9.0.2 corresponding source is available from the FFmpeg project.\n')
+
 releases = request(prefix + 'releases?per_page=100')
 release = next((r for r in releases if r['tag_name'] == tag_name), None)
 assert release is None or release['draft'], 'Published releases and tags are immutable'
@@ -85,7 +92,9 @@ if release is None:
 assert release['draft'], 'Release is already published; never replace public assets'
 assert release['author']['login'].casefold() == 'escapealtdelete'
 existing = {a['name']: a for a in request(prefix + 'releases/' + str(release['id']) + '/assets')}
-assets = names - {'build-provenance.json'}
+# The executable and iPad package are the only direct release downloads.
+# Other inputs remain verified CI evidence and source/relinking documentation.
+assets = {'mios.exe', 'mios-roothide.deb'}
 assert set(existing) <= assets
 for name in sorted(assets):
     asset = existing.get(name)

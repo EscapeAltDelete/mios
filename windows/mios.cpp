@@ -763,7 +763,7 @@ void App::layout() {
     const int dpi = static_cast<int>(GetDpiForWindow(window));
     auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
     const int width = static_cast<int>(rect.right - rect.left);
-    const int gap = scale(10), edge = scale(18);
+    const int edge = scale(18);
     const int top = scale(19), actionHeight = scale(30);
     const int row = scale(74), rowHeight = scale(34);
     // Connection is the primary action; less frequent controls live above it.

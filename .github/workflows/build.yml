@@ -9,6 +9,7 @@ on:
       - 'package/**'
       - 'tests/**'
       - '.github/dependencies.py'
+      - '.github/development.py'
       - '.github/package.py'
       - '.github/workflows/build.yml'
       - 'VERSION'
@@ -58,9 +59,6 @@ jobs:
           cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
           xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64
           xcrun --sdk iphoneos otool -L "$HOME/Downloads/mios/build/mios-capture"
-          cp README.md LICENSE "$HOME/Downloads/mios/build/"
-          cd "$HOME/Downloads/mios/build"
-          zip -X -9 mios-ipad.zip mios-capture capture.entitlements version.txt README.md LICENSE
       - name: Test native output with real nonblocking pipes
         run: |
           xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation tests/native_io.m native/io.m -o "$HOME/Downloads/mios/build/mios-io-test"
@@ -88,7 +86,6 @@ jobs:
             ~/Downloads/mios/build/mios-roothide.deb
             ~/Downloads/mios/build/capture.entitlements
             ~/Downloads/mios/build/version.txt
-            ~/Downloads/mios/build/mios-ipad.zip
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
@@ -351,9 +348,30 @@ jobs:
             ~/Downloads/mios/build/mios-trace-test.exe
             ~/Downloads/mios/build/mios-licenses.zip
             ~/Downloads/mios/build/build-provenance.json
-            ~/Downloads/mios/build/mios-ipad.zip
             ~/Downloads/mios/build/SHA256SUMS.txt
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
 
+
+  development-downloads:
+    name: Publish direct development downloads
+    if: ${{ !inputs.native_only }}
+    needs: [native, package, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-app
+          path: build-assets
+      - name: Publish two direct binaries as immutable development prerelease
+        env:
+          MIOS_RELEASE_TOKEN: ${{ secrets.MIOS_RELEASE_TOKEN }}
+        run: python3 .github/development.py
