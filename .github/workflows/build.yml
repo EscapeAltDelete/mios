@@ -155,8 +155,8 @@ jobs:
         id: ffmpeg
         shell: pwsh
         run: |
-          $env:MIOS_VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version '[18.11,18.12)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
-          if (-not $env:MIOS_VS) { throw 'Required Visual Studio 18.11 installation with MSVC 14.44 is absent' }
+          $env:MIOS_VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 Microsoft.VisualStudio.Component.Windows11SDK.26100 -property installationPath
+          if (-not $env:MIOS_VS) { throw 'Required MSVC 14.44 and Windows SDK 26100 installation is absent' }
           & ./windows/ffmpeg.ps1 -VisualStudio $env:MIOS_VS
           "MIOS_VS=$env:MIOS_VS" >> $env:GITHUB_ENV
           "MIOS_FFMPEG=$env:MIOS_FFMPEG" >> $env:GITHUB_ENV
