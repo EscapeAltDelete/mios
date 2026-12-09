@@ -476,10 +476,12 @@ void App::stream(Preferences prefs) {
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
-                    uint64_t ackBegin = diagnostics ? clockNS() : 0;
-                    if (!disconnect.load()) stream.write(&decoded, sizeof decoded);
-                    TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
-                        TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
+                    if (prefs.usb && !disconnect.load()) {
+                        uint64_t ackBegin = diagnostics ? clockNS() : 0;
+                        stream.write(&decoded, sizeof decoded);
+                        TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                            TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
+                    }
                     if (diagnostics) {
                         uint64_t begin = 0, end = 0, frequency = 0;
                         auto state = video.gpuTiming(begin, end, frequency);
