@@ -25,6 +25,7 @@
 
 using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
+constexpr uint64_t CaptureResourcesKeyword = 1;
 constexpr UINT AboutCommand = 0x1ff0, ForgetCommand = 0x1fe0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
@@ -274,6 +275,7 @@ void App::stream(Preferences prefs) {
     std::string lastError;
     std::mutex errorMutex;
     std::atomic<uint64_t> clockPending{0};
+    std::atomic<bool> showCaptureResources{false};
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
@@ -292,6 +294,25 @@ void App::stream(Preferences prefs) {
             if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
             if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
                 auto values = JsonObject::Parse(widen(text.substr(15)));
+                auto counter = [&](const wchar_t *name) {
+                    double value = values.GetNamedNumber(name);
+                    if (!(value >= 0 && value < 0x1p64 && value == std::floor(value)))
+                        throw std::runtime_error("Invalid native capture counter");
+                    return static_cast<uint64_t>(value);
+                };
+                TraceLoggingWrite(trace, "CaptureResources", TraceLoggingLevel(5), TraceLoggingKeyword(CaptureResourcesKeyword),
+                    TraceLoggingUInt64(counter(L"native_ns"), "native_ns"),
+                    TraceLoggingUInt64(counter(L"footprint_bytes"), "footprint_bytes"),
+                    TraceLoggingUInt64(counter(L"user_cpu_ns") + counter(L"system_cpu_ns"), "cpu_ns"),
+                    TraceLoggingUInt64(counter(L"capture_callbacks"), "capture_callbacks"),
+                    TraceLoggingUInt64(counter(L"submitted"), "submitted"),
+                    TraceLoggingUInt64(counter(L"completed"), "completed"),
+                    TraceLoggingUInt64(counter(L"acknowledged"), "acknowledged"),
+                    TraceLoggingUInt64(counter(L"inflight"), "inflight"),
+                    TraceLoggingUInt64(counter(L"skipped_credits"), "skipped_credits"),
+                    TraceLoggingUInt64(counter(L"skipped_submitting"), "skipped_submitting"),
+                    TraceLoggingUInt64(counter(L"encoder_dropped"), "encoder_dropped"));
+                if (!showCaptureResources.exchange(false)) return;
                 wchar_t details[768];
                 swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\n%ls: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
                     values.GetNamedNumber(L"footprint_bytes") / 1048576.0,
@@ -395,10 +416,13 @@ void App::stream(Preferences prefs) {
                                 uint64_t packet[5] = {MIOS_CONSUMER_MODE, mode.codec, mode.height, mode.fps, mode.bitrate};
                                 stream.write(packet, sizeof packet);
                             }
-                            if (requestResources.exchange(false)) {
-                                uint64_t request = MIOS_CONSUMER_RESOURCES; stream.write(&request, sizeof request);
-                            }
                             now = GetTickCount64();
+                            const bool showResources = requestResources.exchange(false);
+                            if (showResources) showCaptureResources = true;
+                            if (showResources || (now >= nextHeartbeat && TraceLoggingProviderEnabled(trace, 5, CaptureResourcesKeyword))) {
+                                uint64_t request = MIOS_CONSUMER_RESOURCES; stream.write(&request, sizeof request);
+                                now = GetTickCount64();
+                            }
                             if (now >= nextHeartbeat) {
                                 if (clockPending.load()) {
                                     if (++missed == 2) throw std::runtime_error("The device capture service did not answer its connection heartbeat");
