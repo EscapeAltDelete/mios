@@ -26,6 +26,7 @@
 using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
 constexpr uint64_t CaptureResourcesKeyword = 1;
+constexpr uint64_t CaptureCreditTimingKeyword = 2;
 constexpr UINT AboutCommand = 0x1ff0, ForgetCommand = 0x1fe0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
@@ -269,6 +270,13 @@ static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
         (frame.codec != 0x61766331 && frame.codec != 0x68766331)) throw std::runtime_error("Invalid encoded frame layout");
 }
 
+static uint64_t nativeCounter(const JsonObject &values, const wchar_t *name) {
+    double value = values.GetNamedNumber(name);
+    if (!(value >= 0 && value < 0x1p64 && value == std::floor(value)))
+        throw std::runtime_error("Invalid native capture counter");
+    return static_cast<uint64_t>(value);
+}
+
 void App::stream(Preferences prefs) {
     bool apartment = false;
     std::thread controller;
@@ -283,6 +291,22 @@ void App::stream(Preferences prefs) {
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
             }
+            if (TraceLoggingProviderEnabled(trace, 5, CaptureCreditTimingKeyword)) {
+                if (text.starts_with("MIOS_ACK ")) {
+                    auto values = JsonObject::Parse(widen(text.substr(9)));
+                    TraceLoggingWrite(trace, "NativeCreditReturned", TraceLoggingLevel(5), TraceLoggingKeyword(CaptureCreditTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(values, L"sequence"), "source_sequence"),
+                        TraceLoggingUInt64(nativeCounter(values, L"native_ns"), "native_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"inflight"), "inflight"));
+                } else if (text.starts_with("MIOS_EXPORT ")) {
+                    auto values = JsonObject::Parse(widen(text.substr(12)));
+                    TraceLoggingWrite(trace, "NativeAccessUnitExported", TraceLoggingLevel(5), TraceLoggingKeyword(CaptureCreditTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(values, L"sequence"), "source_sequence"),
+                        TraceLoggingUInt64(nativeCounter(values, L"begin_ns"), "begin_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"end_ns"), "end_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"bytes"), "bytes"));
+                }
+            }
             constexpr std::string_view clockPrefix = "MIOS_CLOCK {\"client_ns\":";
             if (text.starts_with(clockPrefix)) {
                 uint64_t echoed = 0;
@@ -294,12 +318,7 @@ void App::stream(Preferences prefs) {
             if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
             if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
                 auto values = JsonObject::Parse(widen(text.substr(15)));
-                auto counter = [&](const wchar_t *name) {
-                    double value = values.GetNamedNumber(name);
-                    if (!(value >= 0 && value < 0x1p64 && value == std::floor(value)))
-                        throw std::runtime_error("Invalid native capture counter");
-                    return static_cast<uint64_t>(value);
-                };
+                auto counter = [&](const wchar_t *name) { return nativeCounter(values, name); };
                 TraceLoggingWrite(trace, "CaptureResources", TraceLoggingLevel(5), TraceLoggingKeyword(CaptureResourcesKeyword),
                     TraceLoggingUInt64(counter(L"native_ns"), "native_ns"),
                     TraceLoggingUInt64(counter(L"footprint_bytes"), "footprint_bytes"),
