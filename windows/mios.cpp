@@ -305,6 +305,13 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(nativeCounter(values, L"begin_ns"), "begin_ns"),
                         TraceLoggingUInt64(nativeCounter(values, L"end_ns"), "end_ns"),
                         TraceLoggingUInt64(nativeCounter(values, L"bytes"), "bytes"));
+                } else if (text.starts_with("MIOS_RELAY ")) {
+                    auto values = JsonObject::Parse(widen(text.substr(11)));
+                    TraceLoggingWrite(trace, "NativeDatagramsSent", TraceLoggingLevel(5), TraceLoggingKeyword(CaptureCreditTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(values, L"sequence"), "source_sequence"),
+                        TraceLoggingUInt64(nativeCounter(values, L"begin_ns"), "begin_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"end_ns"), "end_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"delivered"), "delivered"));
                 }
             }
             constexpr std::string_view clockPrefix = "MIOS_CLOCK {\"client_ns\":";

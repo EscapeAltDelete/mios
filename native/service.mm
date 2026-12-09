@@ -23,6 +23,8 @@
 #include <set>
 #include <memory>
 #include <chrono>
+#include <cstdio>
+#include <time.h>
 extern char **environ;
 
 static volatile sig_atomic_t terminateService, reloadClients, reapClients;
@@ -308,7 +310,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     std::vector<unsigned char> outgoing, incoming, media, workerControl, requests;
     size_t sent = 0, written = 0;
     bool outputOpen = true, errorsOpen = true, networkOpen = true;
-    bool finishInput = false;
+    bool finishInput = false, relayDiagnostics = false, statusLineOpen = false;
     unsigned startup = channel == MIOS_VIDEO ? 2u : 0u;
     unsigned formatRemaining = channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
     std::unique_ptr<SecureRTP> security;
@@ -353,6 +355,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             uint64_t value; std::memcpy(&value, workerControl.data(), 8);
                             size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK || value == MIOS_CONSUMER_BITRATE ? 16 : 8;
                             if (workerControl.size() < length) break;
+                            if (value == MIOS_CONSUMER_DIAGNOSTICS) relayDiagnostics = true;
                             if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
                             workerControl.erase(workerControl.begin(), workerControl.begin() + length);
                         }
@@ -377,7 +380,11 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 if (!count) { open = false; continue; }
                 if (count < 0) { require(errno == EINTR || errno == EAGAIN, "Read native worker output"); continue; }
                 outgoing.clear(); sent = 0;
-                if (index == 3 || !dtls) { record(outgoing, index == 3 ? MIOS_STATUS : MIOS_DATA, bytes, static_cast<unsigned>(count)); continue; }
+                if (index == 3 || !dtls) {
+                    if (index == 3) statusLineOpen = bytes[count - 1] != '\n';
+                    record(outgoing, index == 3 ? MIOS_STATUS : MIOS_DATA, bytes, static_cast<unsigned>(count));
+                    continue;
+                }
                 unsigned at = 0;
                 if (startup) {
                     while (at < static_cast<unsigned>(count) && startup) if (bytes[at++] == '\n') --startup;
@@ -401,9 +408,24 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         } else {
                             MIOSWireAudioBlock block; std::memcpy(&block, media.data(), sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
+                        uint64_t sendBegin = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
                         bool delivered = sender->send(media.data(), static_cast<unsigned>(header), media.data() + header, size, codec, timestamp,
                             [&](const void *p, int n) { return send(udp, p, static_cast<size_t>(n), 0) == n; });
-                        if (channel == MIOS_VIDEO) { command(seq); if (!delivered) command(MIOS_CONSUMER_KEYFRAME); }
+                        if (channel == MIOS_VIDEO) {
+                            uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                            command(seq);
+                            if (!delivered) command(MIOS_CONSUMER_KEYFRAME);
+                            // Relay lines must not split an in-progress worker status line.
+                            if (relayDiagnostics && !statusLineOpen) {
+                                char timing[192];
+                                int length = std::snprintf(timing, sizeof timing,
+                                    "MIOS_RELAY {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"delivered\":%u}\n",
+                                    static_cast<unsigned long long>(seq), static_cast<unsigned long long>(sendBegin),
+                                    static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered));
+                                require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format media relay timing failed");
+                                record(outgoing, MIOS_STATUS, timing, static_cast<unsigned>(length));
+                            }
+                        }
                     }
                     media.erase(media.begin(), media.begin() + header + size);
                 }
