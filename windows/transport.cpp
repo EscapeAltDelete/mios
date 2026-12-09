@@ -193,6 +193,11 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             responseTimeout = 8000;
             uint32_t port = 0; rawRead(&port, sizeof port); require(port > 0 && port <= 65535, "Invalid authenticated DTLS port");
             datagram = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); require(datagram != INVALID_SOCKET, "Create media datagram socket failed");
+            if (requested == MIOS_VIDEO) {
+                constexpr int receiveBuffer = 512 * 1024;
+                if (setsockopt(datagram, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&receiveBuffer), sizeof receiveBuffer) == SOCKET_ERROR)
+                    throw std::runtime_error("Set video datagram receive capacity failed: socket error " + std::to_string(WSAGetLastError()));
+            }
             endpoint.sin_port = htons(static_cast<u_short>(port)); require(connect(datagram, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0, "Connect DTLS media failed");
             udpReady.reset(WSACreateEvent());
             require(udpReady.get() != WSA_INVALID_EVENT && WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_WRITE | FD_CLOSE) == 0, "Watch media datagrams failed");
