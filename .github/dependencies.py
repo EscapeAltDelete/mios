@@ -38,13 +38,17 @@ run('perl', 'Configure', 'VC-WIN64A' if target == 'windows' else 'ios64-xcrun',
     '--prefix=' + str(install), '--libdir=lib', cwd=openssl)
 run('nmake' if target == 'windows' else 'make', *([] if target == 'windows' else ['-j4']), cwd=openssl)
 run('nmake' if target == 'windows' else 'make', 'install_sw', cwd=openssl)
-options = ['-DBUILD_SHARED_LIBS=OFF', '-DENABLE_OPENSSL=OFF', '-DLIBSRTP_TEST_APPS=OFF', '-DBUILD_TESTING=OFF',
+options = ['-DBUILD_SHARED_LIBS=OFF', '-DLIBSRTP_TEST_APPS=OFF', '-DBUILD_TESTING=OFF',
            '-DCMAKE_INSTALL_PREFIX=' + str(install), '-DCMAKE_BUILD_TYPE=Release']
 if target == 'windows':
-    options += ['-G', 'NMake Makefiles', '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded']
+    options += ['-DENABLE_OPENSSL=OFF', '-G', 'NMake Makefiles', '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
+                '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded']
 else:
     options += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_SYSROOT=iphoneos',
-                '-DCMAKE_OSX_DEPLOYMENT_TARGET=17.0', '-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO']
+                '-DCMAKE_OSX_DEPLOYMENT_TARGET=17.0', '-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO',
+                '-DENABLE_OPENSSL=ON', '-DOPENSSL_INCLUDE_DIR=' + str(install / 'include'),
+                '-DOPENSSL_CRYPTO_LIBRARY=' + str(install / 'lib/libcrypto.a'),
+                '-DOPENSSL_SSL_LIBRARY=' + str(install / 'lib/libssl.a')]
 run('cmake', '-S', str(root / 'libsrtp-2.8.1'), '-B', str(root / 'srtp-build'), *options)
 run('cmake', '--build', str(root / 'srtp-build'), '--config', 'Release', '--parallel', '4')
 run('cmake', '--install', str(root / 'srtp-build'), '--config', 'Release')
