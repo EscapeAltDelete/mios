@@ -111,6 +111,15 @@ class NativeWindowsUIContracts(unittest.TestCase):
         transport = (Path(__file__).resolve().parents[1] / "windows" / "transport.cpp").read_text(encoding="utf-8")
         self.assertIn("connectUSB(connection.usbDevice, stop)", transport)
 
+    def test_native_pinch_and_wheel_use_touch_contacts(self):
+        controls = section(SOURCE, "static LRESULT CALLBACK videoProc(", "static uint16_t keyUsage(")
+        gesture = section(SOURCE, "bool App::gestureInput(", "void App::startAudio()")
+        for event in ("WM_GESTURE", "GID_ZOOM", "WM_MOUSEWHEEL", "WM_MOUSEHWHEEL", "WheelReleaseTimer"):
+            self.assertIn(event, controls)
+        self.assertIn("packet.active = radius ? 3 : 1", gesture)
+        self.assertIn("displayPoint(rect, rotation, point.x + radius", gesture)
+        self.assertNotIn("VK_CONTROL", controls.split("WM_LBUTTONDOWN", 1)[1].split("WM_MOUSEMOVE", 1)[0])
+
     def test_regression_fixture_catches_removed_audio_or_emergency_lock(self):
         altered = SOURCE.replace("app->startControl(); app->startAudio(); return 0;",
                                  "app->startControl(); return 0;", 1)

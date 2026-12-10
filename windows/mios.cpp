@@ -34,6 +34,8 @@ constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMe
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
 constexpr UINT GeometryMessage = WM_APP + 10, ThemeChangedMessage = WM_APP + 11;
 constexpr UINT UsbDevicesMessage = WM_APP + 12;
+constexpr UINT_PTR WheelReleaseTimer = 1;
+constexpr UINT WheelReleaseMs = 100;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, NewSessionButton, UsbRefreshButton };
 enum { QuickTransport = 150, QuickHost, QuickUsb };
 enum { TransportField = 200, HostField, CodecField = 205, SizeField,
@@ -226,7 +228,13 @@ struct App {
     std::wstring audioStatus = L"Audio off";
     std::unique_ptr<RemoteInput> input;
     uint64_t sourceGeometry = 0;
-    bool touching = false, pinching = false, homePressed = false, controlRestart = false, controlSuppressed = false;
+    bool touching = false, homePressed = false, controlRestart = false, controlSuppressed = false;
+    enum class Gesture { None, Scroll, Pinch };
+    Gesture gesture = Gesture::None;
+    POINT gesturePoint{};
+    double pinchRadius = 0;
+    DWORD zoomDistance = 0;
+    uint64_t wheelDeadline = 0;
     unsigned controlRetries = 0, audioRetries = 0;
     std::wstring videoStatus, controlStatus;
 
@@ -269,7 +277,10 @@ struct App {
     void startControl();
     void stopControl(bool abort = false);
     void releaseInput();
+    void endGesture(bool release = true);
+    RECT touchRect(unsigned &rotation) const;
     bool touch(LONG, LONG, bool down, bool move = false);
+    bool gestureInput(POINT, LONG, LONG, double scale = 0);
     void updateStatus() { SetWindowTextW(status, controlStatus.empty() ? videoStatus.c_str() : (videoStatus + L" · " + controlStatus).c_str()); }
     void stop() {
         if (!running) return;
@@ -650,29 +661,93 @@ void App::startControl() {
 }
 
 void App::stopControl(bool abort) {
-    controlRestart = false; touching = false; pinching = false; homePressed = false;
+    controlRestart = false; touching = false; homePressed = false;
+    endGesture(false);
     if (GetCapture() == videoWindow) ReleaseCapture();
     if (input) input->stop(abort);
 }
 
 void App::releaseInput() {
-    touching = false; pinching = false; homePressed = false;
+    touching = false; homePressed = false;
+    endGesture(false);
     if (input) { MIOSWireInput packet{}; packet.type = MIOS_INPUT_RELEASE; input->send(packet); }
     if (GetCapture() == videoWindow) ReleaseCapture();
 }
 
-bool App::touch(LONG x, LONG y, bool down, bool move) {
-    if (!input || !input->active() || !sourceGeometry) return false;
+RECT App::touchRect(unsigned &rotation) const {
     unsigned width = static_cast<unsigned>(sourceGeometry & 0xffff), height = static_cast<unsigned>((sourceGeometry >> 16) & 0xffff);
-    unsigned rotation = (static_cast<unsigned>(sourceGeometry >> 32) + display.rotation.load()) % 4;
+    rotation = (static_cast<unsigned>(sourceGeometry >> 32) + display.rotation.load()) % 4;
     RECT client;
     if (!GetClientRect(videoWindow, &client)) throw std::runtime_error("Read touch presentation dimensions failed");
-    RECT rect = displayRect(width, height, static_cast<unsigned>(client.right), static_cast<unsigned>(client.bottom), rotation, display.stretch.load());
+    return displayRect(width, height, static_cast<unsigned>(client.right), static_cast<unsigned>(client.bottom), rotation, display.stretch.load());
+}
+
+bool App::touch(LONG x, LONG y, bool down, bool move) {
+    if (!input || !input->active() || !sourceGeometry) return false;
+    unsigned rotation;
+    RECT rect = touchRect(rotation);
     MIOSWireInput packet{}; packet.type = MIOS_INPUT_TOUCH;
     if (!displayPoint(rect, rotation, x, y, packet.x0, packet.y0, touching)) return false;
-    packet.active = down ? (pinching ? 3 : 1) : 0;
-    packet.x1 = static_cast<uint16_t>(65535 - packet.x0); packet.y1 = static_cast<uint16_t>(65535 - packet.y0);
+    packet.active = down ? 1 : 0;
     return input->send(packet, move);
+}
+
+void App::endGesture(bool release) {
+    if (wheelDeadline) { KillTimer(videoWindow, WheelReleaseTimer); wheelDeadline = 0; }
+    zoomDistance = 0;
+    Gesture previous = std::exchange(gesture, Gesture::None);
+    if (previous != Gesture::None && release && input && sourceGeometry) {
+        unsigned rotation;
+        RECT rect = touchRect(rotation);
+        LONG radius = previous == Gesture::Pinch ? std::lround(pinchRadius) : 0;
+        MIOSWireInput packet{}; packet.type = MIOS_INPUT_TOUCH;
+        displayPoint(rect, rotation, gesturePoint.x - radius, gesturePoint.y, packet.x0, packet.y0, true);
+        if (radius) displayPoint(rect, rotation, gesturePoint.x + radius, gesturePoint.y, packet.x1, packet.y1, true);
+        input->send(packet);
+    }
+}
+
+bool App::gestureInput(POINT anchor, LONG dx, LONG dy, double scale) {
+    if (!input || !input->active() || !sourceGeometry || touching || homePressed) return false;
+    unsigned rotation;
+    RECT rect = touchRect(rotation);
+    if (rect.right - rect.left < 5 || rect.bottom - rect.top < 5) return false;
+    LONG maxX = rect.right - rect.left - 1, maxY = rect.bottom - rect.top - 1;
+    dx = (std::clamp)(dx, -maxX, maxX);
+    dy = (std::clamp)(dy, -maxY, maxY);
+    const Gesture kind = scale ? Gesture::Pinch : Gesture::Scroll;
+    if (gesture != Gesture::None && gesture != kind) endGesture();
+    bool start = gesture == Gesture::None;
+    if (start && !PtInRect(&rect, anchor)) return false;
+    auto packetAt = [&](POINT point, LONG radius) {
+        MIOSWireInput packet{}; packet.type = MIOS_INPUT_TOUCH; packet.active = radius ? 3 : 1;
+        displayPoint(rect, rotation, point.x - radius, point.y, packet.x0, packet.y0, true);
+        if (radius) displayPoint(rect, rotation, point.x + radius, point.y, packet.x1, packet.y1, true);
+        return packet;
+    };
+    if (kind == Gesture::Pinch) {
+        if (start) gesturePoint = anchor;
+        LONG limit = pinchLimit(rect, gesturePoint);
+        if (start) {
+            pinchRadius = (std::max)(1.0, limit * .4);
+            if (!input->send(packetAt(gesturePoint, std::lround(pinchRadius)))) return false;
+            gesture = kind;
+        }
+        pinchRadius = (std::clamp)(pinchRadius * scale, 1.0, static_cast<double>(limit));
+        return input->send(packetAt(gesturePoint, std::lround(pinchRadius)), true);
+    }
+    if (!start && !PtInRect(&rect, {gesturePoint.x + dx, gesturePoint.y + dy})) {
+        endGesture();
+        start = true;
+    }
+    if (start) {
+        gesturePoint = {(std::clamp)(anchor.x, rect.left - (std::min)(0L, dx), rect.right - 1 - (std::max)(0L, dx)),
+            (std::clamp)(anchor.y, rect.top - (std::min)(0L, dy), rect.bottom - 1 - (std::max)(0L, dy))};
+        if (!input->send(packetAt(gesturePoint, 0))) return false;
+        gesture = kind;
+    }
+    gesturePoint.x += dx; gesturePoint.y += dy;
+    return input->send(packetAt(gesturePoint, 0), true);
 }
 
 void App::startAudio() {
@@ -1088,6 +1163,7 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
             if (!app->input->home()) { app->post(L"Home button unavailable in the installed device component", InputStatusMessage); return 0; }
             SetFocus(window);
             if (app->touching) app->releaseInput();
+            else app->endGesture();
             MIOSWireInput button{}; button.type = MIOS_INPUT_HOME; button.down = 1;
             if (app->input->send(button)) { app->homePressed = true; SetCapture(window); }
             return 0;
@@ -1097,26 +1173,66 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
             app->input->send(button); app->homePressed = false; ReleaseCapture(); return 0;
         }
         if (message == WM_LBUTTONDOWN && !app->homePressed && app->input && app->input->active()) {
-            app->pinching = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            app->endGesture();
             if (app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true)) { app->touching = true; SetFocus(window); SetCapture(window); }
             return 0;
         }
         if (message == WM_MOUSEMOVE && app->touching) { app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), true, true); return 0; }
-        if (message == WM_MOUSEWHEEL && app->input && app->input->active() && !app->touching && !app->homePressed) {
+        if (message == WM_TIMER && w == WheelReleaseTimer) {
+            if (app->wheelDeadline && GetTickCount64() >= app->wheelDeadline) app->endGesture();
+            return 0;
+        }
+        if (message == WM_GESTURENOTIFY) {
+            GESTURECONFIG config{GID_ZOOM, GC_ZOOM, 0};
+            if (!SetGestureConfig(window, 0, 1, &config, sizeof config))
+                throw std::runtime_error("Configure native pinch gesture failed");
+        }
+        if (message == WM_GESTURE) {
+            GESTUREINFO info{sizeof info};
+            auto handle = reinterpret_cast<HGESTUREINFO>(l);
+            if (GetGestureInfo(handle, &info) && info.dwID == GID_ZOOM && app->input && app->input->active()) {
+                CloseGestureInfoHandle(handle);
+                POINT center{info.ptsLocation.x, info.ptsLocation.y};
+                if (!ScreenToClient(window, &center)) throw std::runtime_error("Map pinch center failed");
+                DWORD distance = LODWORD(info.ullArguments);
+                if (info.dwFlags & GF_BEGIN) {
+                    if (app->touching) {
+                        app->touch(center.x, center.y, false);
+                        app->touching = false;
+                        if (GetCapture() == window) ReleaseCapture();
+                    }
+                    app->endGesture();
+                }
+                if (distance) {
+                    double scale = app->zoomDistance ? static_cast<double>(distance) / app->zoomDistance : 1;
+                    if (app->gestureInput(center, 0, 0, scale)) app->zoomDistance = distance;
+                }
+                if (info.dwFlags & GF_END) app->endGesture();
+                return 0;
+            }
+        }
+        if ((message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && app->input && app->input->active() &&
+            !app->touching && !app->homePressed && !app->zoomDistance) {
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (!ScreenToClient(window, &point)) throw std::runtime_error("Map wheel position failed");
-            RECT rect; if (!GetClientRect(window, &rect)) throw std::runtime_error("Read wheel gesture bounds failed");
-            LONG delta = MulDiv(GET_WHEEL_DELTA_WPARAM(w), std::max(1L, rect.bottom / 4), WHEEL_DELTA);
-            if (app->touch(point.x, point.y, true)) {
-                app->touching = true;
-                app->touch(point.x, point.y - delta, true, true);
-                app->touch(point.x, point.y - delta, false);
-                app->touching = false;
+            const int delta = GET_WHEEL_DELTA_WPARAM(w);
+            if (!delta) return 0;
+            const bool horizontal = message == WM_MOUSEHWHEEL;
+            // Windows can deliver a touchpad pinch as a wheel message with MK_CONTROL set.
+            const bool zoom = !horizontal && (GET_KEYSTATE_WPARAM(w) & MK_CONTROL);
+            const int pixels = MulDiv(48, static_cast<int>(GetDpiForWindow(window)), 96);
+            LONG movement = MulDiv(delta, pixels, WHEEL_DELTA);
+            if (!movement) movement = delta < 0 ? -1 : 1;
+            double scale = zoom ? std::exp2(delta / (6.0 * WHEEL_DELTA)) : 0;
+            if (app->gestureInput(point, horizontal ? -movement : 0, horizontal ? 0 : movement, scale)) {
+                if (!SetTimer(window, WheelReleaseTimer, WheelReleaseMs, nullptr))
+                    throw std::runtime_error("Schedule wheel gesture release failed");
+                app->wheelDeadline = GetTickCount64() + WheelReleaseMs;
             }
             return 0;
         }
         if (message == WM_LBUTTONUP && app->touching) {
-            app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); app->touching = false; app->pinching = false; ReleaseCapture(); return 0;
+            app->touch(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); app->touching = false; ReleaseCapture(); return 0;
         }
         if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && (app->touching || app->homePressed))) { app->releaseInput(); return 0; }
     } catch (const std::exception &error) { app->stopControl(); app->post(L"Control failed: " + widen(error.what()), InputStatusMessage); return 0; }

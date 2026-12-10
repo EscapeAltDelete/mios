@@ -12,4 +12,6 @@ USB requires Apple's official Windows device software. Wi-Fi works independently
 
 Click **New session** to open another independent mirror window. Mix USB and Wi-Fi devices, or open several sessions on the same transport. Click **Refresh USB** after attaching another device if it hasn't appeared yet.
 
+Use the wheel or a two-finger scroll over the mirror to scroll remotely. A Windows pinch gesture sends two touches to the iOS app under the pointer. Zoom is available in views that support pinch-to-zoom on the device.
+
 Third-party licences, exact dependency-source links and compatible decoder-library replacement instructions are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and embedded in the downloads.

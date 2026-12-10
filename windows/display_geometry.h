@@ -25,3 +25,10 @@ inline bool displayPoint(const RECT &rect, unsigned rotation, LONG x, LONG y, ui
     }
     return true;
 }
+
+inline LONG pinchLimit(const RECT &rect, POINT &center) {
+    LONG width = rect.right - rect.left;
+    LONG margin = (std::clamp)(width / 12, 1L, 24L);
+    center.x = (std::clamp)(center.x, rect.left + margin, rect.right - 1 - margin);
+    return (std::min)(center.x - rect.left, rect.right - 1 - center.x);
+}
