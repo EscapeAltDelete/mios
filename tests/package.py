@@ -1,4 +1,5 @@
 """Inspect the complete Debian archive and unpack it with real dpkg in an isolated root."""
+import hashlib
 import io
 import plistlib
 import os
@@ -21,6 +22,7 @@ def expired(*_):
 signal.signal(signal.SIGALRM, expired)
 signal.alarm(15)
 package = Path(sys.argv[1]).resolve()
+expected_capture = Path(sys.argv[2]).read_text(encoding="ascii").strip()
 root = Path(__file__).resolve().parent.parent
 
 def run(*args):
@@ -48,6 +50,8 @@ with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--fsys-tarfile', str(packa
         *('usr/share/doc/mios/licenses/' + path.name for path in (root / 'licenses').iterdir() if path.is_file()),
     }
     assert archive.extractfile(paths['usr/share/doc/mios/LICENSE']).read() == (root / 'LICENSE').read_bytes()
+    with archive.extractfile(paths['usr/libexec/mios-service']) as capture:
+        assert hashlib.file_digest(capture, 'sha256').hexdigest() == expected_capture
     app_info = plistlib.loads(archive.extractfile(paths['Applications/MiosPair.app/Info.plist']).read())
     assert app_info['CFBundleIdentifier'] == 'com.escapealtdelete.miospair'
     assert app_info['CFBundleExecutable'] == 'MiosPair'

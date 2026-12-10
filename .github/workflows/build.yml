@@ -83,7 +83,7 @@ jobs:
           plutil -lint package/MiosPair-Info.plist
           python3 .github/package.py
           printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
-          cp native/capture.entitlements "$HOME/Downloads/mios/build/capture.entitlements"
+          shasum -a 256 "$HOME/Downloads/mios/build/mios-capture" | cut -d ' ' -f1 > "$HOME/Downloads/mios/build/capture.sha256"
           xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64
           xcrun --sdk iphoneos otool -L "$HOME/Downloads/mios/build/mios-capture"
       - name: Test native output with real nonblocking pipes
@@ -113,9 +113,8 @@ jobs:
         with:
           name: ipad-runtime
           path: |
-            ~/Downloads/mios/build/mios-capture
             ~/Downloads/mios/build/mios-roothide.deb
-            ~/Downloads/mios/build/capture.entitlements
+            ~/Downloads/mios/build/capture.sha256
             ~/Downloads/mios/build/version.txt
           compression-level: 1
           retention-days: 1
@@ -135,7 +134,7 @@ jobs:
       - name: Validate package structure and unpack with real dpkg
         run: |
           sudo -n env GITHUB_ACTIONS=true MIOS_PACKAGE_TEST_ROOT="$HOME/Downloads/mios/package-tests" \
-            timeout --kill-after=1s 17s python3 tests/package.py "$PWD/native-runtime/mios-roothide.deb"
+            timeout --kill-after=1s 17s python3 tests/package.py "$PWD/native-runtime/mios-roothide.deb" "$PWD/native-runtime/capture.sha256"
       - name: Verify release automation source is valid Python
         run: python3 -m py_compile .github/release.py
   windows:
@@ -260,20 +259,14 @@ jobs:
           $licencePath = (Resolve-Path licenses/FFmpeg-LGPL-2.1.txt).Path.Replace('\', '/')
           $applicationLicencePath = (Resolve-Path LICENSE).Path.Replace('\', '/')
           $utilHash = (Get-FileHash (Join-Path $env:MIOS_FFMPEG 'bin/avutil-61.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
-          $captureHash = (Get-FileHash native-runtime/mios-capture -Algorithm SHA256).Hash.ToLowerInvariant()
-          $entitlementsHash = (Get-FileHash native-runtime/capture.entitlements -Algorithm SHA256).Hash.ToLowerInvariant()
           $codecHash = (Get-FileHash (Join-Path $env:MIOS_FFMPEG 'bin/avcodec-63.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
           @"
-          #define MIOS_CAPTURE_SHA256 "$captureHash"
-          #define MIOS_ENTITLEMENTS_SHA256 "$entitlementsHash"
           #define MIOS_AVUTIL_SHA256 "$utilHash"
           #define MIOS_AVCODEC_SHA256 "$codecHash"
           "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'dependency-hashes.h')
-          $runtimePath = (Resolve-Path native-runtime).Path.Replace('\', '/')
+          $env:GITHUB_SHA | Set-Content -Encoding ascii -NoNewline (Join-Path $env:MIOS_BUILD 'version.txt')
           @"
-          101 RCDATA "$runtimePath/mios-capture"
-          102 RCDATA "$runtimePath/capture.entitlements"
-          103 RCDATA "$runtimePath/version.txt"
+          103 RCDATA "$assetPath/version.txt"
           104 ICON "$assetPath/mios.ico"
           201 RCDATA "$libraryPath/avutil-61.dll"
           202 RCDATA "$libraryPath/avcodec-63.dll"
@@ -372,7 +365,9 @@ jobs:
           $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/app-version.txt'
           $process = Start-Process -FilePath $exe -ArgumentList '--version' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output
           if (-not $process.WaitForExit(15000)) { $process.Kill($true); throw 'Application version test exceeded its 15-second execution budget' }
-          if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA) { throw 'Application and embedded capture versions do not match the built commit' }
+          if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA -or (Get-Content native-runtime/version.txt -Raw).Trim() -ne $env:GITHUB_SHA) {
+            throw 'Windows executable and native package do not match the built commit'
+          }
           $information = (Get-Item $exe).VersionInfo
           if ($information.ProductName -ne 'mios' -or $information.CompanyName -ne 'escapealtdelete') { throw 'Application identity resources are incorrect' }
       - name: Package production binaries and checksums
@@ -382,7 +377,7 @@ jobs:
           # The portable executable already embeds all necessary decoder DLLs and notices.
           # CI handoff keeps provenance, while the published downloads are exactly two files.
           Copy-Item native-runtime/mios-roothide.deb -Destination $buildPath
-          $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-FileHash native-runtime/mios-capture -Algorithm SHA256).Hash.ToLowerInvariant(); exe_sha256 = (Get-FileHash (Join-Path $buildPath 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); deb_sha256 = (Get-FileHash (Join-Path $buildPath 'mios-roothide.deb') -Algorithm SHA256).Hash.ToLowerInvariant(); openssl = '3.5.9'; libsrtp = '2.8.1' }
+          $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-Content native-runtime/capture.sha256 -Raw).Trim(); exe_sha256 = (Get-FileHash (Join-Path $buildPath 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); deb_sha256 = (Get-FileHash (Join-Path $buildPath 'mios-roothide.deb') -Algorithm SHA256).Hash.ToLowerInvariant(); openssl = '3.5.9'; libsrtp = '2.8.1' }
           $provenance | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $buildPath 'build-provenance.json')
           $names = @('mios.exe', 'mios-roothide.deb', 'build-provenance.json')
           $names | ForEach-Object { (Get-FileHash (Join-Path $buildPath $_) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_ } | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')

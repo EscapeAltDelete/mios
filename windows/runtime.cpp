@@ -221,10 +221,6 @@ const std::filesystem::path &applicationDirectory() {
 // Decoder DLLs stay loaded for the process lifetime after delay-import binding.
 // Unloading them while the executable retains resolved import pointers is unsafe.
 void RuntimeLibraries::load() {
-    for (auto [id, expected] : {std::pair{101u, MIOS_CAPTURE_SHA256}, std::pair{102u, MIOS_ENTITLEMENTS_SHA256}}) {
-        auto [data, size] = resource(id);
-        if (digest(data, size) != expected) throw std::runtime_error("Embedded iPad component SHA-256 mismatch");
-    }
     auto root = applicationDirectory();
     directories.push_back(directory(root.parent_path(), false)); directories.push_back(directory(root));
     auto mutex = extractionMutex();
