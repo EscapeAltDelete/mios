@@ -190,7 +190,7 @@ static void openSession(Sessions &, Preferences, bool, int);
 
 struct App {
     Sessions &sessions;
-    const size_t number;
+    const size_t sessionNumber;
     const bool saveDefaults;
     HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
     HFONT font = nullptr, settingsFont = nullptr, titleFont = nullptr;
@@ -228,8 +228,8 @@ struct App {
     unsigned controlRetries = 0, audioRetries = 0;
     std::wstring videoStatus, controlStatus;
 
-    App(Sessions &owner, size_t sessionNumber, Preferences prefs, bool primary):
-        sessions(owner), number(sessionNumber), saveDefaults(primary), preferences(std::move(prefs)) {}
+    App(Sessions &owner, size_t id, Preferences prefs, bool primary):
+        sessions(owner), sessionNumber(id), saveDefaults(primary), preferences(std::move(prefs)) {}
 
     ~App() {
         input.reset();
@@ -819,7 +819,7 @@ void App::connect() {
     { std::lock_guard lock(mutex); change.reset(); }
     disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
-    const auto title = L"mios — Session " + std::to_wstring(number) + (sessionUSB ? L" · USB" : L" · Wi-Fi");
+    const auto title = L"mios — Session " + std::to_wstring(sessionNumber) + (sessionUSB ? L" · USB" : L" · Wi-Fi");
     SetWindowTextW(window, title.c_str());
     if (settings) SetWindowTextW(settings, (title + L" · Settings").c_str());
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
@@ -1473,7 +1473,7 @@ static void openSession(Sessions &sessions, Preferences prefs, bool primary, int
     if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get())
         throw std::runtime_error("Create application completion events failed");
     HINSTANCE instance = GetModuleHandleW(nullptr);
-    const auto title = L"mios — Session " + std::to_wstring(app.number);
+    const auto title = L"mios — Session " + std::to_wstring(app.sessionNumber);
     app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
     if (!app.window) throw std::runtime_error("Create application window failed");
