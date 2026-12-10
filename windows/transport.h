@@ -11,7 +11,10 @@
 #include "../common/tls.h"
 #include "../common/rtp.h"
 
-struct Connection { std::wstring host; };
+struct Connection {
+    std::wstring host;
+    uint32_t usbDevice = 0;
+};
 
 class Handle {
     HANDLE value = nullptr;

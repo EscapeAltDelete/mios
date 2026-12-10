@@ -125,7 +125,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
         static std::once_flag once;
         std::call_once(once, [] { require(srtp_init() == srtp_err_status_ok, "Initialize SRTP failed"); });
         ready.reset(WSACreateEvent()); require(ready.get() != WSA_INVALID_EVENT, "Create native readiness event failed");
-        socket = usb ? connectUSB(stop) : ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        socket = usb ? connectUSB(connection.usbDevice, stop) : ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         require(socket != INVALID_SOCKET, "Create native connection failed");
         require(WSAEventSelect(socket, ready.get(), FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE) == 0, "Watch native connection failed");
         sockaddr_in endpoint{}; endpoint.sin_family = AF_INET; endpoint.sin_port = htons(MIOS_SERVICE_PORT);

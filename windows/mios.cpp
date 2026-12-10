@@ -18,6 +18,7 @@
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <filesystem>
 #include <memory>
+#include <list>
 #include <set>
 #include <optional>
 #include <charconv>
@@ -31,8 +32,9 @@ constexpr UINT AboutCommand = 0x1ff0, ForgetCommand = 0x1fe0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
 constexpr UINT GeometryMessage = WM_APP + 10, ThemeChangedMessage = WM_APP + 11;
-enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton };
-enum { QuickTransport = 150, QuickHost };
+constexpr UINT UsbDevicesMessage = WM_APP + 12;
+enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, NewSessionButton, UsbRefreshButton };
+enum { QuickTransport = 150, QuickHost, QuickUsb };
 enum { TransportField = 200, HostField, CodecField = 205, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton };
 enum { VolumeField = 215, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
@@ -182,7 +184,14 @@ static std::string line(Transport &stream, size_t limit = 1048576) {
 }
 
 
+struct App;
+using Sessions = std::list<std::unique_ptr<App>>;
+static void openSession(Sessions &, Preferences, bool, int);
+
 struct App {
+    Sessions &sessions;
+    const size_t number;
+    const bool saveDefaults;
     HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
     HFONT font = nullptr, settingsFont = nullptr, titleFont = nullptr;
     HBRUSH background = nullptr, inputBackground = nullptr;
@@ -194,6 +203,10 @@ struct App {
     Handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, command{CreateEventW(nullptr, FALSE, FALSE, nullptr)},
         workerDone{CreateEventW(nullptr, TRUE, FALSE, nullptr)}, redraw{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::thread worker;
+    std::thread usbWorker;
+    std::vector<uint32_t> usbDevices;
+    std::wstring usbError;
+    bool usbRefreshPending = false;
     std::mutex mutex;
     std::optional<MIOSWireMode> change;
     std::atomic<bool> disconnect{false};
@@ -215,13 +228,17 @@ struct App {
     unsigned controlRetries = 0, audioRetries = 0;
     std::wstring videoStatus, controlStatus;
 
+    App(Sessions &owner, size_t sessionNumber, Preferences prefs, bool primary):
+        sessions(owner), number(sessionNumber), saveDefaults(primary), preferences(std::move(prefs)) {}
+
     ~App() {
         input.reset();
         if (audioCancel.get()) SetEvent(audioCancel.get());
         SetEvent(cancel.get());
         if (audioWorker.joinable()) audioWorker.join();
         if (worker.joinable()) worker.join();
-        if (IsWindow(window)) DestroyWindow(window);
+        if (usbWorker.joinable()) usbWorker.join();
+        if (window) closeWindow();
         DeleteObject(font); DeleteObject(settingsFont); DeleteObject(titleFont); DeleteObject(background); DeleteObject(inputBackground);
     }
 
@@ -235,6 +252,10 @@ struct App {
     void layoutSettings();
     void showSettings();
     void fillModes(bool preserveSelection = false);
+    void refreshUSB();
+    void showUSBDevices();
+    void closeWindow();
+    bool readTarget();
     void apply();
     void connect();
     void stream(Preferences);
@@ -258,6 +279,19 @@ struct App {
     }
     void toggleFullscreen();
 };
+
+void App::closeWindow() {
+    input.reset();
+    if (audioWorker.joinable()) audioWorker.join();
+    MSG pending;
+    for (UINT id : {StatusMessage, InputStatusMessage, AudioStatusMessage, PerformanceMessage, ModesMessage}) {
+        while (PeekMessageW(&pending, window, id, id, PM_REMOVE)) {
+            if (id == ModesMessage) delete reinterpret_cast<std::vector<Mode> *>(pending.lParam);
+            else delete reinterpret_cast<std::wstring *>(pending.lParam);
+        }
+    }
+    DestroyWindow(window);
+}
 
 static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
     if (frame.sequence != sequence || (frame.magic != MIOS_FRAME_MAGIC && frame.magic != MIOS_BOUNDARY_MAGIC))
@@ -741,15 +775,43 @@ void App::audioStream(Preferences prefs) {
     PostMessageW(window, AudioFinishedMessage, 0, 0);
 }
 
-void App::connect() {
-    if (running) return;
-    preferences.usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
-    preferences.connection.host = content(GetDlgItem(window, QuickHost));
-    save(preferences);
-    if (!preferences.usb && preferences.connection.host.empty()) {
-        SetWindowTextW(status, L"Enter the device Wi-Fi IPv4 address above, or choose USB.");
-        SetFocus(GetDlgItem(window, QuickHost)); return;
+bool App::readTarget() {
+    bool usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
+    Connection target = preferences.connection;
+    if (usb) {
+        HWND choice = GetDlgItem(window, QuickUsb);
+        LRESULT index = SendMessageW(choice, CB_GETCURSEL, 0, 0);
+        if (index == CB_ERR) {
+            SetWindowTextW(status, SendMessageW(choice, CB_GETCOUNT, 0, 0) > 0 ?
+                L"Choose a USB device." : L"Connect an iPhone or iPad by USB, then refresh.");
+            SetFocus(choice);
+            return false;
+        }
+        target.usbDevice = static_cast<uint32_t>(SendMessageW(choice, CB_GETITEMDATA, static_cast<WPARAM>(index), 0));
+    } else {
+        target.host = content(GetDlgItem(window, QuickHost));
+        IN_ADDR address{};
+        if (InetPtonW(AF_INET, target.host.c_str(), &address) != 1) {
+            SetWindowTextW(status, L"Enter the device’s Wi-Fi IPv4 address.");
+            SetFocus(GetDlgItem(window, QuickHost));
+            return false;
+        }
     }
+    for (const auto &other : sessions)
+        if (other.get() != this && other->running && other->sessionUSB == usb &&
+            (usb ? other->sessionConnection.usbDevice == target.usbDevice : other->sessionConnection.host == target.host)) {
+            SetWindowTextW(status, L"This device already has a session.");
+            ShowWindow(other->window, SW_RESTORE); SetForegroundWindow(other->window);
+            return false;
+        }
+    preferences.usb = usb;
+    preferences.connection = std::move(target);
+    return true;
+}
+
+void App::connect() {
+    if (running || closing || !readTarget()) return;
+    if (saveDefaults) save(preferences);
     if (worker.joinable()) worker.join();
     sessionConnection = preferences.connection; sessionUSB = preferences.usb;
     if (audioRunning) { audioRestart = true; stopAudio(true); }
@@ -757,6 +819,9 @@ void App::connect() {
     { std::lock_guard lock(mutex); change.reset(); }
     disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
+    const auto title = L"mios — Session " + std::to_wstring(number) + (sessionUSB ? L" · USB" : L" · Wi-Fi");
+    SetWindowTextW(window, title.c_str());
+    if (settings) SetWindowTextW(settings, (title + L" · Settings").c_str());
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
 }
 
@@ -779,6 +844,31 @@ static LPARAM selected(HWND field) {
     return SendMessageW(field, CB_GETITEMDATA, static_cast<WPARAM>(index), 0);
 }
 
+void App::refreshUSB() {
+    if (closing) return;
+    if (usbWorker.joinable()) { usbRefreshPending = true; return; }
+    usbWorker = std::thread([this] {
+        try { usbDevices = listUSBDevices(); usbError.clear(); }
+        catch (const std::exception &error) { usbDevices.clear(); usbError = widen(error.what()); }
+        PostMessageW(window, UsbDevicesMessage, 0, 0);
+    });
+}
+
+void App::showUSBDevices() {
+    HWND choice = GetDlgItem(window, QuickUsb);
+    auto index = SendMessageW(choice, CB_GETCURSEL, 0, 0);
+    auto previous = index == CB_ERR ? 0 : SendMessageW(choice, CB_GETITEMDATA, static_cast<WPARAM>(index), 0);
+    SendMessageW(choice, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < usbDevices.size(); ++i)
+        addChoice(choice, L"USB device " + std::to_wstring(i + 1), usbDevices[i]);
+    if (!previous && usbDevices.size() == 1) previous = usbDevices.front();
+    selectChoice(choice, previous);
+    if (!running && SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0) {
+        SetWindowTextW(status, !usbError.empty() ? usbError.c_str() :
+            usbDevices.empty() ? L"No USB devices found. Connect a device and refresh." : L"Choose a USB device and connect.");
+    }
+}
+
 void App::fillModes(bool preserveSelection) {
     if (!settings) return;
     LPARAM current[] = {preferences.mode.codec, static_cast<LPARAM>(preferences.mode.dimensions()), preferences.mode.fps, preferences.mode.bitrate};
@@ -788,17 +878,19 @@ void App::fillModes(bool preserveSelection) {
     }
     for (int id : {CodecField, SizeField, FPSField, BitrateField}) SendMessageW(field(id), CB_RESETCONTENT, 0, 0);
     std::set<uint32_t> codecs; std::set<uint64_t> sizes; std::set<unsigned> rates, bitrates;
-    for (const auto &mode : modes) {
-        codecs.insert(mode.codec);
-        if (mode.codec != current[0]) continue;
-        sizes.insert(mode.dimensions());
-        if (mode.dimensions() != static_cast<uint64_t>(current[1])) continue;
-        rates.insert(mode.fps);
-        if (mode.fps == current[2]) bitrates.insert(mode.bitrate);
-    }
+    for (const auto &mode : modes) codecs.insert(mode.codec);
+    if (!modes.empty() && !codecs.contains(static_cast<uint32_t>(current[0]))) current[0] = modes.front().codec;
     for (auto codec : codecs) addChoice(field(CodecField), codec == 0x61766331 ? L"H.264" : L"HEVC", codec);
+    for (const auto &mode : modes) if (mode.codec == current[0]) sizes.insert(mode.dimensions());
+    if (!sizes.empty() && !sizes.contains(static_cast<uint64_t>(current[1]))) current[1] = static_cast<LPARAM>(*sizes.rbegin());
     for (auto size : sizes) addChoice(field(SizeField), std::to_wstring(size >> 32) + L" × " + std::to_wstring(size & UINT32_MAX), static_cast<LPARAM>(size));
+    for (const auto &mode : modes)
+        if (mode.codec == current[0] && mode.dimensions() == static_cast<uint64_t>(current[1])) rates.insert(mode.fps);
+    if (!rates.empty() && !rates.contains(static_cast<unsigned>(current[2]))) current[2] = *rates.rbegin();
     for (auto fps : rates) addChoice(field(FPSField), std::to_wstring(fps) + L" fps", fps);
+    for (const auto &mode : modes)
+        if (mode.codec == current[0] && mode.dimensions() == static_cast<uint64_t>(current[1]) && mode.fps == current[2]) bitrates.insert(mode.bitrate);
+    if (!bitrates.empty() && !bitrates.contains(static_cast<unsigned>(current[3]))) current[3] = *bitrates.rbegin();
     for (auto bitrate : bitrates) addChoice(field(BitrateField), std::to_wstring(bitrate / 1000000) + L" Mbps", bitrate);
     for (int i = 0; i < 4; ++i) selectChoice(field(CodecField + i), current[i]);
     for (int id : {CodecField, SizeField, FPSField, BitrateField}) EnableWindow(field(id), !modes.empty());
@@ -806,8 +898,6 @@ void App::fillModes(bool preserveSelection) {
 
 void App::apply() {
     Preferences next = preferences;
-    next.connection.host = content(GetDlgItem(window, QuickHost));
-    next.usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
     next.rotation = static_cast<unsigned>(selected(field(RotationField)));
     next.stretch = selected(field(AspectField)) != 0;
     if (!modes.empty()) {
@@ -816,9 +906,8 @@ void App::apply() {
             static_cast<unsigned>(selected(field(FPSField))), static_cast<unsigned>(selected(field(BitrateField)))};
         if (std::find(modes.begin(), modes.end(), next.mode) == modes.end()) throw std::runtime_error("This combination is not supported by both devices");
     }
-    save(next);
+    if (saveDefaults) save(next);
     bool streamChanged = next.mode != preferences.mode;
-    bool connectionChanged = next.usb != preferences.usb || next.connection.host != preferences.connection.host;
     if (running && streamChanged) {
         { std::lock_guard lock(mutex); change = next.mode.wire(); }
         SetEvent(command.get());
@@ -826,10 +915,7 @@ void App::apply() {
     display.rotation = next.rotation; display.stretch = next.stretch;
     SetEvent(redraw.get());
     preferences = next;
-    SendMessageW(GetDlgItem(window, QuickTransport), CB_SETCURSEL, preferences.usb ? 0 : 1, 0);
-    SetWindowTextW(GetDlgItem(window, QuickHost), preferences.connection.host.c_str());
     if (!running) SetWindowTextW(status, L"Settings saved. Ready to connect.");
-    else if (connectionChanged) SetWindowTextW(status, L"Connection settings saved. Reconnect to apply them.");
     else if (streamChanged) SetWindowTextW(status, L"Applying stream settings…");
 }
 
@@ -842,7 +928,7 @@ void App::applyAudio() {
     else if (index == CB_ERR) throw std::runtime_error("Choose an available audio playback device");
     bool deviceChanged = device != preferences.audioDevice;
     preferences.mute = muted; preferences.volume = volume; preferences.audioDevice = device;
-    save(preferences);
+    if (saveDefaults) save(preferences);
     if (audioRunning && (deviceChanged || audioStopRequested.load())) {
         audioRestart = true; stopAudio();
     } else if (audioRunning) {
@@ -890,23 +976,29 @@ void App::layout() {
     const int edge = scale(18);
     const int top = scale(19), actionHeight = scale(30);
     const int row = scale(74), rowHeight = scale(34);
+    const bool usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
     // Connection is the primary action; less frequent controls live above it.
     struct Placement { int id, x, y, width, height; };
     const Placement actions[] = {
+        {NewSessionButton, width - scale(456), top, scale(112), actionHeight},
         {SettingsButton, width - scale(336), top, scale(92), actionHeight},
         {FullscreenButton, width - scale(236), top, scale(94), actionHeight},
         {PerformanceButton, width - scale(134), top, scale(116), actionHeight},
         {ReconnectButton, width - scale(252), row, scale(108), rowHeight},
-        {ConnectButton, width - scale(136), row, scale(118), rowHeight}
+        {ConnectButton, width - scale(136), row, scale(118), rowHeight},
+        {UsbRefreshButton, edge + scale(320), row, scale(102), rowHeight}
     };
     for (const auto &action : actions) {
         HWND button = GetDlgItem(window, action.id);
-        ShowWindow(button, fullscreen ? SW_HIDE : SW_SHOW);
+        ShowWindow(button, fullscreen || (action.id == UsbRefreshButton && !usb) ? SW_HIDE : SW_SHOW);
         MoveWindow(button, action.x, action.y, action.width, action.height, TRUE);
     }
-    for (int id : {QuickTransport, QuickHost}) ShowWindow(GetDlgItem(window, id), fullscreen ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(window, QuickTransport), fullscreen ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(window, QuickHost), fullscreen || usb ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(window, QuickUsb), fullscreen || !usb ? SW_HIDE : SW_SHOW);
     MoveWindow(GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), TRUE);
     MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), scale(210), TRUE);
+    MoveWindow(GetDlgItem(window, QuickUsb), edge + scale(128), row, scale(184), scale(210), TRUE);
     ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
     MoveWindow(status, edge, rect.bottom - scale(38),
         (std::max)(1, width - 2 * edge), scale(24), TRUE);
@@ -1155,6 +1247,7 @@ void App::showSettings() {
         selectChoice(field(AspectField), preferences.stretch ? 1 : 0);
         fillModes(); layoutSettings(); theme();
     }
+    SetWindowTextW(settings, (content(window) + L" · Settings").c_str());
     ShowWindow(settings, SW_SHOW); SetForegroundWindow(settings);
 }
 
@@ -1172,9 +1265,11 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case WM_SYSCOMMAND:
             if ((w & 0xfff0) == ForgetCommand) {
                 if (app->running) throw std::runtime_error("Disconnect before revoking pairing");
+                if (!app->readTarget()) return 0;
                 if (app->worker.joinable()) app->worker.join();
                 ResetEvent(app->cancel.get()); app->running = true; app->disconnect = false;
                 auto connection = app->preferences.connection; bool usb = app->preferences.usb;
+                app->sessionConnection = connection; app->sessionUSB = usb;
                 app->worker = std::thread([app, connection, usb] {
                     try { Transport::forget(connection, usb, app->cancel.get()); app->post(L"Pairing revoked. Connect to approve a new pairing."); }
                     catch (const std::exception &error) { app->post(L"Pairing revocation failed: " + widen(error.what())); }
@@ -1188,11 +1283,15 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             }
             break;
         case WM_COMMAND:
+            if (app->closing) return 0;
             if (LOWORD(w) == QuickTransport && HIWORD(w) == CBN_SELCHANGE) {
-                EnableWindow(GetDlgItem(window, QuickHost),
-                    SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 1);
+                app->layout();
+                if (SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0) app->refreshUSB();
                 if (app->running) { app->reconnect = true; app->stop(); }
                 return 0;
+            }
+            if (LOWORD(w) == QuickUsb && HIWORD(w) == CBN_SELCHANGE && app->running) {
+                app->reconnect = true; app->stop(); return 0;
             }
             if (LOWORD(w) == QuickHost && HIWORD(w) == CBN_SELCHANGE) {
                 HWND combo = GetDlgItem(window, QuickHost);
@@ -1211,6 +1310,14 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 return 0;
             }
             switch (LOWORD(w)) {
+            case NewSessionButton: {
+                auto preferences = load();
+                preferences.connection = {};
+                preferences.usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) != 0;
+                openSession(app->sessions, std::move(preferences), false, SW_SHOWNORMAL);
+                break;
+            }
+            case UsbRefreshButton: app->refreshUSB(); break;
             case ConnectButton: if (app->running) app->stop(); else app->connect(); break;
             case SettingsButton: app->showSettings(); break;
             case FullscreenButton: app->toggleFullscreen(); break;
@@ -1220,6 +1327,19 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 else SetWindowTextW(app->status, L"Connect to view capture statistics.");
                 break;
             }
+            return 0;
+        case WM_DEVICECHANGE:
+            if (GetDlgItem(window, QuickUsb) && SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0)
+                app->refreshUSB();
+            return TRUE;
+        case UsbDevicesMessage:
+            if (app->usbWorker.joinable()) app->usbWorker.join();
+            if (app->closing) {
+                if (!app->running) app->closeWindow();
+                return 0;
+            }
+            app->showUSBDevices();
+            if (std::exchange(app->usbRefreshPending, false)) app->refreshUSB();
             return 0;
         case StreamStartedMessage:
             if (!app->sessionUSB) {
@@ -1258,7 +1378,12 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case WM_DPICHANGED: {
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            HFONT old = app->font; app->font = windowFont(window); DeleteObject(old);
+            HFONT old = app->font; app->font = windowFont(window);
+            EnumChildWindows(window, [](HWND child, LPARAM font) -> BOOL {
+                SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(font), TRUE);
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(app->font));
+            DeleteObject(old);
             HFONT oldTitle = app->titleFont;
             app->titleFont = headingFont(window, app->font);
             DeleteObject(oldTitle);
@@ -1306,7 +1431,9 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         }
         case ModesMessage: {
             std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes);
-            app->preferences.mode = app->modes.front(); save(app->preferences); app->fillModes(); return 0;
+            app->preferences.mode = app->modes.front();
+            if (app->saveDefaults) save(app->preferences);
+            app->fillModes(); return 0;
         }
         case PerformanceMessage: {
             std::unique_ptr<std::wstring> details(reinterpret_cast<std::wstring *>(l));
@@ -1319,18 +1446,62 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
             InvalidateRect(app->videoWindow, nullptr, TRUE);
             if (app->disconnect.load()) SetWindowTextW(app->status, L"Disconnected");
-            if (app->closing) DestroyWindow(window);
+            if (app->closing) { if (!app->usbWorker.joinable()) app->closeWindow(); }
             else if (app->reconnect) { app->reconnect = false; app->connect(); }
             return 0;
         case WM_CLOSE:
-            if (app->running) { app->closing = true; app->stop(); SetEvent(app->cancel.get()); }
-            else DestroyWindow(window);
+            app->closing = true;
+            if (app->running) { app->stop(); SetEvent(app->cancel.get()); }
+            else if (!app->usbWorker.joinable()) app->closeWindow();
             return 0;
-        case WM_DESTROY: PostQuitMessage(0); return 0;
+        case WM_NCDESTROY:
+            app->window = nullptr;
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            return DefWindowProcW(window, message, w, l);
         }
     } catch (const winrt::hresult_error &error) { MessageBoxW(window, error.message().c_str(), L"mios", MB_OK | MB_ICONERROR); }
       catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
     return DefWindowProcW(window, message, w, l);
+}
+
+static void openSession(Sessions &sessions, Preferences prefs, bool primary, int show) {
+    static size_t nextNumber = 0;
+    auto owner = std::make_unique<App>(sessions, ++nextNumber, std::move(prefs), primary);
+    auto &app = *owner;
+    app.display.rotation = app.preferences.rotation;
+    app.display.stretch = app.preferences.stretch;
+    if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get())
+        throw std::runtime_error("Create application completion events failed");
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    const auto title = L"mios — Session " + std::to_wstring(app.number);
+    app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
+    if (!app.window) throw std::runtime_error("Create application window failed");
+    HMENU systemMenu = GetSystemMenu(app.window, FALSE);
+    if (!systemMenu || !AppendMenuW(systemMenu, MF_STRING, ForgetCommand, L"Revoke device pairing") ||
+        !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
+        throw std::runtime_error("Create application information menu failed");
+    app.font = windowFont(app.window);
+    app.titleFont = headingFont(app.window, app.font);
+    const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance", L"New session", L"Refresh USB"};
+    for (int i = 0; i < static_cast<int>(std::size(labels)); ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
+    HWND transport = control(app.window, QuickTransport, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, app.font);
+    addChoice(transport, L"USB", 0); addChoice(transport, L"Wi-Fi", 1);
+    SendMessageW(transport, CB_SETCURSEL, app.preferences.usb ? 0 : 1, 0);
+    HWND address = control(app.window, QuickHost, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, app.font);
+    SendMessageW(address, CB_LIMITTEXT, 15, 0);
+    refreshHosts(address, app.preferences.connection.host);
+    COMBOBOXINFO input{sizeof input};
+    if (GetComboBoxInfo(address, &input) && input.hwndItem)
+        SendMessageW(input.hwndItem, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Device IPv4"));
+    control(app.window, QuickUsb, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, app.font);
+    app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
+    app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
+    if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
+    app.theme(); app.layout();
+    sessions.push_back(std::move(owner));
+    ShowWindow(app.window, show);
+    if (app.preferences.usb) app.refreshUSB();
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
@@ -1388,8 +1559,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         WSADATA network; if (WSAStartup(MAKEWORD(2, 2), &network)) throw std::runtime_error("Initialize USB network I/O failed");
         INITCOMMONCONTROLSEX controls{sizeof controls, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES};
         if (!InitCommonControlsEx(&controls)) throw std::runtime_error("Initialize Windows controls failed");
-        App app; app.preferences = load(); app.display.rotation = app.preferences.rotation; app.display.stretch = app.preferences.stretch;
-        if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get()) throw std::runtime_error("Create application completion events failed");
         WNDCLASSW type{}; type.hInstance = instance; type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(104));
         if (!type.hIcon) throw std::runtime_error("Load application icon failed");
@@ -1399,66 +1568,64 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         if (!RegisterClassW(&type)) throw std::runtime_error("Register settings window failed");
         type.lpfnWndProc = videoProc; type.lpszClassName = L"mios.video";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register video window failed");
-        app.window = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios", L"mios", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT, CW_USEDEFAULT, 1200, 940, nullptr, nullptr, instance, &app);
-        if (!app.window) throw std::runtime_error("Create application window failed");
-        HMENU systemMenu = GetSystemMenu(app.window, FALSE);
-        if (!systemMenu || !AppendMenuW(systemMenu, MF_STRING, ForgetCommand, L"Revoke device pairing") ||
-            !AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr) || !AppendMenuW(systemMenu, MF_STRING, AboutCommand, L"About mios..."))
-            throw std::runtime_error("Create application information menu failed");
-        app.font = windowFont(app.window);
-        app.titleFont = headingFont(app.window, app.font);
-        const wchar_t *labels[] = {L"Connect", L"Settings", L"Fullscreen", L"Reconnect", L"Performance"};
-        for (int i = 0; i < 5; ++i) control(app.window, ConnectButton + i, L"BUTTON", labels[i], WS_TABSTOP, app.font);
-        HWND transport = control(app.window, QuickTransport, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, app.font);
-        addChoice(transport, L"USB", 0); addChoice(transport, L"Wi-Fi", 1);
-        SendMessageW(transport, CB_SETCURSEL, app.preferences.usb ? 0 : 1, 0);
-        HWND address = control(app.window, QuickHost, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL | CBS_AUTOHSCROLL, app.font);
-        SendMessageW(address, CB_LIMITTEXT, 15, 0);
-        refreshHosts(address, app.preferences.connection.host);
-        COMBOBOXINFO input{sizeof input};
-        if (GetComboBoxInfo(address, &input) && input.hwndItem)
-            SendMessageW(input.hwndItem, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Device IPv4"));
-        EnableWindow(address, !app.preferences.usb);
-        app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
-        app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
-        if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
-        app.theme(); app.layout(); ShowWindow(app.window, show);
+        Sessions sessions;
+        openSession(sessions, load(), true, show);
+        DWORD guiThread = GetCurrentThreadId();
         // Theme changes arrive asynchronously; marshal only a message to the GUI thread.
         winrt::Windows::UI::ViewManagement::UISettings systemColors;
         auto themeChanges = systemColors.ColorValuesChanged(winrt::auto_revoke,
-            [window = app.window](auto const &, auto const &) {
-                PostMessageW(window, ThemeChangedMessage, 0, 0);
+            [guiThread](auto const &, auto const &) {
+                PostThreadMessageW(guiThread, ThemeChangedMessage, 0, 0);
             });
         MSG message; BOOL result;
-        while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            if ((message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) && message.wParam == VK_ESCAPE && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) { app.controlSuppressed = true; app.stopControl(true); app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus(); continue; }
-            if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
-            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
-            if (GetFocus() == app.videoWindow && app.input && app.input->keyboard() &&
-                (message.message == WM_KEYDOWN || message.message == WM_KEYUP ||
-                 message.message == WM_SYSKEYDOWN || message.message == WM_SYSKEYUP)) {
-                uint16_t usage = keyUsage(message.lParam);
-                if (usage) {
-                    bool down = message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN;
-                    // iOS owns key repetition; suppress Windows autorepeat reports.
-                    if (!down || !(static_cast<uint32_t>(message.lParam) & (1u << 30))) {
-                        MIOSWireInput key{}; key.type = MIOS_INPUT_KEY; key.key = usage; key.down = down;
-                        try { app.input->send(key); }
-                        catch (const std::exception &error) {
-                            app.stopControl(true);
-                            app.controlStatus = L"Control failed: " + widen(error.what());
-                            app.updateStatus();
-                        }
-                    }
-                    continue;
-                }
+        while (true) {
+            sessions.remove_if([](const auto &session) { return !session->window; });
+            if (sessions.empty()) { result = 0; break; }
+            if ((result = GetMessageW(&message, nullptr, 0, 0)) <= 0) break;
+            if (!message.hwnd && message.message == ThemeChangedMessage) {
+                for (const auto &session : sessions) PostMessageW(session->window, ThemeChangedMessage, 0, 0);
+                continue;
             }
-            if (app.settings && IsWindowVisible(app.settings) && IsDialogMessageW(app.settings, &message)) continue;
-            if (IsDialogMessageW(app.window, &message)) continue;
+            if ((message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) && message.wParam == VK_ESCAPE &&
+                (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
+                for (auto &session : sessions) {
+                    auto &app = *session;
+                    app.controlSuppressed = true; app.stopControl(true);
+                    app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus();
+                }
+                continue;
+            }
+            HWND root = message.hwnd ? GetAncestor(message.hwnd, GA_ROOTOWNER) : nullptr;
+            auto session = std::find_if(sessions.begin(), sessions.end(), [root](const auto &owner) { return owner->window == root; });
+            if (session != sessions.end()) {
+                auto &app = **session;
+                if (message.message == WM_KEYDOWN && message.wParam == VK_F11) { app.toggleFullscreen(); continue; }
+                if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && app.fullscreen) { app.toggleFullscreen(); continue; }
+                if (GetFocus() == app.videoWindow && app.input && app.input->keyboard() &&
+                    (message.message == WM_KEYDOWN || message.message == WM_KEYUP ||
+                     message.message == WM_SYSKEYDOWN || message.message == WM_SYSKEYUP)) {
+                    uint16_t usage = keyUsage(message.lParam);
+                    if (usage) {
+                        bool down = message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN;
+                        // iOS owns key repetition; suppress Windows autorepeat reports.
+                        if (!down || !(static_cast<uint32_t>(message.lParam) & (1u << 30))) {
+                            MIOSWireInput key{}; key.type = MIOS_INPUT_KEY; key.key = usage; key.down = down;
+                            try { app.input->send(key); }
+                            catch (const std::exception &error) {
+                                app.stopControl(true);
+                                app.controlStatus = L"Control failed: " + widen(error.what());
+                                app.updateStatus();
+                            }
+                        }
+                        continue;
+                    }
+                }
+                HWND target = GetAncestor(message.hwnd, GA_ROOT);
+                if ((target == app.settings || target == app.window) && IsDialogMessageW(target, &message)) continue;
+            }
             TranslateMessage(&message); DispatchMessageW(&message);
         }
-        if (app.worker.joinable()) { SetEvent(app.cancel.get()); app.worker.join(); }
+        sessions.clear();
         themeChanges.revoke();
         systemColors = nullptr;
         if (recording) recording->stop();

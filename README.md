@@ -5,9 +5,11 @@ A portable Windows app for mirroring compatible jailbroken iPhones and iPads, wi
 Download **mios.exe** and **mios-roothide.deb** from the [latest preview](https://github.com/EscapeAltDelete/mios/releases/tag/v0.5.3).
 
 1. Install the matching iOS package through Sileo in a compatible RootHide jailbreak environment (iOS17 or later).
-2. Launch `mios.exe`. Choose USB or enter the device's Wi-Fi IPv4 address, then click **Connect**.
+2. Launch `mios.exe`. Choose **USB** and select an attached device, or choose **Wi-Fi** and enter the device's IPv4 address. Click **Connect**.
 3. For first-time pairing, open **mios Pairing** on the device. Compare the codes and approve on both devices only when they match.
 
 USB requires Apple's official Windows device software. Wi-Fi works independently. No SSH setup is required. Video, audio and display options are available in Settings; Ctrl+Alt+Esc immediately disables remote control until reconnection.
+
+Click **New session** to open another independent mirror window. Mix USB and Wi-Fi devices, or open several sessions on the same transport. Click **Refresh USB** after attaching another device if it hasn't appeared yet.
 
 Third-party licences, exact dependency-source links and compatible decoder-library replacement instructions are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and embedded in the downloads.

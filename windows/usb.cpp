@@ -4,8 +4,9 @@
 #include <xmllite.h>
 #include <shlwapi.h>
 #include <wrl/client.h>
-#include <map>
+#include <algorithm>
 #include <stdexcept>
+#include <string_view>
 
 static void socketCheck(bool valid, const char *operation) {
     if (!valid) throw std::runtime_error(std::string(operation) + ": socket error " + std::to_string(WSAGetLastError()));
@@ -37,7 +38,7 @@ static void request(SOCKET socket, const std::string &fields) {
     sendBytes(socket, header, sizeof header); sendBytes(socket, xml.data(), static_cast<int>(xml.size()));
 }
 
-static std::map<std::wstring, std::wstring> message(SOCKET socket) {
+static std::wstring message(SOCKET socket, std::vector<uint32_t> *devices = nullptr) {
     uint32_t header[4]; readBytes(socket, header, sizeof header);
     if (header[0] < 16 || header[0] > 1048576 || header[1] != 1 || header[2] != 8) throw std::runtime_error("Invalid USB mux message");
     std::vector<BYTE> bytes(header[0] - 16); readBytes(socket, bytes.data(), static_cast<int>(bytes.size()));
@@ -52,23 +53,43 @@ static std::map<std::wstring, std::wstring> message(SOCKET socket) {
     if (!stream || FAILED(CreateXmlReader(IID_PPV_ARGS(&reader), nullptr)) ||
         FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) || FAILED(reader->SetInput(stream.Get())))
         throw std::runtime_error("Initialize USB property reader failed");
-    std::map<std::wstring, std::wstring> values;
-    std::wstring key, element;
+    std::wstring key, element, number, device, transport;
+    bool deviceList = false;
     XmlNodeType type;
     HRESULT result;
     while ((result = reader->Read(&type)) == S_OK) {
         const wchar_t *text = nullptr; UINT length = 0;
-        if (type == XmlNodeType_Element) {
+        UINT depth = 0;
+        if (FAILED(reader->GetDepth(&depth))) throw std::runtime_error("Invalid USB property depth");
+        if (type == XmlNodeType_Element || type == XmlNodeType_EndElement) {
             if (FAILED(reader->GetLocalName(&text, &length))) throw std::runtime_error("Invalid USB property name");
-            element.assign(text, length);
+            if (type == XmlNodeType_Element) {
+                element.assign(text, length);
+                if (element == L"key") key.clear();
+                if (devices && depth == 2 && element == L"array" && key == L"DeviceList") deviceList = true;
+            } else if (devices && deviceList && depth == 3 && std::wstring_view(text, length) == L"dict") {
+                if (transport == L"USB") {
+                    if (device.empty() || device.find_first_not_of(L"0123456789") != std::wstring::npos)
+                        throw std::runtime_error("Invalid USB device ID");
+                    uint64_t id = std::stoull(device);
+                    if (!id || id > UINT32_MAX) throw std::runtime_error("Invalid USB device ID");
+                    devices->push_back(static_cast<uint32_t>(id));
+                }
+                device.clear(); transport.clear();
+            }
         } else if (type == XmlNodeType_Text) {
             if (FAILED(reader->GetValue(&text, &length))) throw std::runtime_error("Invalid USB property value");
-            if (element == L"key") { key.assign(text, length); values[key].clear(); }
-            else if ((element == L"string" || element == L"integer") && !key.empty()) { values[key].append(text, length); }
+            if (element == L"key") key.append(text, length);
+            else if (depth == 3 && key == L"Number" && element == L"integer") number.append(text, length);
+            else if (devices && deviceList && (depth == 5 || depth == 6)) {
+                if (key == L"DeviceID" && element == L"integer") device.assign(text, length);
+                if (key == L"ConnectionType" && element == L"string") transport.assign(text, length);
+            }
         }
     }
     if (FAILED(result)) throw std::runtime_error("Malformed USB mux properties");
-    return values;
+    if (devices && !deviceList) throw std::runtime_error("Apple USB device listing failed");
+    return number;
 }
 
 static SOCKET muxSocket() {
@@ -85,24 +106,27 @@ static SOCKET muxSocket() {
     return value;
 }
 
-SOCKET connectUSB(HANDLE cancellation) {
-    SOCKET discovery = muxSocket(), remote = INVALID_SOCKET;
+std::vector<uint32_t> listUSBDevices() {
+    SOCKET socket = muxSocket();
+    std::vector<uint32_t> devices;
     try {
-        request(discovery, "<key>MessageType</key><string>Listen</string>");
-        if (message(discovery)[L"Number"] != L"0") throw std::runtime_error("Apple USB discovery was rejected");
-        std::wstring device;
-        for (;;) {
-            if (WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
-            auto attached = message(discovery);
-            if (attached[L"MessageType"] == L"Attached" && attached[L"ConnectionType"] == L"USB") { device = attached[L"DeviceID"]; break; }
-        }
-        if (device.empty() || device.find_first_not_of(L"0123456789") != std::wstring::npos) throw std::runtime_error("Invalid USB device ID");
-        remote = muxSocket();
+        request(socket, "<key>MessageType</key><string>ListDevices</string>");
+        message(socket, &devices);
+    } catch (...) { closesocket(socket); throw; }
+    closesocket(socket);
+    std::sort(devices.begin(), devices.end());
+    devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+    return devices;
+}
+
+SOCKET connectUSB(uint32_t device, HANDLE cancellation) {
+    if (WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
+    if (!device) throw std::runtime_error("Select a USB device before connecting");
+    SOCKET remote = muxSocket();
+    try {
         request(remote, "<key>MessageType</key><string>Connect</string><key>DeviceID</key><integer>" +
-            std::to_string(std::stoul(device)) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(MIOS_SERVICE_PORT)) + "</integer>");
-        auto result = message(remote)[L"Number"];
-        if (result != L"0") throw std::runtime_error("The USB device has no available mios service. Install mios-roothide.deb, unlock the device and check its jailbreak is active.");
-        closesocket(discovery);
+            std::to_string(device) + "</integer><key>PortNumber</key><integer>" + std::to_string(htons(MIOS_SERVICE_PORT)) + "</integer>");
+        if (message(remote) != L"0") throw std::runtime_error("The selected USB device is unavailable. Unlock it, check mios is installed, and refresh the USB list.");
         return remote;
-    } catch (...) { closesocket(discovery); if (remote != INVALID_SOCKET) closesocket(remote); throw; }
+    } catch (...) { closesocket(remote); throw; }
 }

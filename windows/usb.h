@@ -1,3 +1,4 @@
 #pragma once
 #include "transport.h"
-SOCKET connectUSB(HANDLE cancellation);
+std::vector<uint32_t> listUSBDevices();
+SOCKET connectUSB(uint32_t device, HANDLE cancellation);

@@ -71,7 +71,8 @@ class NativeWindowsUIContracts(unittest.TestCase):
     def test_ip_field_is_compact_and_wifi_only(self):
         layout = section(SOURCE, "void App::layout() {", "void App::theme() {")
         self.assertRegex(layout, r"MoveWindow\(GetDlgItem\(window,\s*QuickHost\),[\s\S]*?scale\(184\),\s*scale\(210\)")
-        self.assertIn("EnableWindow(address, !app.preferences.usb)", SOURCE)
+        self.assertIn("ShowWindow(GetDlgItem(window, QuickHost), fullscreen || usb ? SW_HIDE : SW_SHOW)", layout)
+        self.assertIn("ShowWindow(GetDlgItem(window, QuickUsb), fullscreen || !usb ? SW_HIDE : SW_SHOW)", layout)
         self.assertIn("if (LOWORD(w) == QuickTransport && HIWORD(w) == CBN_SELCHANGE)", SOURCE)
         self.assertNotIn("control(settings, HostField,", SOURCE)
         self.assertIn("CBS_DROPDOWN | WS_VSCROLL", SOURCE)
@@ -94,7 +95,8 @@ class NativeWindowsUIContracts(unittest.TestCase):
         self.assertIn("WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX", color)
         for msg in ("WM_CTLCOLORSTATIC", "WM_CTLCOLOREDIT", "WM_CTLCOLORLISTBOX", "WM_CTLCOLORBTN"):
             self.assertGreaterEqual(SOURCE.count(msg), 2)
-        self.assertIn("PostMessageW(window, ThemeChangedMessage, 0, 0)", SOURCE)
+        self.assertIn("PostThreadMessageW(guiThread, ThemeChangedMessage, 0, 0)", SOURCE)
+        self.assertIn("PostMessageW(session->window, ThemeChangedMessage, 0, 0)", SOURCE)
         self.assertIn("case ThemeChangedMessage: app->theme(); return 0;", SOURCE)
 
     def test_regression_fixture_catches_removed_audio_or_emergency_lock(self):
