@@ -38,7 +38,7 @@ constexpr UINT_PTR WheelReleaseTimer = 1;
 constexpr UINT WheelReleaseMs = 100;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, NewSessionButton, UsbRefreshButton };
 enum { QuickTransport = 150, QuickHost, QuickUsb };
-enum { TransportField = 200, HostField, CodecField = 205, SizeField,
+enum { CodecField = 205, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton };
 enum { VolumeField = 215, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
 
@@ -314,7 +314,7 @@ static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
         frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
         !frame.visible_width || !frame.visible_height || frame.visible_width > frame.width || frame.visible_height > frame.height ||
         !frame.nominal_fps || frame.nominal_fps > INT32_MAX ||
-        (frame.codec != 0x61766331 && frame.codec != 0x68766331)) throw std::runtime_error("Invalid encoded frame layout");
+        (frame.codec != MIOS_CODEC_H264 && frame.codec != MIOS_CODEC_HEVC)) throw std::runtime_error("Invalid encoded frame layout");
 }
 
 static uint64_t nativeCounter(const JsonObject &values, const wchar_t *name) {
@@ -521,7 +521,7 @@ void App::stream(Preferences prefs) {
                     const auto &source = pending[decoded % 2];
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
-                        post(std::wstring(prefs.usb ? L"USB" : L"LAN") + L" · " + (source.codec == 0x61766331 ? L"H.264 " : L"HEVC ") +
+                        post(std::wstring(prefs.usb ? L"USB" : L"LAN") + L" · " + (source.codec == MIOS_CODEC_H264 ? L"H.264 " : L"HEVC ") +
                             std::to_wstring(rotation % 2 ? source.visible_height : source.visible_width) + L" × " + std::to_wstring(rotation % 2 ? source.visible_width : source.visible_height) + L" · Connected");
                         announceFrame = false; announcedTransform = source.transform_flags;
                         uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
@@ -622,9 +622,10 @@ void App::stream(Preferences prefs) {
                         wchar_t outputDuration[32];
                         if (outputFrames) swprintf_s(outputDuration, L"%.1f ms", outputNS / (outputFrames * 1e6));
                         else wcscpy_s(outputDuration, L"pending");
+                        const bool rotated = sourceRotation(frame.transform_flags) % 2 != 0;
                         swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  Output/render/ACK %s",
-                            prefs.usb ? L"USB" : L"LAN", frame.codec == 0x61766331 ? L"H.264" : L"HEVC",
-                            sourceRotation(frame.transform_flags) % 2 ? frame.visible_height : frame.visible_width, sourceRotation(frame.transform_flags) % 2 ? frame.visible_width : frame.visible_height,
+                            prefs.usb ? L"USB" : L"LAN", frame.codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC",
+                            rotated ? frame.visible_height : frame.visible_width, rotated ? frame.visible_width : frame.visible_height,
                             (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                             encodeNS / (frames * 1e6), outputDuration);
                         post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = outputFrames = 0;
@@ -774,11 +775,10 @@ void App::stopAudio(bool abort) {
 void App::audioStream(Preferences prefs) {
     bool apartment = false;
     std::string lastError;
-    std::mutex errorMutex;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
-            if (!text.empty() && !text.starts_with("MIOS_")) { std::lock_guard lock(errorMutex); lastError = text; }
+            if (!text.empty() && !text.starts_with("MIOS_")) lastError = text;
         };
         Transport stream(prefs.connection, prefs.usb, MIOS_AUDIO, audioCancel.get(), errorLine);
         stream.setTimeout(15000);
@@ -811,20 +811,14 @@ void App::audioStream(Preferences prefs) {
             if (!stream.read(&block, sizeof block, true)) break;
             if (block.magic != MIOS_AUDIO_BLOCK_MAGIC || !block.bytes || block.bytes > 4096 || block.bytes % 8)
                 throw std::runtime_error("Invalid system audio packet");
-            if (stopping) {
-                std::array<std::byte, 4096> discarded;
-                stream.read(discarded.data(), block.bytes);
-                continue;
-            }
-            output.pump();
-            while (!output.available()) {
+            if (!stopping) output.pump();
+            while (!stopping && !output.available()) {
                 HANDLE waits[] = {audioCancel.get(), audioCommand.get(), output.event()};
                 DWORD signaled = WaitForMultipleObjects(3, waits, FALSE, 1000);
                 if (signaled == WAIT_OBJECT_0 + 1) commandAudio();
                 else if (signaled == WAIT_OBJECT_0 + 2) output.pump();
                 else if (signaled == WAIT_TIMEOUT) throw std::runtime_error("The audio playback device stopped signaling");
                 else throw std::runtime_error("Audio connection cancelled");
-                if (stopping) break;
             }
             // The playback slot remains owned until all its samples reach WASAPI.
             if (stopping) {
@@ -859,10 +853,8 @@ void App::audioStream(Preferences prefs) {
     } catch (const winrt::hresult_error &error) {
         if (!audioStopRequested.load()) post(L"Audio failed: " + std::wstring(error.message()), AudioStatusMessage);
     } catch (const std::exception &error) {
-        if (!audioStopRequested.load()) {
-            std::lock_guard lock(errorMutex);
+        if (!audioStopRequested.load())
             post(L"Audio failed: " + widen(lastError.empty() ? error.what() : lastError), AudioStatusMessage);
-        }
     }
     if (audioStopRequested.load()) post(L"Audio off", AudioStatusMessage);
     audioActive = false;
@@ -975,7 +967,7 @@ void App::fillModes(bool preserveSelection) {
     std::set<uint32_t> codecs; std::set<uint64_t> sizes; std::set<unsigned> rates, bitrates;
     for (const auto &mode : modes) codecs.insert(mode.codec);
     if (!modes.empty() && !codecs.contains(static_cast<uint32_t>(current[0]))) current[0] = modes.front().codec;
-    for (auto codec : codecs) addChoice(field(CodecField), codec == 0x61766331 ? L"H.264" : L"HEVC", codec);
+    for (auto codec : codecs) addChoice(field(CodecField), codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC", codec);
     for (const auto &mode : modes) if (mode.codec == current[0]) sizes.insert(mode.dimensions());
     if (!sizes.empty() && !sizes.contains(static_cast<uint64_t>(current[1]))) current[1] = static_cast<LPARAM>(*sizes.rbegin());
     for (auto size : sizes) addChoice(field(SizeField), std::to_wstring(size >> 32) + L" × " + std::to_wstring(size & UINT32_MAX), static_cast<LPARAM>(size));
@@ -1329,12 +1321,12 @@ void App::layoutSettings() {
     ShowWindow(GetDlgItem(settings, 421), audioPage ? SW_SHOW : SW_HIDE);
     MoveWindow(GetDlgItem(settings, 420), scale(32), scale(64), scale(590), scale(40), TRUE);
     MoveWindow(GetDlgItem(settings, 421), scale(32), scale(64), scale(590), scale(40), TRUE);
-    for (int i = 5; i <= 10; ++i) {
-        const int y = scale(116 + (i - 5) * 46);
-        ShowWindow(GetDlgItem(settings, 400 + i), audioPage ? SW_HIDE : SW_SHOW);
-        ShowWindow(field(TransportField + i), audioPage ? SW_HIDE : SW_SHOW);
-        MoveWindow(GetDlgItem(settings, 400 + i), scale(32), y + scale(4), scale(158), scale(26), TRUE);
-        MoveWindow(field(TransportField + i), scale(198), y, scale(416), scale(210), TRUE);
+    for (int i = 0; i <= AspectField - CodecField; ++i) {
+        const int y = scale(116 + i * 46);
+        ShowWindow(field(405 + i), audioPage ? SW_HIDE : SW_SHOW);
+        ShowWindow(field(CodecField + i), audioPage ? SW_HIDE : SW_SHOW);
+        MoveWindow(field(405 + i), scale(32), y + scale(4), scale(158), scale(26), TRUE);
+        MoveWindow(field(CodecField + i), scale(198), y, scale(416), scale(210), TRUE);
     }
     ShowWindow(field(ApplyButton), audioPage ? SW_HIDE : SW_SHOW);
     MoveWindow(field(ApplyButton), scale(510), scale(469), scale(114), scale(32), TRUE);
@@ -1362,9 +1354,9 @@ void App::showSettings() {
         control(settings, 420, L"STATIC", L"Hardware video  ·  Choose a mode supported by the device and your GPU.", 0, settingsFont);
         control(settings, 421, L"STATIC", L"System audio starts automatically after pairing. Configure volume and output here.", 0, settingsFont);
         const wchar_t *labels[] = {L"Codec", L"Resolution", L"Frame rate", L"Bitrate", L"Orientation", L"Scaling"};
-        for (int i = 5; i <= 10; ++i) {
-            control(settings, 400 + i, L"STATIC", labels[i - 5], 0, settingsFont);
-            control(settings, TransportField + i, L"COMBOBOX", L"",
+        for (int i = 0; i <= AspectField - CodecField; ++i) {
+            control(settings, 405 + i, L"STATIC", labels[i], 0, settingsFont);
+            control(settings, CodecField + i, L"COMBOBOX", L"",
                 WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, settingsFont);
         }
         control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);

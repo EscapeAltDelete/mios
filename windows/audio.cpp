@@ -50,8 +50,8 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     wave.Samples.wValidBitsPerSample = 32;
     wave.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     wave.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    REFERENCE_TIME period = 0, minimum = 0;
-    audioCheck(client->GetDevicePeriod(&period, &minimum), "Query native audio period");
+    REFERENCE_TIME period = 0;
+    audioCheck(client->GetDevicePeriod(&period, nullptr), "Query native audio period");
     defaultPeriodFrames = static_cast<unsigned>((period * 48000 + 9999999) / 10000000);
     audioCheck(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST |
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &wave.Format, &session), "Initialize event-driven playback");
@@ -113,8 +113,8 @@ unsigned AudioOutput::queuedFrames() const {
 }
 
 bool AudioOutput::drained() {
-    pump(false); UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read final playback padding");
-    return tail == head && !padding;
+    pump(false);
+    return queuedFrames() == 0;
 }
 
 void AudioOutput::setVolume(float gain, bool muted) {

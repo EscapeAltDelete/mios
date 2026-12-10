@@ -10,7 +10,6 @@
 @property(nonatomic) BOOL includePrivateContent;
 @property(nonatomic) CMTime minFrameInterval;
 @property(nonatomic, copy) NSString *clientName;
-- (CFDictionaryRef)getFVDOptions;
 @end
 
 @interface FigScreenCaptureController : NSObject

@@ -10,7 +10,6 @@ const std::filesystem::path &applicationDirectory();
 class RuntimeLibraries {
     std::vector<Handle> directories;
     std::array<Handle, 2> files;
-    HMODULE modules[2]{};
 public:
     RuntimeLibraries() = default;
     RuntimeLibraries(const RuntimeLibraries &) = delete;

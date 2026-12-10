@@ -179,14 +179,14 @@ void cleanCaches(const std::filesystem::path &root, const std::wstring &current)
     } while (FindNextFileW(raw, &entry));
     required(GetLastError() == ERROR_NO_MORE_FILES, "Enumerate dependency cache versions");
 }
-void loadLibraries(const std::filesystem::path &version, HMODULE (&modules)[2]) {
+void loadLibraries(const std::filesystem::path &version) {
     constexpr unsigned major[] = {LIBAVUTIL_VERSION_MAJOR, LIBAVCODEC_VERSION_MAJOR};
     const char *exports[] = {"avutil_version", "avcodec_version"};
     for (size_t index = 0; index < 2; ++index) {
         required(GetModuleHandleW(specs[index].name) == nullptr, "Reject an already loaded decoder library");
-        modules[index] = LoadLibraryExW((version / specs[index].name).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        required(modules[index] != nullptr, "Load verified private decoder");
-        auto function = reinterpret_cast<unsigned (__cdecl *)()>(GetProcAddress(modules[index], exports[index]));
+        HMODULE module = LoadLibraryExW((version / specs[index].name).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        required(module != nullptr, "Load verified private decoder");
+        auto function = reinterpret_cast<unsigned (__cdecl *)()>(GetProcAddress(module, exports[index]));
         if (!function || (function() >> 16) != major[index]) throw std::runtime_error("Replacement decoder ABI major version mismatch");
     }
     for (const char *name : {"avutil-61.dll", "avcodec-63.dll"}) {
@@ -257,7 +257,7 @@ void RuntimeLibraries::load() {
         if (!file.get() || (!verified && fileHash(file.get()) != hashes[index])) throw std::runtime_error("Extracted decoder SHA-256 mismatch");
         files[index] = std::move(file);
     }
-    loadLibraries(version, modules);
+    loadLibraries(version);
     cleanCaches(root, version.filename().wstring());
 }
 void RuntimeLibraries::install(const std::filesystem::path &source, const std::string &utilHash, const std::string &codecHash) {
@@ -278,7 +278,7 @@ void RuntimeLibraries::install(const std::filesystem::path &source, const std::s
         auto copied = readFile(path); if (!copied.get() || fileHash(copied.get()) != hashes[index]) throw std::runtime_error("Replacement decoder copy failed verification");
         files[index] = std::move(copied);
     }
-    loadLibraries(version, modules);
+    loadLibraries(version);
     auto selection = applicationDirectory() / L"decoder.txt"; auto pending = applicationDirectory() / L"decoder.pending";
     auto previous = readFile(pending, true, true); if (previous.get()) { remove(previous.get()); previous.reset(); }
     auto old = readFile(selection); old.reset();

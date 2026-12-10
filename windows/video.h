@@ -245,7 +245,7 @@ public:
         draining = started = false;
     }
     uint8_t *input(uint32_t size) {
-        [[maybe_unused]] bool reused = prepareCompressedPacket(packet.get(), size);
+        prepareCompressedPacket(packet.get(), size);
 #ifdef MIOS_VIDEO_DIAGNOSTICS
         packetReuses += reused; packetAllocations += !reused;
 #endif

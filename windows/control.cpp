@@ -47,10 +47,9 @@ void RemoteInput::stop(bool abort) {
 }
 
 void RemoteInput::run(Connection connection, bool usb) {
-    std::mutex errorMutex;
     std::string remoteError;
     try {
-        auto status = [&](const std::string &line) { if (!line.empty()) { std::lock_guard lock(errorMutex); remoteError = line; } };
+        auto status = [&](const std::string &line) { if (!line.empty()) remoteError = line; };
         Transport stream(connection, usb, MIOS_INPUT, cancel.get(), status);
         stream.setTimeout(5000);
         MIOSWireInputFormat format{}; stream.read(&format, sizeof format);
@@ -116,7 +115,6 @@ void RemoteInput::run(Connection connection, bool usb) {
         post(L"Control off");
     } catch (const std::exception &error) {
         if (!aborted.load()) {
-            std::lock_guard lock(errorMutex);
             const std::string &text = remoteError.empty() ? std::string(error.what()) : remoteError;
             int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
             std::wstring message(static_cast<size_t>(count), 0);
