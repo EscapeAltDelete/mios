@@ -67,7 +67,7 @@ static std::wstring message(SOCKET socket, std::vector<uint32_t> *devices = null
                 element.assign(text, length);
                 if (element == L"key") key.clear();
                 if (devices && depth == 2 && element == L"array" && key == L"DeviceList") deviceList = true;
-            } else if (devices && deviceList && depth == 3 && std::wstring_view(text, length) == L"dict") {
+            } else if (devices && deviceList && depth == 4 && std::wstring_view(text, length) == L"dict") {
                 if (transport == L"USB") {
                     if (device.empty() || device.find_first_not_of(L"0123456789") != std::wstring::npos)
                         throw std::runtime_error("Invalid USB device ID");

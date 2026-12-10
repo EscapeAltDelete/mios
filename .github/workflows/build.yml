@@ -353,6 +353,14 @@ jobs:
           if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Private trace acceptance exceeded its execution budget' }
           Get-Content (Join-Path $build 'trace-acceptance.txt'), (Join-Path $build 'trace-acceptance-errors.txt')
           if ($process.ExitCode -ne 0) { throw 'Private trace event integrity failed' }
+      - name: Verify independent Windows sessions and USB selection
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios.exe'
+          $process = Start-Process -FilePath python -ArgumentList 'tests/windows_sessions.py', ('"{0}"' -f $exe) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path (Split-Path $exe) 'sessions.txt') -RedirectStandardError (Join-Path (Split-Path $exe) 'sessions-errors.txt')
+          if (-not $process.WaitForExit(17000)) { $process.Kill($true); throw 'Windows session test exceeded its deadline' }
+          Get-Content (Join-Path (Split-Path $exe) 'sessions.txt'), (Join-Path (Split-Path $exe) 'sessions-errors.txt')
+          if ($process.ExitCode -ne 0) { throw 'Windows session test failed' }
       - name: Validate embedded source version
         shell: pwsh
         run: |

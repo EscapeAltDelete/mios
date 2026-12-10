@@ -99,6 +99,18 @@ class NativeWindowsUIContracts(unittest.TestCase):
         self.assertIn("PostMessageW(session->window, ThemeChangedMessage, 0, 0)", SOURCE)
         self.assertIn("case ThemeChangedMessage: app->theme(); return 0;", SOURCE)
 
+    def test_each_window_owns_a_session_and_its_workers(self):
+        create = section(SOURCE, "static void openSession(Sessions &sessions", "int WINAPI wWinMain(")
+        self.assertIn("std::make_unique<App>", create)
+        self.assertIn("sessions.push_back(std::move(owner))", create)
+        self.assertIn("if (sessions.empty()) { result = 0; break; }", SOURCE)
+        self.assertIn("GetAncestor(message.hwnd, GA_ROOTOWNER)", SOURCE)
+        self.assertIn("std::make_unique<RemoteInput>(window, sessionConnection, sessionUSB)", SOURCE)
+        self.assertIn("prefs.connection = sessionConnection; prefs.usb = sessionUSB;", SOURCE)
+        self.assertIn("sessionConnection = preferences.connection; sessionUSB = preferences.usb;", SOURCE)
+        transport = (Path(__file__).resolve().parents[1] / "windows" / "transport.cpp").read_text(encoding="utf-8")
+        self.assertIn("connectUSB(connection.usbDevice, stop)", transport)
+
     def test_regression_fixture_catches_removed_audio_or_emergency_lock(self):
         altered = SOURCE.replace("app->startControl(); app->startAudio(); return 0;",
                                  "app->startControl(); return 0;", 1)
