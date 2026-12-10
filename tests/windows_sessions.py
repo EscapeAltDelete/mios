@@ -36,6 +36,8 @@ user.FindWindowExW.restype = handle
 user.GetDlgItem.argtypes = [handle, ctypes.c_int]
 user.GetDlgItem.restype = handle
 user.IsWindowVisible.argtypes = [handle]
+user.MoveWindow.argtypes = [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL]
+user.GetWindowRect.argtypes = [handle, ctypes.POINTER(wintypes.RECT)]
 user.PostMessageW.argtypes = [handle, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user.SendMessageTimeoutW.argtypes = [handle, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
@@ -58,6 +60,28 @@ def send(window, message, value=0):
     return result.value
 
 
+def bounds(window):
+    rect = wintypes.RECT()
+    assert user.GetWindowRect(window, ctypes.byref(rect))
+    return rect
+
+
+def check_layout(window):
+    for width in (1140, 800, 1320, 800):
+        assert user.MoveWindow(window, 10, 10, width, 640, True)
+        frame = bounds(window)
+        for ids in ((105, 101, 102, 104), (150, 152, 106, 103, 100)):
+            controls = [bounds(user.GetDlgItem(window, id)) for id in ids]
+            assert frame.left <= controls[0].left and controls[-1].right <= frame.right
+            assert len({rect.top for rect in controls}) == 1
+            assert all(a.right <= b.left for a, b in zip(controls, controls[1:]))
+    assert user.PostMessageW(window, 0x111, 101, 0)  # Settings
+    settings = wait_for(lambda: user.FindWindowExW(None, None, "mios.settings", None))
+    wait_for(lambda: user.IsWindowVisible(settings))
+    assert bounds(user.GetDlgItem(settings, 219)).bottom < bounds(user.GetDlgItem(settings, 420)).top
+    assert user.PostMessageW(settings, 0x10, 0, 0)
+
+
 deadline = time.monotonic() + 14
 with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
     mux.selected = None
@@ -70,6 +94,7 @@ with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
                 usb = wait_for(lambda: user.GetDlgItem(first, 152))
                 wait_for(lambda: send(usb, 0x146) == 2)  # CB_GETCOUNT, excludes the network record.
                 assert send(usb, 0x150, 0) == 9 and send(usb, 0x150, 1) == 42  # CB_GETITEMDATA
+                check_layout(first)
                 assert user.PostMessageW(first, 0x111, 105, 0)  # New session
                 second = wait_for(lambda: user.FindWindowExW(None, None, "mios", "mios — Session 2"))
                 wait_for(lambda: user.IsWindowVisible(user.GetDlgItem(second, 151)))
@@ -85,7 +110,7 @@ with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
                 assert user.IsWindowVisible(second) and user.IsWindowVisible(third)
                 assert user.PostMessageW(second, 0x10, 0, 0) and user.PostMessageW(third, 0x10, 0, 0)
                 assert process.wait(timeout=max(0.1, deadline - time.monotonic())) == 0
-                print("Independent windows, USB discovery and selected-device routing passed")
+                print("Independent windows, resizing, settings layout, and selected-device routing passed")
             finally:
                 if process.poll() is None:
                     process.kill()

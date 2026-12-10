@@ -1065,32 +1065,31 @@ void App::layout() {
     const int row = scale(74), rowHeight = scale(34);
     const bool usb = SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0;
     // Connection is the primary action; less frequent controls live above it.
-    struct Placement { int id, x, y, width, height; };
-    const Placement actions[] = {
-        {NewSessionButton, width - scale(456), top, scale(112), actionHeight},
-        {SettingsButton, width - scale(336), top, scale(92), actionHeight},
-        {FullscreenButton, width - scale(236), top, scale(94), actionHeight},
-        {PerformanceButton, width - scale(134), top, scale(116), actionHeight},
-        {ReconnectButton, width - scale(252), row, scale(108), rowHeight},
-        {ConnectButton, width - scale(136), row, scale(118), rowHeight},
-        {UsbRefreshButton, edge + scale(320), row, scale(102), rowHeight}
+    struct Placement { HWND child; int x, y, width, height; bool visible; };
+    const Placement controls[] = {
+        {GetDlgItem(window, NewSessionButton), width - scale(456), top, scale(112), actionHeight, !fullscreen},
+        {GetDlgItem(window, SettingsButton), width - scale(336), top, scale(92), actionHeight, !fullscreen},
+        {GetDlgItem(window, FullscreenButton), width - scale(236), top, scale(94), actionHeight, !fullscreen},
+        {GetDlgItem(window, PerformanceButton), width - scale(134), top, scale(116), actionHeight, !fullscreen},
+        {GetDlgItem(window, ReconnectButton), width - scale(252), row, scale(108), rowHeight, !fullscreen},
+        {GetDlgItem(window, ConnectButton), width - scale(136), row, scale(118), rowHeight, !fullscreen},
+        {GetDlgItem(window, UsbRefreshButton), edge + scale(320), row, scale(102), rowHeight, !fullscreen && usb},
+        {GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), !fullscreen},
+        {GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), scale(210), !fullscreen && !usb},
+        {GetDlgItem(window, QuickUsb), edge + scale(128), row, scale(184), scale(210), !fullscreen && usb},
+        {status, edge, rect.bottom - scale(38), (std::max)(1, width - 2 * edge), scale(24), !fullscreen},
+        {videoWindow, 0, fullscreen ? 0 : scale(128), width,
+            (std::max)(1, static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(176))), true}
     };
-    for (const auto &action : actions) {
-        HWND button = GetDlgItem(window, action.id);
-        ShowWindow(button, fullscreen || (action.id == UsbRefreshButton && !usb) ? SW_HIDE : SW_SHOW);
-        MoveWindow(button, action.x, action.y, action.width, action.height, TRUE);
+    HDWP layout = BeginDeferWindowPos(static_cast<int>(std::size(controls)));
+    if (!layout) throw std::runtime_error("Begin application layout failed");
+    for (const auto &entry : controls) {
+        layout = DeferWindowPos(layout, entry.child, nullptr, entry.x, entry.y, entry.width, entry.height,
+            SWP_NOZORDER | SWP_NOACTIVATE | (entry.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        if (!layout) throw std::runtime_error("Place application control failed");
     }
-    ShowWindow(GetDlgItem(window, QuickTransport), fullscreen ? SW_HIDE : SW_SHOW);
-    ShowWindow(GetDlgItem(window, QuickHost), fullscreen || usb ? SW_HIDE : SW_SHOW);
-    ShowWindow(GetDlgItem(window, QuickUsb), fullscreen || !usb ? SW_HIDE : SW_SHOW);
-    MoveWindow(GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), TRUE);
-    MoveWindow(GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), scale(210), TRUE);
-    MoveWindow(GetDlgItem(window, QuickUsb), edge + scale(128), row, scale(184), scale(210), TRUE);
-    ShowWindow(status, fullscreen ? SW_HIDE : SW_SHOW);
-    MoveWindow(status, edge, rect.bottom - scale(38),
-        (std::max)(1, width - 2 * edge), scale(24), TRUE);
-    MoveWindow(videoWindow, 0, fullscreen ? 0 : scale(128),
-        width, (std::max)(1, static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(176))), TRUE);
+    if (!EndDeferWindowPos(layout)) throw std::runtime_error("Apply application layout failed");
+    InvalidateRect(window, nullptr, TRUE);
     SetEvent(redraw.get());
 }
 
@@ -1117,7 +1116,10 @@ void App::theme() {
     // DarkMode_Explorer is an optional visual style; manually drawn input colors
     // remain readable even when the system has no matching dark common-control style.
     auto apply = [](HWND child, LPARAM darkMode) -> BOOL {
-        SetWindowTheme(child, darkMode ? L"DarkMode_Explorer" : nullptr, nullptr);
+        wchar_t type[32]{};
+        GetClassNameW(child, type, static_cast<int>(std::size(type)));
+        const bool input = lstrcmpiW(type, L"ComboBox") == 0 || lstrcmpiW(type, L"Edit") == 0;
+        SetWindowTheme(child, darkMode ? (input ? L"DarkMode_CFD" : L"DarkMode_Explorer") : nullptr, nullptr);
         InvalidateRect(child, nullptr, TRUE);
         return TRUE;
     };
@@ -1137,6 +1139,13 @@ static HBRUSH controlColors(const App &app, UINT message, HDC dc) {
     SetBkMode(dc, TRANSPARENT);
     SetBkColor(dc, app.dark ? RGB(29,30,34) : RGB(247,248,250));
     return app.background;
+}
+
+static void setChildFont(HWND window, HFONT font) {
+    EnumChildWindows(window, [](HWND child, LPARAM value) -> BOOL {
+        SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(value), FALSE);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(font));
 }
 
 static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *label, DWORD style, HFONT font) {
@@ -1281,6 +1290,42 @@ static uint16_t keyUsage(LPARAM parameter) {
     return scan < std::size(scanToHID) ? scanToHID[scan] : 0;
 }
 
+static LRESULT CALLBACK settingsTabs(HWND tab, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
+    const auto &app = *reinterpret_cast<App *>(data);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(tab, settingsTabs, id);
+    if (!app.dark) return DefSubclassProc(tab, message, w, l);
+    if (message == WM_ERASEBKGND) return 1;
+    if (message != WM_PAINT && message != WM_PRINTCLIENT) return DefSubclassProc(tab, message, w, l);
+    PAINTSTRUCT paint;
+    HDC dc = message == WM_PAINT ? BeginPaint(tab, &paint) : reinterpret_cast<HDC>(w);
+    RECT rect;
+    GetClientRect(tab, &rect);
+    FillRect(dc, &rect, app.background);
+    SetBkMode(dc, TRANSPARENT);
+    auto old = SelectObject(dc, app.settingsFont);
+    auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    for (int i = 0; i < TabCtrl_GetItemCount(tab); ++i) {
+        wchar_t text[32]{};
+        TCITEMW item{TCIF_TEXT}; item.pszText = text; item.cchTextMax = static_cast<int>(std::size(text));
+        if (!TabCtrl_GetItem(tab, i, &item) || !TabCtrl_GetItemRect(tab, i, &rect)) continue;
+        bool selected = i == TabCtrl_GetCurSel(tab);
+        if (selected) {
+            FillRect(dc, &rect, app.inputBackground);
+            SetDCBrushColor(dc, RGB(90,112,148));
+            FrameRect(dc, &rect, brush);
+        }
+        SetTextColor(dc, selected ? RGB(240,241,245) : RGB(163,166,177));
+        DrawTextW(dc, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (GetFocus() == tab && i == TabCtrl_GetCurFocus(tab)) {
+            InflateRect(&rect, -2, -2);
+            DrawFocusRect(dc, &rect);
+        }
+    }
+    SelectObject(dc, old);
+    if (message == WM_PAINT) EndPaint(tab, &paint);
+    return 0;
+}
+
 static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
@@ -1289,13 +1334,34 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
         if (message == WM_DPICHANGED) {
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            HFONT old = app->settingsFont; app->settingsFont = windowFont(window); DeleteObject(old);
-            app->layoutSettings(); return 0;
+            HFONT old = app->settingsFont; app->settingsFont = windowFont(window);
+            setChildFont(window, app->settingsFont);
+            DeleteObject(old);
+            app->layoutSettings(); RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); return 0;
         }
         if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
         if (message == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->idFrom == SettingsTab && reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE) {
             if (TabCtrl_GetCurSel(app->field(SettingsTab)) == 1) app->listAudioDevices();
             app->layoutSettings(); return 0;
+        }
+        if (message == WM_NOTIFY && app->dark) {
+            const auto *header = reinterpret_cast<NMHDR *>(l);
+            if (header->idFrom == VolumeField && header->code == NM_CUSTOMDRAW) {
+                const auto &draw = *reinterpret_cast<NMCUSTOMDRAW *>(l);
+                if (draw.dwDrawStage == CDDS_PREPAINT) {
+                    RECT rect; GetClientRect(header->hwndFrom, &rect);
+                    FillRect(draw.hdc, &rect, app->background);
+                    return CDRF_NOTIFYITEMDRAW;
+                }
+                if (draw.dwDrawStage == CDDS_ITEMPREPAINT && (draw.dwItemSpec == TBCD_THUMB || draw.dwItemSpec == TBCD_CHANNEL)) {
+                    const bool thumb = draw.dwItemSpec == TBCD_THUMB;
+                    auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                    SetDCBrushColor(draw.hdc, thumb ? RGB(161,187,223) : RGB(71,75,84));
+                    FillRect(draw.hdc, &draw.rc, brush);
+                    if (thumb && GetFocus() == header->hwndFrom) DrawFocusRect(draw.hdc, &draw.rc);
+                    return CDRF_SKIPDEFAULT;
+                }
+            }
         }
         if (message == WM_HSCROLL && reinterpret_cast<HWND>(l) == app->field(VolumeField)) { app->applyAudio(); return 0; }
         if (message == WM_COMMAND) {
@@ -1316,7 +1382,9 @@ void App::layoutSettings() {
     const int dpi = static_cast<int>(GetDpiForWindow(settings));
     auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
     const bool audioPage = TabCtrl_GetCurSel(field(SettingsTab)) == 1;
-    MoveWindow(field(SettingsTab), scale(12), scale(12), scale(612), scale(440), TRUE);
+    HWND tabs = field(SettingsTab);
+    TabCtrl_SetItemSize(tabs, scale(94), scale(28));
+    MoveWindow(tabs, scale(28), scale(14), scale(208), scale(36), TRUE);
     ShowWindow(GetDlgItem(settings, 420), audioPage ? SW_HIDE : SW_SHOW);
     ShowWindow(GetDlgItem(settings, 421), audioPage ? SW_SHOW : SW_HIDE);
     MoveWindow(GetDlgItem(settings, 420), scale(32), scale(64), scale(590), scale(40), TRUE);
@@ -1343,11 +1411,13 @@ void App::layoutSettings() {
 void App::showSettings() {
     if (!settings) {
         int dpi = static_cast<int>(GetDpiForWindow(window)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
-        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"mios  ·  Settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"mios  ·  Settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(550), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!settings) throw std::runtime_error("Create settings window failed");
         settingsFont = windowFont(settings);
-        control(settings, SettingsTab, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, settingsFont);
+        HWND tabs = control(settings, SettingsTab, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS | TCS_FIXEDWIDTH, settingsFont);
+        if (!SetWindowSubclass(tabs, settingsTabs, 1, reinterpret_cast<DWORD_PTR>(this)))
+            throw std::runtime_error("Set settings tab appearance failed");
         TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Video");
         TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
         tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
@@ -1361,7 +1431,7 @@ void App::showSettings() {
         }
         control(settings, ApplyButton, L"BUTTON", L"Apply", WS_TABSTOP | BS_DEFPUSHBUTTON, settingsFont);
         control(settings, 412, L"STATIC", L"Audio volume", 0, settingsFont);
-        control(settings, VolumeField, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ, settingsFont);
+        control(settings, VolumeField, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, settingsFont);
         control(settings, MuteField, L"BUTTON", L"Mute", WS_TABSTOP | BS_AUTOCHECKBOX, settingsFont);
         control(settings, 413, L"STATIC", L"Playback device", 0, settingsFont);
         control(settings, AudioDeviceField, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, settingsFont);
@@ -1502,15 +1572,12 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 (!app->audioStopRequested.load() && app->audioRetries++ == 0)))
                 app->startAudio();
             return 0;
-        case WM_SIZE: if (app->videoWindow) app->layout(); return 0;
+        case WM_SIZE: if (app->videoWindow && w != SIZE_MINIMIZED) app->layout(); return 0;
         case WM_DPICHANGED: {
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
             HFONT old = app->font; app->font = windowFont(window);
-            EnumChildWindows(window, [](HWND child, LPARAM font) -> BOOL {
-                SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(font), TRUE);
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(app->font));
+            setChildFont(window, app->font);
             DeleteObject(old);
             HFONT oldTitle = app->titleFont;
             app->titleFont = headingFont(window, app->font);
