@@ -163,6 +163,8 @@ int main(int argc, char **argv) {
                 std::vector<unsigned char> source(4500, 0x55); source[0] = source[1] = source[2] = 0; source[3] = 1;
                 source[4] = codec == MIOS_CODEC_HEVC ? 0x26 : 0x65;
                 if (codec == MIOS_CODEC_HEVC) source[5] = 1;
+                std::memcpy(source.data() + 17, "\0\0\3\1", 4);
+                std::memcpy(source.data() + 3400, source.data(), 6);
                 MIOSWireFrame frame{}; frame.magic = MIOS_FRAME_MAGIC; frame.sequence = sequence; frame.bytes = static_cast<uint32_t>(source.size()); frame.codec = codec;
                 frame.width = frame.visible_width = 320; frame.height = frame.visible_height = 192; frame.nominal_fps = 60;
                 std::vector<std::vector<unsigned char>> packets;

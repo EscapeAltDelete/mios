@@ -60,9 +60,13 @@ public:
             unsigned at = 0;
             while (at < size) {
                 if (size - at < 5 || std::memcmp(data + at, "\0\0\0\1", 4)) throw std::runtime_error("Invalid Annex B access unit");
-                unsigned end = at + 4;
-                while (end + 4 <= size && std::memcmp(data + end, "\0\0\0\1", 4)) ++end;
-                if (end + 4 > size) end = size;
+                unsigned end = size;
+                for (unsigned candidate = at + 4; size - candidate >= 4; ++candidate) {
+                    const auto *one = static_cast<const unsigned char *>(std::memchr(data + candidate + 3, 1, size - candidate - 3));
+                    if (!one) break;
+                    candidate = static_cast<unsigned>(one - data) - 3;
+                    if (!one[-3] && !one[-2] && !one[-1]) { end = candidate; break; }
+                }
                 unsigned count = end - at - 4, header = codec == MIOS_CODEC_HEVC ? 2u : 1u;
                 if (count < header) throw std::runtime_error("Truncated video NAL");
                 if (count <= 1000) fragments.push_back({at, count, 0, header, true, true});
