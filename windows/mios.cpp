@@ -34,6 +34,7 @@ constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMe
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
 constexpr UINT GeometryMessage = WM_APP + 10, ThemeChangedMessage = WM_APP + 11;
 constexpr UINT UsbDevicesMessage = WM_APP + 12;
+constexpr UINT StreamStatsMessage = WM_APP + 13;
 constexpr UINT_PTR WheelReleaseTimer = 1;
 constexpr UINT WheelReleaseMs = 100;
 enum { ConnectButton = 100, SettingsButton, FullscreenButton, ReconnectButton, PerformanceButton, NewSessionButton, UsbRefreshButton };
@@ -41,6 +42,7 @@ enum { QuickTransport = 150, QuickHost, QuickUsb };
 enum { CodecField = 205, SizeField,
     FPSField, BitrateField, RotationField, AspectField, ApplyButton };
 enum { VolumeField = 215, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
+enum { PerformanceStatus = 230, PerformanceStream, PerformanceCapture };
 
 struct Mode {
     uint32_t codec;
@@ -195,8 +197,8 @@ struct App {
     Sessions &sessions;
     const size_t sessionNumber;
     const bool saveDefaults;
-    HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr;
-    HFONT font = nullptr, settingsFont = nullptr, titleFont = nullptr;
+    HWND window = nullptr, videoWindow = nullptr, status = nullptr, settings = nullptr, performance = nullptr;
+    HFONT font = nullptr, settingsFont = nullptr, titleFont = nullptr, performanceFont = nullptr;
     HBRUSH background = nullptr, inputBackground = nullptr;
     bool dark = false, fullscreen = false, closing = false, reconnect = false;
     WINDOWPLACEMENT placement{sizeof placement};
@@ -214,7 +216,7 @@ struct App {
     std::optional<MIOSWireMode> change;
     std::atomic<bool> disconnect{false};
     std::atomic<bool> streaming{false};
-    std::atomic<bool> requestResources{false};
+    std::atomic<bool> performanceVisible{false};
     bool running = false;
     Connection sessionConnection;
     bool sessionUSB = false, audioRunning = false, audioRestart = false;
@@ -236,7 +238,8 @@ struct App {
     DWORD zoomDistance = 0;
     uint64_t wheelDeadline = 0;
     unsigned controlRetries = 0, audioRetries = 0;
-    std::wstring videoStatus, controlStatus;
+    std::wstring videoStatus = L"Ready to connect";
+    std::wstring controlStatus, streamStats, captureStats;
 
     App(Sessions &owner, size_t id, Preferences prefs, bool primary):
         sessions(owner), sessionNumber(id), saveDefaults(primary), preferences(std::move(prefs)) {}
@@ -249,7 +252,8 @@ struct App {
         if (worker.joinable()) worker.join();
         if (usbWorker.joinable()) usbWorker.join();
         if (window) closeWindow();
-        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(titleFont); DeleteObject(background); DeleteObject(inputBackground);
+        DeleteObject(font); DeleteObject(settingsFont); DeleteObject(titleFont); DeleteObject(performanceFont);
+        DeleteObject(background); DeleteObject(inputBackground);
     }
 
     HWND field(int id) { return GetDlgItem(settings, id); }
@@ -261,6 +265,14 @@ struct App {
     void layout();
     void layoutSettings();
     void showSettings();
+    void showPerformance();
+    void layoutPerformance();
+    void updatePerformance();
+    void setStatus(std::wstring text) {
+        videoStatus = std::move(text);
+        SetWindowTextW(status, videoStatus.c_str());
+        updatePerformance();
+    }
     void fillModes(bool preserveSelection = false);
     void refreshUSB();
     void showUSBDevices();
@@ -281,14 +293,13 @@ struct App {
     RECT touchRect(unsigned &rotation) const;
     bool touch(LONG, LONG, bool down, bool move = false);
     bool gestureInput(POINT, LONG, LONG, double scale = 0);
-    void updateStatus() { SetWindowTextW(status, controlStatus.empty() ? videoStatus.c_str() : (videoStatus + L" · " + controlStatus).c_str()); }
     void stop() {
         if (!running) return;
         stopAudio(true);
         stopControl(true);
         disconnect = true;
         SetEvent(streaming.load() ? command.get() : cancel.get());
-        SetWindowTextW(status, L"Disconnecting…");
+        setStatus(L"Disconnecting…");
     }
     void toggleFullscreen();
 };
@@ -297,7 +308,7 @@ void App::closeWindow() {
     input.reset();
     if (audioWorker.joinable()) audioWorker.join();
     MSG pending;
-    for (UINT id : {StatusMessage, InputStatusMessage, AudioStatusMessage, PerformanceMessage, ModesMessage}) {
+    for (UINT id : {StatusMessage, InputStatusMessage, AudioStatusMessage, PerformanceMessage, StreamStatsMessage, ModesMessage}) {
         while (PeekMessageW(&pending, window, id, id, PM_REMOVE)) {
             if (id == ModesMessage) delete reinterpret_cast<std::vector<Mode> *>(pending.lParam);
             else delete reinterpret_cast<std::wstring *>(pending.lParam);
@@ -330,7 +341,6 @@ void App::stream(Preferences prefs) {
     std::string lastError;
     std::mutex errorMutex;
     std::atomic<uint64_t> clockPending{0};
-    std::atomic<bool> showCaptureResources{false};
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
@@ -385,7 +395,7 @@ void App::stream(Preferences prefs) {
                     TraceLoggingUInt64(counter(L"skipped_credits"), "skipped_credits"),
                     TraceLoggingUInt64(counter(L"skipped_submitting"), "skipped_submitting"),
                     TraceLoggingUInt64(counter(L"encoder_dropped"), "encoder_dropped"));
-                if (!showCaptureResources.exchange(false)) return;
+                if (!performanceVisible.load()) return;
                 wchar_t details[768];
                 swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\n%ls: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
                     values.GetNamedNumber(L"footprint_bytes") / 1048576.0,
@@ -395,8 +405,7 @@ void App::stream(Preferences prefs) {
                     values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"),
                     values.GetNamedNumber(L"capture_callbacks"), values.GetNamedNumber(L"skipped_credits"),
                     values.GetNamedNumber(L"skipped_submitting"), values.GetNamedNumber(L"encoder_dropped"));
-                auto message = std::make_unique<std::wstring>(details);
-                if (PostMessageW(window, PerformanceMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
+                post(details, PerformanceMessage);
             }
             if (!text.empty() && text.rfind("MIOS_", 0) != 0 &&
                 (text.rfind("Encoder run failed:", 0) != 0 || lastError.empty())) lastError = text;
@@ -471,10 +480,13 @@ void App::stream(Preferences prefs) {
                         bool stopped = false;
                         unsigned missed = 0;
                         uint64_t nextHeartbeat = GetTickCount64() + (diagnostics ? 0 : 5000);
+                        uint64_t nextResources = 0;
                         for (;;) {
                             uint64_t now = GetTickCount64();
+                            const uint64_t deadline = !stopped && performanceVisible.load()
+                                ? (std::min)(nextHeartbeat, nextResources) : nextHeartbeat;
                             DWORD result = WaitForMultipleObjects(2, waits, FALSE,
-                                nextHeartbeat > now ? static_cast<DWORD>(nextHeartbeat - now) : 0);
+                                deadline > now ? static_cast<DWORD>(deadline - now) : 0);
                             if (result == WAIT_OBJECT_0) return;
                             if (result == WAIT_FAILED) throw std::runtime_error("Wait for connection control failed");
                             if (stopped) { SetEvent(cancel.get()); return; }
@@ -490,11 +502,13 @@ void App::stream(Preferences prefs) {
                                 stream.write(packet, sizeof packet);
                             }
                             now = GetTickCount64();
-                            const bool showResources = requestResources.exchange(false);
-                            if (showResources) showCaptureResources = true;
-                            if (showResources || (now >= nextHeartbeat && TraceLoggingProviderEnabled(trace, 5, CaptureResourcesKeyword))) {
+                            const bool showResources = performanceVisible.load();
+                            if (!showResources) nextResources = 0;
+                            if ((showResources && now >= nextResources) ||
+                                (now >= nextHeartbeat && TraceLoggingProviderEnabled(trace, 5, CaptureResourcesKeyword))) {
                                 uint64_t request = MIOS_CONSUMER_RESOURCES; stream.write(&request, sizeof request);
                                 now = GetTickCount64();
+                                if (showResources) nextResources = now + 1000;
                             }
                             if (now >= nextHeartbeat) {
                                 if (clockPending.load()) {
@@ -521,8 +535,7 @@ void App::stream(Preferences prefs) {
                     const auto &source = pending[decoded % 2];
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
-                        post(std::wstring(prefs.usb ? L"USB" : L"LAN") + L" · " + (source.codec == MIOS_CODEC_H264 ? L"H.264 " : L"HEVC ") +
-                            std::to_wstring(rotation % 2 ? source.visible_height : source.visible_width) + L" × " + std::to_wstring(rotation % 2 ? source.visible_width : source.visible_height) + L" · Connected");
+                        post(L"Connected");
                         announceFrame = false; announcedTransform = source.transform_flags;
                         uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
                         PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
@@ -617,18 +630,21 @@ void App::stream(Preferences prefs) {
                     if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
                     encodeNS += frame.encode_end_ns - frame.encode_start_ns;
                     uint64_t now = clockNS(), elapsed = now - intervalStart;
-                    if (elapsed >= 1000000000) {
+                    if (elapsed >= 1000000000 && performanceVisible.load()) {
                         wchar_t stats[256];
                         wchar_t outputDuration[32];
                         if (outputFrames) swprintf_s(outputDuration, L"%.1f ms", outputNS / (outputFrames * 1e6));
                         else wcscpy_s(outputDuration, L"pending");
                         const bool rotated = sourceRotation(frame.transform_flags) % 2 != 0;
-                        swprintf_s(stats, L"%s  ·  %s %u × %u  ·  %.1f decoded fps  ·  %.1f Mbps  ·  Encode %.1f ms  ·  Output/render/ACK %s",
-                            prefs.usb ? L"USB" : L"LAN", frame.codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC",
+                        swprintf_s(stats, L"%s  ·  %s %u × %u\n%.1f decoded fps  ·  %.1f Mbps\nEncode %.1f ms  ·  Output/render/ACK %s",
+                            prefs.usb ? L"USB" : L"Wi-Fi", frame.codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC",
                             rotated ? frame.visible_height : frame.visible_width, rotated ? frame.visible_width : frame.visible_height,
                             (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                             encodeNS / (frames * 1e6), outputDuration);
-                        post(stats); intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = outputFrames = 0;
+                        post(stats, StreamStatsMessage);
+                    }
+                    if (elapsed >= 1000000000) {
+                        intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = outputFrames = 0;
                     }
                 }
                 finishReady(); video.drain(); consume(); finishReady();
@@ -657,7 +673,7 @@ void App::stream(Preferences prefs) {
 void App::startControl() {
     if (!streaming.load() || controlSuppressed) return;
     if (input) { controlRestart = true; return; }
-    controlRestart = false; controlStatus = L"Connecting control..."; updateStatus();
+    controlRestart = false; controlStatus = L"Connecting control..."; updatePerformance();
     input = std::make_unique<RemoteInput>(window, sessionConnection, sessionUSB);
 }
 
@@ -869,7 +885,7 @@ bool App::readTarget() {
         HWND choice = GetDlgItem(window, QuickUsb);
         LRESULT index = SendMessageW(choice, CB_GETCURSEL, 0, 0);
         if (index == CB_ERR) {
-            SetWindowTextW(status, SendMessageW(choice, CB_GETCOUNT, 0, 0) > 0 ?
+            setStatus(SendMessageW(choice, CB_GETCOUNT, 0, 0) > 0 ?
                 L"Choose a USB device." : L"Connect an iPhone or iPad by USB, then refresh.");
             SetFocus(choice);
             return false;
@@ -879,7 +895,7 @@ bool App::readTarget() {
         target.host = content(GetDlgItem(window, QuickHost));
         IN_ADDR address{};
         if (InetPtonW(AF_INET, target.host.c_str(), &address) != 1) {
-            SetWindowTextW(status, L"Enter the device’s Wi-Fi IPv4 address.");
+            setStatus(L"Enter the device’s Wi-Fi IPv4 address.");
             SetFocus(GetDlgItem(window, QuickHost));
             return false;
         }
@@ -887,7 +903,7 @@ bool App::readTarget() {
     for (const auto &other : sessions)
         if (other.get() != this && other->running && other->sessionUSB == usb &&
             (usb ? other->sessionConnection.usbDevice == target.usbDevice : other->sessionConnection.host == target.host)) {
-            SetWindowTextW(status, L"This device already has a session.");
+            setStatus(L"This device already has a session.");
             ShowWindow(other->window, SW_RESTORE); SetForegroundWindow(other->window);
             return false;
         }
@@ -904,11 +920,14 @@ void App::connect() {
     if (audioRunning) { audioRestart = true; stopAudio(true); }
     ResetEvent(cancel.get()); ResetEvent(workerDone.get()); ResetEvent(command.get());
     { std::lock_guard lock(mutex); change.reset(); }
-    disconnect = false; streaming = false; requestResources = false; running = true; modes.clear(); fillModes();
+    disconnect = false; streaming = false; running = true; modes.clear(); fillModes();
+    controlStatus.clear(); streamStats.clear(); captureStats.clear();
+    setStatus(L"Connecting…");
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
     const auto title = L"mios — Session " + std::to_wstring(sessionNumber) + (sessionUSB ? L" · USB" : L" · Wi-Fi");
     SetWindowTextW(window, title.c_str());
     if (settings) SetWindowTextW(settings, (title + L" · Settings").c_str());
+    if (performance) SetWindowTextW(performance, (title + L" · Performance").c_str());
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
 }
 
@@ -951,7 +970,7 @@ void App::showUSBDevices() {
     if (!previous && usbDevices.size() == 1) previous = usbDevices.front();
     selectChoice(choice, previous);
     if (!running && SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0) {
-        SetWindowTextW(status, !usbError.empty() ? usbError.c_str() :
+        setStatus(!usbError.empty() ? usbError.c_str() :
             usbDevices.empty() ? L"No USB devices found. Connect a device and refresh." : L"Choose a USB device and connect.");
     }
 }
@@ -1002,8 +1021,8 @@ void App::apply() {
     display.rotation = next.rotation; display.stretch = next.stretch;
     SetEvent(redraw.get());
     preferences = next;
-    if (!running) SetWindowTextW(status, L"Settings saved. Ready to connect.");
-    else if (streamChanged) SetWindowTextW(status, L"Applying stream settings…");
+    if (!running) setStatus(L"Settings saved. Ready to connect.");
+    else if (streamChanged) setStatus(L"Applying stream settings…");
 }
 
 void App::applyAudio() {
@@ -1077,9 +1096,9 @@ void App::layout() {
         {GetDlgItem(window, QuickTransport), edge, row, scale(118), scale(180), !fullscreen},
         {GetDlgItem(window, QuickHost), edge + scale(128), row, scale(184), scale(210), !fullscreen && !usb},
         {GetDlgItem(window, QuickUsb), edge + scale(128), row, scale(184), scale(210), !fullscreen && usb},
-        {status, edge, rect.bottom - scale(38), (std::max)(1, width - 2 * edge), scale(24), !fullscreen},
+        {status, edge, scale(51), (std::max)(1, width - 2 * edge), scale(20), !fullscreen},
         {videoWindow, 0, fullscreen ? 0 : scale(128), width,
-            (std::max)(1, static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(176))), true}
+            (std::max)(1, static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(128))), true}
     };
     HDWP layout = BeginDeferWindowPos(static_cast<int>(std::size(controls)));
     if (!layout) throw std::runtime_error("Begin application layout failed");
@@ -1099,11 +1118,7 @@ void App::theme() {
     // Microsoft's documented weighted foreground-lightness check.
     dark = 5 * foreground.G + 2 * foreground.R + foreground.B > 8 * 128;
     BOOL useDark = dark;
-    check(DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set window appearance");
-    if (settings) check(DwmSetWindowAttribute(settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set settings appearance");
     DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
-    DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
-    if (settings) DwmSetWindowAttribute(settings, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
     HBRUSH page = CreateSolidBrush(dark ? RGB(29,30,34) : RGB(247,248,250));
     HBRUSH field = CreateSolidBrush(dark ? RGB(44,46,52) : RGB(255,255,255));
     if (!page || !field) {
@@ -1123,10 +1138,13 @@ void App::theme() {
         InvalidateRect(child, nullptr, TRUE);
         return TRUE;
     };
-    EnumChildWindows(window, apply, dark ? 1 : 0);
-    if (settings) EnumChildWindows(settings, apply, dark ? 1 : 0);
-    InvalidateRect(window, nullptr, TRUE);
-    if (settings) InvalidateRect(settings, nullptr, TRUE);
+    for (HWND surface : {window, settings, performance}) {
+        if (!surface) continue;
+        check(DwmSetWindowAttribute(surface, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof useDark), "Set window appearance");
+        DwmSetWindowAttribute(surface, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
+        EnumChildWindows(surface, apply, dark ? 1 : 0);
+        InvalidateRect(surface, nullptr, TRUE);
+    }
 }
 
 static HBRUSH controlColors(const App &app, UINT message, HDC dc) {
@@ -1449,6 +1467,87 @@ void App::showSettings() {
     ShowWindow(settings, SW_SHOW); SetForegroundWindow(settings);
 }
 
+void App::updatePerformance() {
+    if (!performance || !performanceVisible.load()) return;
+    std::wstring connection = videoStatus;
+    if (!controlStatus.empty()) connection += L"\n" + controlStatus;
+    connection += L"\n" + audioStatus;
+    SetDlgItemTextW(performance, PerformanceStatus, connection.c_str());
+    SetDlgItemTextW(performance, PerformanceStream, (L"Stream\n" + (streamStats.empty()
+        ? std::wstring(running ? L"Waiting for stream samples…" : L"Connect to view stream statistics.") : streamStats)).c_str());
+    SetDlgItemTextW(performance, PerformanceCapture, (L"Device capture\n" + (captureStats.empty()
+        ? std::wstring(running ? L"Waiting for device counters…" : L"Connect to view device counters.") : captureStats)).c_str());
+}
+
+void App::layoutPerformance() {
+    const int dpi = static_cast<int>(GetDpiForWindow(performance));
+    auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    RECT rect;
+    GetClientRect(performance, &rect);
+    const int margin = scale(20), width = (std::max)(1, static_cast<int>(rect.right) - 2 * margin);
+    MoveWindow(GetDlgItem(performance, PerformanceStatus), margin, scale(18), width, scale(68), TRUE);
+    MoveWindow(GetDlgItem(performance, PerformanceStream), margin, scale(100), width, scale(86), TRUE);
+    MoveWindow(GetDlgItem(performance, PerformanceCapture), margin, scale(204), width,
+        (std::max)(1, static_cast<int>(rect.bottom) - scale(222)), TRUE);
+}
+
+static LRESULT CALLBACK performanceProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    auto *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+    }
+    if (!app) return DefWindowProcW(window, message, w, l);
+    try {
+        switch (message) {
+        case WM_SHOWWINDOW:
+            app->performanceVisible = w != 0;
+            if (w) app->updatePerformance();
+            if (app->streaming.load()) SetEvent(app->command.get());
+            break;
+        case WM_CLOSE:
+            ShowWindow(window, SW_HIDE);
+            return 0;
+        case WM_DPICHANGED: {
+            const auto &rect = *reinterpret_cast<RECT *>(l);
+            SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            HFONT old = app->performanceFont; app->performanceFont = windowFont(window);
+            setChildFont(window, app->performanceFont);
+            DeleteObject(old);
+            app->layoutPerformance();
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC:
+            return reinterpret_cast<LRESULT>(controlColors(*app, message, reinterpret_cast<HDC>(w)));
+        case WM_ERASEBKGND: {
+            RECT rect; GetClientRect(window, &rect);
+            FillRect(reinterpret_cast<HDC>(w), &rect, app->background);
+            return 1;
+        }
+        }
+    } catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
+    return DefWindowProcW(window, message, w, l);
+}
+
+void App::showPerformance() {
+    if (!performance) {
+        const int dpi = static_cast<int>(GetDpiForWindow(window));
+        performance = CreateWindowExW(WS_EX_TOOLWINDOW, L"mios.performance", L"", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(530, dpi, 96), MulDiv(570, dpi, 96), window, nullptr, GetModuleHandleW(nullptr), this);
+        if (!performance) throw std::runtime_error("Create performance window failed");
+        performanceFont = windowFont(performance);
+        for (int id : {PerformanceStatus, PerformanceStream, PerformanceCapture})
+            control(performance, id, L"STATIC", L"", SS_LEFT, performanceFont);
+        layoutPerformance();
+        theme();
+    }
+    SetWindowTextW(performance, (content(window) + L" · Performance").c_str());
+    ShowWindow(performance, SW_SHOWNORMAL);
+    SetForegroundWindow(performance);
+}
+
 static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); app->window = window; }
@@ -1520,10 +1619,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             case SettingsButton: app->showSettings(); break;
             case FullscreenButton: app->toggleFullscreen(); break;
             case ReconnectButton: if (app->running) { app->reconnect = true; app->stop(); } else app->connect(); break;
-            case PerformanceButton:
-                if (app->streaming.load()) { app->requestResources = true; SetEvent(app->command.get()); }
-                else SetWindowTextW(app->status, L"Connect to view capture statistics.");
-                break;
+            case PerformanceButton: app->showPerformance(); break;
             }
             return 0;
         case WM_DEVICECHANGE:
@@ -1552,7 +1648,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             return 0;
         case InputStatusMessage: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l));
-            app->controlStatus = *text; app->updateStatus(); return 0;
+            app->controlStatus = *text; app->updatePerformance(); return 0;
         }
         case InputFinishedMessage:
             app->releaseInput(); app->input.reset();
@@ -1563,6 +1659,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
         case AudioStatusMessage: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->audioStatus = *text;
             if (app->settings) SetWindowTextW(app->field(AudioStatusField), text->c_str());
+            app->updatePerformance();
             return 0;
         }
         case AudioFinishedMessage:
@@ -1605,16 +1702,11 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 HFONT old = static_cast<HFONT>(SelectObject(dc, app->titleFont ? app->titleFont : app->font));
                 RECT title{scale(20), scale(13), scale(200), scale(49)};
                 DrawTextW(dc, L"mios", -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, app->font);
-                SetTextColor(dc, app->dark ? RGB(163,166,177) : RGB(111,115,127));
-                RECT subtitle{scale(21), scale(49), scale(250), scale(69)};
-                DrawTextW(dc, L"iOS mirroring", -1, &subtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old);
                 HPEN separator = CreatePen(PS_SOLID, 1, app->dark ? RGB(58,60,66) : RGB(222,225,231));
                 if (separator) {
                     HGDIOBJ previous = SelectObject(dc, separator);
                     MoveToEx(dc, 0, scale(121), nullptr); LineTo(dc, rect.right, scale(121));
-                    MoveToEx(dc, 0, rect.bottom - scale(46), nullptr); LineTo(dc, rect.right, rect.bottom - scale(46));
                     SelectObject(dc, previous); DeleteObject(separator);
                 }
             }
@@ -1622,7 +1714,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             return 0;
         }
         case StatusMessage: {
-            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->videoStatus = *text; app->updateStatus(); return 0;
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->setStatus(std::move(*text)); return 0;
         }
         case ModesMessage: {
             std::unique_ptr<std::vector<Mode>> modes(reinterpret_cast<std::vector<Mode> *>(l)); app->modes = std::move(*modes);
@@ -1630,9 +1722,12 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             if (app->saveDefaults) save(app->preferences);
             app->fillModes(); return 0;
         }
+        case StreamStatsMessage:
         case PerformanceMessage: {
             std::unique_ptr<std::wstring> details(reinterpret_cast<std::wstring *>(l));
-            MessageBoxW(window, details->c_str(), L"mios performance", MB_OK); return 0;
+            (message == StreamStatsMessage ? app->streamStats : app->captureStats) = std::move(*details);
+            app->updatePerformance();
+            return 0;
         }
         case FinishedMessage:
             app->stopAudio(true);
@@ -1640,7 +1735,9 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             if (app->worker.joinable()) app->worker.join();
             app->running = false; SetWindowTextW(GetDlgItem(window, ConnectButton), L"Connect");
             InvalidateRect(app->videoWindow, nullptr, TRUE);
-            if (app->disconnect.load()) SetWindowTextW(app->status, L"Disconnected");
+            app->streamStats.clear(); app->captureStats.clear(); app->controlStatus.clear();
+            if (app->disconnect.load()) app->setStatus(L"Disconnected");
+            else app->updatePerformance();
             if (app->closing) { if (!app->usbWorker.joinable()) app->closeWindow(); }
             else if (app->reconnect) { app->reconnect = false; app->connect(); }
             return 0;
@@ -1691,7 +1788,7 @@ static void openSession(Sessions &sessions, Preferences prefs, bool primary, int
     if (GetComboBoxInfo(address, &input) && input.hwndItem)
         SendMessageW(input.hwndItem, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Device IPv4"));
     control(app.window, QuickUsb, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, app.font);
-    app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_LEFT, app.font);
+    app.status = control(app.window, 0, L"STATIC", L"Ready to connect", SS_ENDELLIPSIS, app.font);
     app.videoWindow = CreateWindowExW(0, L"mios.video", L"", WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, app.window, nullptr, instance, &app);
     if (!app.videoWindow) throw std::runtime_error("Create GPU presentation window failed");
     app.theme(); app.layout();
@@ -1768,6 +1865,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         if (!RegisterClassW(&type)) throw std::runtime_error("Register application window failed");
         type.lpfnWndProc = settingsProc; type.lpszClassName = L"mios.settings";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register settings window failed");
+        type.lpfnWndProc = performanceProc; type.lpszClassName = L"mios.performance";
+        if (!RegisterClassW(&type)) throw std::runtime_error("Register performance window failed");
         type.lpfnWndProc = videoProc; type.lpszClassName = L"mios.video";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register video window failed");
         Sessions sessions;
@@ -1793,7 +1892,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
                 for (auto &session : sessions) {
                     auto &app = *session;
                     app.controlSuppressed = true; app.stopControl(true);
-                    app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updateStatus();
+                    app.controlStatus = L"Control disabled by emergency shortcut until reconnect"; app.updatePerformance();
                 }
                 continue;
             }
@@ -1816,7 +1915,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
                             catch (const std::exception &error) {
                                 app.stopControl(true);
                                 app.controlStatus = L"Control failed: " + widen(error.what());
-                                app.updateStatus();
+                                app.updatePerformance();
                             }
                         }
                         continue;

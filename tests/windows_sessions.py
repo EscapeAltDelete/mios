@@ -38,6 +38,8 @@ user.GetDlgItem.restype = handle
 user.IsWindowVisible.argtypes = [handle]
 user.MoveWindow.argtypes = [handle, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL]
 user.GetWindowRect.argtypes = [handle, ctypes.POINTER(wintypes.RECT)]
+user.GetClientRect.argtypes = [handle, ctypes.POINTER(wintypes.RECT)]
+user.ClientToScreen.argtypes = [handle, ctypes.POINTER(wintypes.POINT)]
 user.PostMessageW.argtypes = [handle, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user.SendMessageTimeoutW.argtypes = [handle, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
@@ -82,6 +84,20 @@ def check_layout(window):
     assert user.PostMessageW(settings, 0x10, 0, 0)
 
 
+def check_performance_window(window):
+    video = user.FindWindowExW(window, None, "mios.video", None)
+    client = wintypes.RECT()
+    assert user.GetClientRect(window, ctypes.byref(client))
+    bottom = wintypes.POINT(0, client.bottom)
+    assert user.ClientToScreen(window, ctypes.byref(bottom))
+    assert bounds(video).bottom == bottom.y
+    assert user.PostMessageW(window, 0x111, 104, 0)  # Performance
+    performance = wait_for(lambda: user.FindWindowExW(None, None, "mios.performance", None))
+    wait_for(lambda: user.IsWindowVisible(performance))
+    assert all(user.IsWindowVisible(user.GetDlgItem(performance, id)) for id in (230, 231, 232))
+    return performance
+
+
 deadline = time.monotonic() + 14
 with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
     mux.selected = None
@@ -95,9 +111,13 @@ with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
                 wait_for(lambda: send(usb, 0x146) == 2)  # CB_GETCOUNT, excludes the network record.
                 assert send(usb, 0x150, 0) == 9 and send(usb, 0x150, 1) == 42  # CB_GETITEMDATA
                 check_layout(first)
+                performance = check_performance_window(first)
                 assert user.PostMessageW(first, 0x111, 105, 0)  # New session
                 second = wait_for(lambda: user.FindWindowExW(None, None, "mios", "mios — Session 2"))
                 wait_for(lambda: user.IsWindowVisible(user.GetDlgItem(second, 151)))
+                assert user.IsWindowVisible(performance)
+                assert user.PostMessageW(performance, 0x10, 0, 0)
+                wait_for(lambda: not user.IsWindowVisible(performance))
                 assert not user.IsWindowVisible(user.GetDlgItem(second, 152))
                 assert user.PostMessageW(second, 0x111, 105, 0)
                 third = wait_for(lambda: user.FindWindowExW(None, None, "mios", "mios — Session 3"))
@@ -110,7 +130,7 @@ with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
                 assert user.IsWindowVisible(second) and user.IsWindowVisible(third)
                 assert user.PostMessageW(second, 0x10, 0, 0) and user.PostMessageW(third, 0x10, 0, 0)
                 assert process.wait(timeout=max(0.1, deadline - time.monotonic())) == 0
-                print("Independent windows, resizing, settings layout, and selected-device routing passed")
+                print("Independent windows, performance layout, settings, resizing, and selected-device routing passed")
             finally:
                 if process.poll() is None:
                     process.kill()

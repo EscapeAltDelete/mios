@@ -114,6 +114,16 @@ class NativeWindowsUIContracts(unittest.TestCase):
         transport = (Path(__file__).resolve().parents[1] / "windows" / "transport.cpp").read_text(encoding="utf-8")
         self.assertIn("connectUSB(connection.usbDevice, stop)", transport)
 
+    def test_performance_window_gets_live_samples_instead_of_footer(self):
+        layout = section(SOURCE, "void App::layout() {", "void App::theme() {")
+        stream = section(SOURCE, "void App::stream(Preferences prefs)", "void App::startControl()")
+        self.assertIn("static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(128))", layout)
+        self.assertIn("post(stats, StreamStatsMessage)", stream)
+        self.assertIn("nextResources = now + 1000", stream)
+        self.assertIn("if (!showResources) nextResources = 0", stream)
+        self.assertIn("for (HWND surface : {window, settings, performance})", SOURCE)
+        self.assertNotIn("MessageBoxW(window, details->c_str()", SOURCE)
+
     def test_native_pinch_and_wheel_use_touch_contacts(self):
         controls = section(SOURCE, "static LRESULT CALLBACK videoProc(", "static uint16_t keyUsage(")
         gesture = section(SOURCE, "bool App::gestureInput(", "void App::startAudio()")
