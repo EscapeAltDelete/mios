@@ -23,7 +23,7 @@ public:
     unsigned defaultPeriodFrames = 0, bufferFrames = 0;
     REFERENCE_TIME streamLatency = 0;
     static std::vector<AudioDevice> devices();
-    AudioOutput(const MIOSWireAudioFormat &, const std::wstring &device);
+    AudioOutput(const MIOSWireAudioFormat &, const std::wstring &device, const GUID &session);
     ~AudioOutput();
     AudioOutput(const AudioOutput &) = delete;
     AudioOutput &operator=(const AudioOutput &) = delete;

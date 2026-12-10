@@ -217,6 +217,7 @@ struct App {
     Connection sessionConnection;
     bool sessionUSB = false, audioRunning = false, audioRestart = false;
     std::thread audioWorker;
+    GUID audioSession{};
     Handle audioCancel, audioCommand;
     std::atomic<bool> audioStopRequested{false}, audioActive{false};
     std::mutex audioMutex;
@@ -707,7 +708,7 @@ void App::audioStream(Preferences prefs) {
         Transport stream(prefs.connection, prefs.usb, MIOS_AUDIO, audioCancel.get(), errorLine);
         stream.setTimeout(15000);
         MIOSWireAudioFormat format{}; stream.read(&format, sizeof format);
-        AudioOutput output(format, prefs.audioDevice); output.setVolume(prefs.volume / 100.f, prefs.mute);
+        AudioOutput output(format, prefs.audioDevice, audioSession); output.setVolume(prefs.volume / 100.f, prefs.mute);
         bool stopping = false, announced = false;
         uint64_t lastAudioTiming = 0;
         auto commandAudio = [&] {
@@ -1487,6 +1488,7 @@ static void openSession(Sessions &sessions, Preferences prefs, bool primary, int
     static size_t nextNumber = 0;
     auto owner = std::make_unique<App>(sessions, ++nextNumber, std::move(prefs), primary);
     auto &app = *owner;
+    winrt::check_hresult(CoCreateGuid(&app.audioSession));
     app.display.rotation = app.preferences.rotation;
     app.display.stretch = app.preferences.stretch;
     if (!app.cancel.get() || !app.command.get() || !app.workerDone.get() || !app.redraw.get())

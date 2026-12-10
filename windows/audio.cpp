@@ -39,7 +39,7 @@ std::vector<AudioDevice> AudioOutput::devices() {
     return result;
 }
 
-AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &id) {
+AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &id, const GUID &session) {
     if (!MIOSAudioFormatIsValid(format)) throw std::runtime_error("Unsupported system audio format");
     ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
     audioCheck(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open audio endpoints");
@@ -54,7 +54,7 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     audioCheck(client->GetDevicePeriod(&period, &minimum), "Query native audio period");
     defaultPeriodFrames = static_cast<unsigned>((period * 48000 + 9999999) / 10000000);
     audioCheck(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST |
-        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &wave.Format, nullptr), "Initialize event-driven playback");
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &wave.Format, &session), "Initialize event-driven playback");
     ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready.get()) throw std::runtime_error("Create audio playback event failed");
     audioCheck(client->SetEventHandle(ready.get()), "Set audio playback event");

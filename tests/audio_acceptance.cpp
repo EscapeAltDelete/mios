@@ -21,14 +21,22 @@ static void check(HRESULT status, const char *operation) {
     }
 }
 
-static void verifyVolume(IMMDevice *device, AudioOutput &output) {
+static void verifyVolume(IMMDevice *device, AudioOutput &output, const GUID &session, const MIOSWireAudioFormat &format) {
     ComPtr<IAudioSessionManager> manager; ComPtr<ISimpleAudioVolume> volume;
     check(device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(manager.GetAddressOf())), "Open test audio session");
-    check(manager->GetSimpleAudioVolume(nullptr, 0, &volume), "Read mios session volume");
+    check(manager->GetSimpleAudioVolume(&session, 0, &volume), "Read mios session volume");
+    GUID otherSession{};
+    check(CoCreateGuid(&otherSession), "Create second audio session");
+    AudioOutput other(format, L"", otherSession);
+    other.setVolume(.64f, false);
     output.setVolume(.37f, true);
     float gain = 0; BOOL muted = FALSE;
     check(volume->GetMasterVolume(&gain), "Read back stream gain"); check(volume->GetMute(&muted), "Read back stream mute");
     if (std::abs(gain - .37f) > .0001f || !muted) throw std::runtime_error("Native stream volume/mute readback differs");
+    check(manager->GetSimpleAudioVolume(&otherSession, 0, volume.ReleaseAndGetAddressOf()), "Read second session volume");
+    check(volume->GetMasterVolume(&gain), "Read second stream gain");
+    check(volume->GetMute(&muted), "Read second stream mute");
+    if (std::abs(gain - .64f) > .0001f || muted) throw std::runtime_error("Audio settings leaked between streams");
     output.setVolume(1, false);
 }
 
@@ -64,7 +72,9 @@ int wmain(int argc, wchar_t **argv) {
                 if (!source) throw std::runtime_error("Truncated audio input");
             };
             MIOSWireAudioFormat format{}; read(&format, sizeof format);
-            AudioOutput output(format, L""); output.setVolume(1, false);
+            GUID session{};
+            check(CoCreateGuid(&session), "Create audio session");
+            AudioOutput output(format, L"", session); output.setVolume(1, false);
             ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
             Handle captured;
             unsigned captureRate = 0, captureDiscontinuities = 0;
@@ -75,7 +85,7 @@ int wmain(int argc, wchar_t **argv) {
                 ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
                 check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open loopback endpoint");
                 check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device), "Read loopback render endpoint");
-                verifyVolume(device.Get(), output);
+                verifyVolume(device.Get(), output, session, format);
                 check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(capture.GetAddressOf())), "Activate loopback capture");
                 WAVEFORMATEX *mix = nullptr; check(capture->GetMixFormat(&mix), "Read loopback mix format");
                 bool floating = mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
