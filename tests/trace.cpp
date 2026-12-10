@@ -12,8 +12,10 @@ int wmain(int argc, wchar_t **argv) {
     try {
         if (TraceLoggingRegister(provider)) throw std::runtime_error("Register trace acceptance provider failed");
         registered = true;
-        TraceSession session(argv[1], TraceLoggingProviderId(provider));
-        TraceLoggingWrite(provider, "Integrity", TraceLoggingUInt32(0x324f494d, "value"));
+        TraceSession session(argv[1], TraceLoggingProviderId(provider), 4);
+        TraceLoggingWrite(provider, "Integrity", TraceLoggingKeyword(4), TraceLoggingUInt32(0x324f494d, "value"));
+        TraceLoggingWrite(provider, "IgnoredOtherKeyword", TraceLoggingKeyword(2), TraceLoggingUInt32(1, "value"));
+        TraceLoggingWrite(provider, "IgnoredDefaultKeyword", TraceLoggingUInt32(2, "value"));
         session.stop();
         TraceLoggingUnregister(provider); registered = false;
         struct Result { unsigned events = 0; bool valid = false; } result;

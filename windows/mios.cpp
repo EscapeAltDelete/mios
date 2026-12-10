@@ -1548,14 +1548,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             return 0;
         }
         bool traceRequested = argc == 2 && std::wcscmp(rawArguments[1], L"--trace") == 0;
+        bool avTraceRequested = argc == 3 && std::wcscmp(rawArguments[1], L"--av-trace") == 0;
         bool runtimeCheck = argc == 2 && std::wcscmp(rawArguments[1], L"--runtime-check") == 0;
-        if (argc > 1 && !runtimeCheck && !traceRequested) throw std::runtime_error("Unknown application arguments");
+        if (argc > 1 && !runtimeCheck && !traceRequested && !avTraceRequested) throw std::runtime_error("Unknown application arguments");
         Handle instanceLock;
         if (!runtimeCheck) {
             instanceLock.reset(CreateMutexW(nullptr, FALSE, L"Local\\mios"));
             if (!instanceLock.get()) throw std::runtime_error("Create application instance lock failed");
             if (GetLastError() == ERROR_ALREADY_EXISTS) {
-                if (traceRequested) throw std::runtime_error("Close the running instance before starting a private trace");
+                if (traceRequested || avTraceRequested) throw std::runtime_error("Close the running instance before starting a private trace");
                 HWND existing = FindWindowW(L"mios", nullptr);
                 if (existing) { ShowWindow(existing, SW_RESTORE); SetForegroundWindow(existing); }
                 return 0;
@@ -1569,7 +1570,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         ULONG tracing = TraceLoggingRegister(trace);
         if (tracing != ERROR_SUCCESS) throw std::runtime_error("Register native application events failed");
         std::optional<TraceSession> recording;
-        if (traceRequested) {
+        if (avTraceRequested) {
+            std::filesystem::path path(rawArguments[2]);
+            if (!path.is_absolute() || path.extension() != L".etl" || std::filesystem::exists(path))
+                throw std::runtime_error("Choose a new absolute .etl path for A/V timing");
+            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword);
+        } else if (traceRequested) {
             GUID id;
             if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");
             wchar_t name[40];

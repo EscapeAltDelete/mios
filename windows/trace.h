@@ -24,7 +24,7 @@ class TraceSession {
         if (status) throw std::runtime_error(std::string(operation) + ": Windows error " + std::to_string(status));
     }
 public:
-    TraceSession(const std::filesystem::path &file, const GUID &provider) {
+    TraceSession(const std::filesystem::path &file, const GUID &provider, ULONGLONG keyword = 0) {
         std::wstring name = L"mios-" + std::to_wstring(GetCurrentProcessId());
         size_t bytes = sizeof(EVENT_TRACE_PROPERTIES) + (name.size() + file.native().size() + 2) * sizeof(wchar_t);
         if (bytes > MAXDWORD) throw std::runtime_error("Trace path is too long");
@@ -39,7 +39,11 @@ public:
         std::memcpy(storage.data() + config->LoggerNameOffset, name.c_str(), (name.size() + 1) * sizeof(wchar_t));
         std::memcpy(storage.data() + config->LogFileNameOffset, file.c_str(), (file.native().size() + 1) * sizeof(wchar_t));
         check(StartTraceW(&session, name.c_str(), config), "Start private application trace");
-        ULONG status = EnableTraceEx2(session, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE, 0, 0, 0, nullptr);
+        ENABLE_TRACE_PARAMETERS parameters{};
+        parameters.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+        if (keyword) parameters.EnableProperty = EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0;
+        ULONG status = EnableTraceEx2(session, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE,
+            keyword, 0, 0, &parameters);
         if (status) { ControlTraceW(session, nullptr, config, EVENT_TRACE_CONTROL_STOP); session = 0; }
         check(status, "Enable private application events");
     }
