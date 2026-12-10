@@ -28,6 +28,7 @@ using winrt::Windows::Data::Json::JsonObject;
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios", (0x41fc3b76, 0xf98c, 0x4478, 0x9f, 0x92, 0xa8, 0x5e, 0x76, 0xb4, 0xc8, 0x10));
 constexpr uint64_t CaptureResourcesKeyword = 1;
 constexpr uint64_t CaptureCreditTimingKeyword = 2;
+constexpr uint64_t AVTimingKeyword = 4;
 constexpr UINT AboutCommand = 0x1ff0, ForgetCommand = 0x1fe0;
 constexpr UINT StatusMessage = WM_APP + 1, ModesMessage = WM_APP + 2, FinishedMessage = WM_APP + 3, PerformanceMessage = WM_APP + 4;
 constexpr UINT StreamStartedMessage = WM_APP + 5, AudioStatusMessage = WM_APP + 6, AudioFinishedMessage = WM_APP + 7;
@@ -517,6 +518,10 @@ void App::stream(Preferences prefs) {
                     TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
+                    if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword))
+                        TraceLoggingWrite(trace, "VideoTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                            TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(source.arrival_ns, "source_ns"),
+                            TraceLoggingUInt64(clockNS(), "gpu_completed_ns"), TraceLoggingUInt8(prefs.usb, "usb"));
                     if (prefs.usb && !disconnect.load()) {
                         uint64_t ackBegin = diagnostics ? clockNS() : 0;
                         stream.write(&decoded, sizeof decoded);
@@ -704,6 +709,7 @@ void App::audioStream(Preferences prefs) {
         MIOSWireAudioFormat format{}; stream.read(&format, sizeof format);
         AudioOutput output(format, prefs.audioDevice); output.setVolume(prefs.volume / 100.f, prefs.mute);
         bool stopping = false, announced = false;
+        uint64_t lastAudioTiming = 0;
         auto commandAudio = [&] {
             if (audioStopRequested.load()) {
                 if (!stopping) { stream.finishInput(); stream.setTimeout(5000); stopping = true; output.stop(); }
@@ -753,6 +759,19 @@ void App::audioStream(Preferences prefs) {
             stream.read(output.buffer(), block.bytes);
             if (!stopping) {
                 output.submit(block);
+                if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
+                    uint64_t now = clockNS();
+                    if (now - lastAudioTiming >= 100000000) {
+                        unsigned queued = output.queuedFrames();
+                        TraceLoggingWrite(trace, "AudioTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                            TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(block.host_time_ns, "source_ns"),
+                            TraceLoggingUInt64(now, "queued_at_ns"), TraceLoggingUInt32(queued, "queued_frames"),
+                            TraceLoggingUInt32(block.bytes / 8, "block_frames"),
+                            TraceLoggingUInt64(output.discontinuities, "discontinuities"),
+                            TraceLoggingUInt64(output.emptyBufferObservations, "empty_observations"), TraceLoggingUInt8(prefs.usb, "usb"));
+                        lastAudioTiming = now;
+                    }
+                }
                 if (!announced && output.submittedFrames) {
                     post(L"Audio on - stereo 48 kHz PCM", AudioStatusMessage); announced = true;
                 }

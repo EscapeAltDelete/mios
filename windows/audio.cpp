@@ -102,6 +102,16 @@ void AudioOutput::pump(bool expectMore) {
     }
 }
 
+unsigned AudioOutput::queuedFrames() const {
+    UINT32 padding = 0;
+    audioCheck(client->GetCurrentPadding(&padding), "Read audio playback padding");
+    for (unsigned i = tail; i != head; ++i) {
+        const auto &block = blocks[i % blocks.size()];
+        padding += block.wire.bytes / 8 - block.offset;
+    }
+    return padding;
+}
+
 bool AudioOutput::drained() {
     pump(false); UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read final playback padding");
     return tail == head && !padding;

@@ -32,6 +32,7 @@ public:
     float *buffer();
     void submit(const MIOSWireAudioBlock &);
     void pump(bool expectMore = true);
+    unsigned queuedFrames() const;
     bool drained();
     void setVolume(float gain, bool muted);
     void stop();
