@@ -41,7 +41,9 @@ public:
         check(StartTraceW(&session, name.c_str(), config), "Start private application trace");
         ENABLE_TRACE_PARAMETERS parameters{};
         parameters.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
-        if (keyword) parameters.EnableProperty = EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0;
+        // The Windows SDK does not expose EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0.
+        constexpr ULONG IgnoreKeywordZero = 0x00000010;
+        if (keyword) parameters.EnableProperty = IgnoreKeywordZero;
         ULONG status = EnableTraceEx2(session, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_VERBOSE,
             keyword, 0, 0, &parameters);
         if (status) { ControlTraceW(session, nullptr, config, EVENT_TRACE_CONTROL_STOP); session = 0; }
