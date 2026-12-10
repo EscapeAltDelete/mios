@@ -35,6 +35,7 @@ typedef struct {
     atomic_uint head, tail;
     atomic_int outcome;
     atomic_bool overflow;
+    atomic_bool notified;
     atomic_bool startRequested;
     uint64_t sequence;
     atomic_uint_fast64_t dropped;
@@ -42,6 +43,18 @@ typedef struct {
     dispatch_semaphore_t ready;
     __typeof__(&AudioQueueEnqueueBuffer) enqueue;
 } AudioCapture;
+
+static void publishAudio(AudioCapture *capture, unsigned head) {
+    atomic_store_explicit(&capture->head, head, memory_order_release);
+    if (!atomic_exchange_explicit(&capture->notified, true, memory_order_acq_rel))
+        dispatch_semaphore_signal(capture->ready);
+}
+
+static void waitForAudio(AudioCapture *capture) {
+    dispatch_semaphore_wait(capture->ready, DISPATCH_TIME_FOREVER);
+    // Acquire publications coalesced into the wake before checking the ring again.
+    atomic_exchange_explicit(&capture->notified, false, memory_order_acq_rel);
+}
 
 static void finishAudio(AudioCapture *capture, int error) {
     int running = INT_MAX;
@@ -75,8 +88,7 @@ static void audioReceived(void *context, AudioQueueRef queue, AudioQueueBufferRe
             (uint64_t)((__uint128_t)time->mHostTime * capture->timebase.numer / capture->timebase.denom),
             (uint64_t)time->mSampleTime};
         memcpy(block->samples, buffer->mAudioData, bytes);
-        atomic_store_explicit(&capture->head, head + 1, memory_order_release);
-        if (head == tail) dispatch_semaphore_signal(capture->ready);
+        publishAudio(capture, head + 1);
     }
     OSStatus status = capture->enqueue(queue, buffer, 0, NULL);
     if (status) finishAudio(capture, status);
@@ -104,7 +116,8 @@ int serveAudio(void) {
     if (!capture) { perror("Allocate audio capture"); return 1; }
     atomic_init(&capture->outcome, INT_MAX);
     atomic_init(&capture->head, 0); atomic_init(&capture->tail, 0); atomic_init(&capture->dropped, 0);
-    atomic_init(&capture->overflow, false); atomic_init(&capture->startRequested, false);
+    atomic_init(&capture->overflow, false); atomic_init(&capture->notified, false);
+    atomic_init(&capture->startRequested, false);
     capture->ready = dispatch_semaphore_create(0); capture->enqueue = enqueue;
     mach_timebase_info(&capture->timebase);
     AudioQueueRef queue = NULL;
@@ -152,7 +165,7 @@ int serveAudio(void) {
     bool started = false;
     while (!result && atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX &&
            !atomic_load_explicit(&capture->startRequested, memory_order_acquire))
-        dispatch_semaphore_wait(capture->ready, DISPATCH_TIME_FOREVER);
+        waitForAudio(capture);
     if (!result && atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX) {
         result = start(queue, NULL); started = result == 0;
     }
@@ -168,7 +181,7 @@ int serveAudio(void) {
             atomic_store_explicit(&capture->tail, head, memory_order_release);
             continue;
         }
-        if (head == tail) { dispatch_semaphore_wait(capture->ready, DISPATCH_TIME_FOREVER); continue; }
+        if (head == tail) { waitForAudio(capture); continue; }
         AudioBlock *block = &capture->blocks[tail % AudioSlots];
         struct iovec vectors[] = {{&block->wire, sizeof block->wire}, {block->samples, block->wire.bytes}};
         result = writeVectors(vectors, 2);

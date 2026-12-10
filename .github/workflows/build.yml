@@ -105,6 +105,10 @@ jobs:
                   if result:
                       raise subprocess.CalledProcessError(result, [executable, case])
           PY
+      - name: Test native audio queue wakeup and coalescing
+        run: |
+          xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation tests/native_audio.m native/io.m -o "$HOME/Downloads/mios/build/mios-audio-queue-test"
+          python3 -c 'import os, subprocess; subprocess.run([os.path.expanduser("~/Downloads/mios/build/mios-audio-queue-test")], timeout=15, check=True)'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ipad-runtime
