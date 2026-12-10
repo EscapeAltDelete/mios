@@ -270,6 +270,13 @@ int wmain(int argc, wchar_t **argv) {
                       displayPoint(rect, rotation, 9, 20, u, v, false) ||
                       !displayPoint(rect, rotation, 9, 20, u, v, true) || u != corners[rotation][0] || v != corners[rotation][1])
                       throw std::runtime_error("Rotated touch coordinate or edge contract failed");
+                  POINT center{rect.left, 100};
+                  LONG radius = pinchLimit(rect, center);
+                  uint16_t u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+                  if (radius <= 0 || !displayPoint(rect, rotation, center.x - radius, center.y, u0, v0, false) ||
+                      !displayPoint(rect, rotation, center.x + radius, center.y, u1, v1, false) ||
+                      (rotation % 2 ? u0 != u1 || v0 == v1 : v0 != v1 || u0 == u1))
+                      throw std::runtime_error("Pinch did not preserve two visible contacts across rotation");
               }
               auto fit = displayRect(1536, 2048, 1200, 900, 0, false);
               auto landscape = displayRect(1536, 2048, 1200, 900, 1, false);
