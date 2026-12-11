@@ -412,8 +412,6 @@ int captureSession(MIOSCaptureSettings *settings) {
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
     FigScreenCaptureController *controller = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
     if (!configuration || !controller) { fprintf(stderr, "Native display capture initialization failed\n"); return 1; }
-    BOOL canRefresh = [controller respondsToSelector:@selector(suspendCapture)] &&
-        [controller respondsToSelector:@selector(resumeCapture)];
     controller.delegate = receiver;
     dispatch_source_t input = nil;
     dispatch_source_t inactivity = nil;
@@ -474,7 +472,7 @@ int captureSession(MIOSCaptureSettings *settings) {
                     else if (sequence == MIOS_CONSUMER_CLOCK) control->pending = MIOSReadClock;
                     else if (sequence == MIOS_CONSUMER_DIAGNOSTICS) settings->diagnostics = true;
                     else if (sequence == MIOS_CONSUMER_KEYFRAME) {
-                        if (canRefresh && !receiver->forceKeyframe) {
+                        if (!receiver->forceKeyframe) {
                             uint64_t submitted = receiver->submitted;
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC / fps), inputQueue, ^{
                                 [receiver->condition lock];
@@ -549,17 +547,23 @@ int captureSession(MIOSCaptureSettings *settings) {
             receiver->refreshRequested = false;
             receiver->submitting = true;
             [receiver->condition unlock];
-            [controller suspendCapture];
+            FigScreenCaptureController *fresh = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
+            if (fresh) {
+                controller.delegate = nil;
+                [controller stopCapture];
+                controller = fresh;
+            } else fprintf(stderr, "Native display recovery could not create a capture controller\n");
             [receiver->condition lock];
             receiver->submitting = false;
             [receiver->condition broadcast];
-            if (receiver->error || receiver->stopping) continue;
+            if (!fresh || receiver->error || receiver->stopping) continue;
             [receiver->condition unlock];
 #ifdef MIOS_CAPTURE_WAKE_TEST
             atomic_store(&captureProbeDropsCallbacks, false);
             captureProbeResumed();
 #endif
-            [controller resumeCapture];
+            controller.delegate = receiver;
+            [controller startCapture];
             [receiver->condition lock];
         } else [receiver->condition wait];
     }

@@ -17,6 +17,4 @@
 @property(nonatomic, weak) id delegate;
 - (void)startCapture;
 - (void)stopCapture;
-- (void)suspendCapture;
-- (void)resumeCapture;
 @end
