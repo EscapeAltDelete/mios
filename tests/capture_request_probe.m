@@ -1,7 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <stdlib.h>
+#include <stdatomic.h>
+#include <string.h>
 #include <time.h>
+#include <unistd.h>
 #import "../native/capture.h"
 #import "../native/display.h"
 
@@ -64,6 +67,34 @@
 - (void)resumeCapture;
 @end
 
+static int controlFD;
+static _Atomic(uint64_t) requestedAt;
+static _Atomic(unsigned) resumes;
+static atomic_bool recovered;
+
+static void control(uint64_t value) {
+    if (write(controlFD, &value, sizeof value) != (ssize_t)sizeof value) abort();
+}
+
+void captureProbeSuspended(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        atomic_store(&requestedAt, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        control(MIOS_CONSUMER_KEYFRAME);
+    });
+}
+
+void captureProbeResumed(void) { atomic_fetch_add(&resumes, 1); }
+
+void captureProbeExported(uint64_t sequence, unsigned keyframe) {
+    control(sequence);
+    uint64_t requested = atomic_load(&requestedAt);
+    if (keyframe && requested && atomic_load(&resumes) && !atomic_exchange(&recovered, true)) {
+        fprintf(stderr, "recovery_received=1 resumes=%u elapsed_ns=%llu\n", atomic_load(&resumes),
+            (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - requested));
+        control(MIOS_CONSUMER_STOP);
+    }
+}
+
 static void selectors(Class type) {
     for (Class c = type; c && c != [NSObject class]; c = class_getSuperclass(c)) {
         unsigned count = 0;
@@ -73,12 +104,24 @@ static void selectors(Class type) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
         const MIOSNativeDisplay *display = nativeDisplay();
         Class controllerClass = NSClassFromString(@"FigScreenCaptureController");
         Class configurationClass = NSClassFromString(@"FigScreenCaptureConfiguration");
         if (!display || !controllerClass || !configurationClass) return 1;
+        if (argc == 2 && !strcmp(argv[1], "--worker")) {
+            int descriptors[2];
+            if (pipe(descriptors) || dup2(descriptors[0], STDIN_FILENO) < 0) return 1;
+            close(descriptors[0]); controlFD = descriptors[1];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (!atomic_load(&recovered)) control(MIOS_CONSUMER_STOP);
+            });
+            MIOSCaptureSettings settings = {.height=display->height, .fps=display->maximumFPS, .bitrate=10000000};
+            int status = captureSession(&settings);
+            close(controlFD);
+            return status || !atomic_load(&recovered);
+        }
         puts("Controller selectors"); selectors(controllerClass);
         puts("Configuration selectors"); selectors(configurationClass);
         FigScreenCaptureConfiguration *configuration = [configurationClass new];

@@ -18,7 +18,7 @@ jobs:
       - run: |
           mkdir -p "$HOME/Downloads/mios/build"
           output="$HOME/Downloads/mios/build/capture-request-probe"
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework MediaToolbox -framework VideoToolbox -framework CoreVideo -framework CoreMedia tests/capture_request_probe.m native/capabilities.m native/io.m -o "$output"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_CAPTURE_WAKE_TEST -framework Foundation -framework IOSurface -framework MediaToolbox -framework VideoToolbox -framework CoreVideo -framework CoreMedia tests/capture_request_probe.m native/capabilities.m native/capture.m native/io.m -o "$output"
           codesign --force --sign - --timestamp=none --entitlements native/capture.entitlements "$output"
           codesign --verify --strict "$output"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
