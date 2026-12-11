@@ -14,6 +14,7 @@ extern int writeAll(const void *, size_t);
 extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
 #ifdef MIOS_CAPTURE_WAKE_TEST
+#include <stdatomic.h>
 extern void captureProbeSuspended(void);
 extern void captureProbeResumed(void);
 extern void captureProbeExported(uint64_t sequence, unsigned keyframe);
