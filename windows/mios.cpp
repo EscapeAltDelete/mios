@@ -818,11 +818,9 @@ void App::audioStream(Preferences prefs) {
         stream.setTimeout(15000);
         MIOSWireAudioFormat format{}; stream.read(&format, sizeof format);
         AudioOutput output(format, prefs.audioDevice, audioSession); output.setVolume(prefs.volume / 100.f, prefs.mute);
-        const bool avTiming = TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword);
         Microsoft::WRL::ComPtr<IAudioClock> playbackClock;
         uint64_t playbackFrequency = 0;
-        if (avTiming && SUCCEEDED(output.playbackClock(playbackClock.GetAddressOf())))
-            if (FAILED(playbackClock->GetFrequency(&playbackFrequency))) playbackFrequency = 0;
+        bool clockQueried = false;
         bool stopping = false, announced = false;
         uint64_t lastAudioTiming = 0;
         auto commandAudio = [&] {
@@ -868,9 +866,14 @@ void App::audioStream(Preferences prefs) {
             stream.read(output.buffer(), block.bytes);
             if (!stopping) {
                 output.submit(block);
-                if (avTiming) {
+                if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
                     uint64_t now = clockNS();
                     if (now - lastAudioTiming >= 100000000) {
+                        if (!clockQueried) {
+                            clockQueried = true;
+                            if (SUCCEEDED(output.playbackClock(playbackClock.GetAddressOf())) &&
+                                FAILED(playbackClock->GetFrequency(&playbackFrequency))) playbackFrequency = 0;
+                        }
                         unsigned queued = output.queuedFrames();
                         uint64_t position = 0, qpc = 0;
                         uint64_t frequency = playbackFrequency;
