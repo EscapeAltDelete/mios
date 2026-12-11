@@ -140,9 +140,6 @@ jobs:
   windows:
     runs-on: windows-2025-vs2026
     timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -155,7 +152,6 @@ jobs:
           restore-keys: |
             ffmpeg-9.0.2-msvc14.44-sdk26100-nasm3.01-${{ hashFiles('windows/ffmpeg.*') }}
       - name: Build pinned hardware decoder dependency
-        id: ffmpeg
         shell: pwsh
         run: |
           $env:MIOS_VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 Microsoft.VisualStudio.Component.Windows11SDK.26100 -property installationPath
@@ -245,8 +241,6 @@ jobs:
       - name: Build Windows application and decoder acceptance test
         shell: pwsh
         run: |
-          $env:MIOS_BUILD = Join-Path $env:USERPROFILE 'Downloads\mios\build'
-          New-Item -ItemType Directory -Force -Path $env:MIOS_BUILD | Out-Null
           $version = (Get-Content VERSION -Raw).Trim()
           if ($version -notmatch '^0\.[1-9][0-9]*(\.(0|[1-9][0-9]*))?$') { throw 'Invalid application version' }
           $numericVersion = ($version.Split('.') + @('0', '0'))[0..3] -join '.'
@@ -313,9 +307,9 @@ jobs:
         shell: pwsh
         run: |
           foreach ($name in @('mios-decoder-test', 'mios-audio-test', 'mios-transport-test')) {
-            $exe = Join-Path $env:USERPROFILE "Downloads/mios/build/$name.exe"
-            $output = Join-Path $env:USERPROFILE "Downloads/mios/build/$name-contract.txt"
-            $errors = Join-Path $env:USERPROFILE "Downloads/mios/build/$name-contract-errors.txt"
+            $exe = Join-Path $env:MIOS_BUILD "$name.exe"
+            $output = Join-Path $env:MIOS_BUILD "$name-contract.txt"
+            $errors = Join-Path $env:MIOS_BUILD "$name-contract-errors.txt"
             $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
             if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw "$name contract test exceeded its 10-second execution budget" }
             Get-Content $output, $errors
@@ -326,43 +320,40 @@ jobs:
         run: |
           foreach ($codec in @('h264', 'hevc')) {
             $fixture = (Resolve-Path "test-media/$codec").Path
-            $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
-            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/media.ps1', '-Fixture', $fixture -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $build "media-$codec.txt") -RedirectStandardError (Join-Path $build "media-$codec-errors.txt")
+            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/media.ps1', '-Fixture', $fixture -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD "media-$codec.txt") -RedirectStandardError (Join-Path $env:MIOS_BUILD "media-$codec-errors.txt")
             if (-not $process.WaitForExit(18000)) { $process.Kill($true); $process.WaitForExit(1000) | Out-Null; throw "Software $codec test exceeded its external deadline" }
-            Get-Content (Join-Path $build "media-$codec.txt"), (Join-Path $build "media-$codec-errors.txt")
+            Get-Content (Join-Path $env:MIOS_BUILD "media-$codec.txt"), (Join-Path $env:MIOS_BUILD "media-$codec-errors.txt")
             if ($process.ExitCode -ne 0) { throw "Software $codec media regression failed" }
           }
       - name: Test standalone runtime extraction and library ownership
         shell: pwsh
         run: |
           foreach ($case in @('startup', 'reuse', 'repair', 'replacement', 'concurrency', 'links', 'permissions')) {
-            $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
-            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/runtime.ps1', '-Case', $case -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $build "runtime-$case.txt") -RedirectStandardError (Join-Path $build "runtime-$case-errors.txt")
+            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/runtime.ps1', '-Case', $case -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD "runtime-$case.txt") -RedirectStandardError (Join-Path $env:MIOS_BUILD "runtime-$case-errors.txt")
             if (-not $process.WaitForExit(18000)) { $process.Kill($true); throw "Portable runtime $case exceeded its 18-second process deadline" }
-            Get-Content (Join-Path $build "runtime-$case.txt"), (Join-Path $build "runtime-$case-errors.txt")
+            Get-Content (Join-Path $env:MIOS_BUILD "runtime-$case.txt"), (Join-Path $env:MIOS_BUILD "runtime-$case-errors.txt")
             if ($process.ExitCode -ne 0) { throw "Portable runtime $case failed" }
           }
       - name: Test private in-process trace integrity
         shell: pwsh
         run: |
-          $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
-          $process = Start-Process -FilePath (Join-Path $build 'mios-trace-test.exe') -ArgumentList (Join-Path $build 'trace-acceptance.etl') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $build 'trace-acceptance.txt') -RedirectStandardError (Join-Path $build 'trace-acceptance-errors.txt')
+          $process = Start-Process -FilePath (Join-Path $env:MIOS_BUILD 'mios-trace-test.exe') -ArgumentList (Join-Path $env:MIOS_BUILD 'trace-acceptance.etl') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD 'trace-acceptance.txt') -RedirectStandardError (Join-Path $env:MIOS_BUILD 'trace-acceptance-errors.txt')
           if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Private trace acceptance exceeded its execution budget' }
-          Get-Content (Join-Path $build 'trace-acceptance.txt'), (Join-Path $build 'trace-acceptance-errors.txt')
+          Get-Content (Join-Path $env:MIOS_BUILD 'trace-acceptance.txt'), (Join-Path $env:MIOS_BUILD 'trace-acceptance-errors.txt')
           if ($process.ExitCode -ne 0) { throw 'Private trace event integrity failed' }
       - name: Verify independent Windows sessions and USB selection
         shell: pwsh
         run: |
-          $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios.exe'
-          $process = Start-Process -FilePath python -ArgumentList 'tests/windows_sessions.py', ('"{0}"' -f $exe) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path (Split-Path $exe) 'sessions.txt') -RedirectStandardError (Join-Path (Split-Path $exe) 'sessions-errors.txt')
+          $exe = Join-Path $env:MIOS_BUILD 'mios.exe'
+          $process = Start-Process -FilePath python -ArgumentList 'tests/windows_sessions.py', ('"{0}"' -f $exe) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD 'sessions.txt') -RedirectStandardError (Join-Path $env:MIOS_BUILD 'sessions-errors.txt')
           if (-not $process.WaitForExit(17000)) { $process.Kill($true); throw 'Windows session test exceeded its deadline' }
-          Get-Content (Join-Path (Split-Path $exe) 'sessions.txt'), (Join-Path (Split-Path $exe) 'sessions-errors.txt')
+          Get-Content (Join-Path $env:MIOS_BUILD 'sessions.txt'), (Join-Path $env:MIOS_BUILD 'sessions-errors.txt')
           if ($process.ExitCode -ne 0) { throw 'Windows session test failed' }
       - name: Validate embedded source version
         shell: pwsh
         run: |
-          $exe = Join-Path $env:USERPROFILE 'Downloads/mios/build/mios.exe'
-          $output = Join-Path $env:USERPROFILE 'Downloads/mios/build/app-version.txt'
+          $exe = Join-Path $env:MIOS_BUILD 'mios.exe'
+          $output = Join-Path $env:MIOS_BUILD 'app-version.txt'
           $process = Start-Process -FilePath $exe -ArgumentList '--version' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output
           if (-not $process.WaitForExit(15000)) { $process.Kill($true); throw 'Application version test exceeded its 15-second execution budget' }
           if ($process.ExitCode -ne 0 -or (Get-Content -Raw $output).Trim() -ne $env:GITHUB_SHA -or (Get-Content native-runtime/version.txt -Raw).Trim() -ne $env:GITHUB_SHA) {
@@ -373,14 +364,11 @@ jobs:
       - name: Package production binaries and checksums
         shell: pwsh
         run: |
-          $buildPath = Join-Path $env:USERPROFILE 'Downloads/mios/build'
           # The portable executable already embeds all necessary decoder DLLs and notices.
           # CI handoff keeps provenance, while the published downloads are exactly two files.
-          Copy-Item native-runtime/mios-roothide.deb -Destination $buildPath
-          $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-Content native-runtime/capture.sha256 -Raw).Trim(); exe_sha256 = (Get-FileHash (Join-Path $buildPath 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); deb_sha256 = (Get-FileHash (Join-Path $buildPath 'mios-roothide.deb') -Algorithm SHA256).Hash.ToLowerInvariant(); openssl = '3.5.9'; libsrtp = '2.8.1' }
-          $provenance | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $buildPath 'build-provenance.json')
-          $names = @('mios.exe', 'mios-roothide.deb', 'build-provenance.json')
-          $names | ForEach-Object { (Get-FileHash (Join-Path $buildPath $_) -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_ } | Set-Content -Encoding ascii (Join-Path $buildPath 'SHA256SUMS.txt')
+          Copy-Item native-runtime/mios-roothide.deb -Destination $env:MIOS_BUILD
+          $provenance = @{ commit = $env:GITHUB_SHA; repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; xcode = '16.4'; ios_sdk = '18.5'; msvc = '14.44'; windows_sdk = '10.0.26100.0'; ffmpeg = '9.0.2'; capture_sha256 = (Get-Content native-runtime/capture.sha256 -Raw).Trim(); exe_sha256 = (Get-FileHash (Join-Path $env:MIOS_BUILD 'mios.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); deb_sha256 = (Get-FileHash (Join-Path $env:MIOS_BUILD 'mios-roothide.deb') -Algorithm SHA256).Hash.ToLowerInvariant(); openssl = '3.5.9'; libsrtp = '2.8.1' }
+          $provenance | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:MIOS_BUILD 'build-provenance.json')
       # Temporary internal ZIP: necessary for cross-job handoff only; deleted
       # once the two non-archived end-user artifacts have been uploaded.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -390,7 +378,6 @@ jobs:
             ~/Downloads/mios/build/mios.exe
             ~/Downloads/mios/build/mios-roothide.deb
             ~/Downloads/mios/build/build-provenance.json
-            ~/Downloads/mios/build/SHA256SUMS.txt
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
@@ -418,15 +405,9 @@ jobs:
           assert meta['repository'] == os.environ['GITHUB_REPOSITORY']
           assert meta['commit'] == os.environ['GITHUB_SHA']
           assert str(meta['run_id']) == os.environ['GITHUB_RUN_ID']
-          expected = {}
-          for line in (root / 'SHA256SUMS.txt').read_text().splitlines():
-              digest, name = line.split('  ', 1)
-              expected[name] = digest
-          assert set(expected) == {'mios.exe', 'mios-roothide.deb', 'build-provenance.json'}
-          for name in ('mios.exe', 'mios-roothide.deb'):
+          for name, field in (('mios.exe', 'exe_sha256'), ('mios-roothide.deb', 'deb_sha256')):
               checksum = hashlib.sha256((root / name).read_bytes()).hexdigest()
-              assert checksum == expected[name]
-              assert checksum == meta['exe_sha256' if name == 'mios.exe' else 'deb_sha256']
+              assert checksum == meta[field]
           print('Verified matching portable EXE and RootHide DEB')
           PY
       - name: Upload mios.exe directly, without a ZIP

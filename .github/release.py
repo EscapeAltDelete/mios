@@ -89,15 +89,14 @@ assert release['author']['login'].casefold() == 'escapealtdelete'
 existing = {a['name']: a for a in request(prefix + 'releases/' + str(release['id']) + '/assets')}
 # The executable and iPad package are the only direct release downloads.
 # Other inputs remain verified CI evidence and source/relinking documentation.
-assets = {'mios.exe', 'mios-roothide.deb'}
-assert set(existing) <= assets
-for name in sorted(assets):
+assert set(existing) <= names
+for name in sorted(names):
     asset = existing.get(name)
     if asset is None:
         asset = request(prefix + 'releases/' + str(release['id']) + '/assets?name=' + name,
                         (root / name).read_bytes(), method='POST', upload=True)
     assert asset['size'] == (root / name).stat().st_size
     assert asset['uploader']['login'].casefold() == 'escapealtdelete'
-    assert asset['digest'] == 'sha256:' + hashlib.sha256((root / name).read_bytes()).hexdigest()
+    assert asset['digest'] == 'sha256:' + checksums[name]
 published = request(prefix + 'releases/' + str(release['id']), {'draft': False}, method='PATCH')
 print(published['html_url'])

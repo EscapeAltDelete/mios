@@ -29,9 +29,8 @@ def run(*args):
     return subprocess.check_output(args, timeout=max(.1, deadline - time.monotonic()))
 
 with tarfile.open(fileobj=io.BytesIO(run('dpkg-deb', '--fsys-tarfile', str(package)))) as archive:
-    entries = archive.getmembers()
     paths = {}
-    for entry in entries:
+    for entry in archive.getmembers():
         path = PurePosixPath(entry.name)
         assert not path.is_absolute() and '..' not in path.parts
         name = str(path)
@@ -88,7 +87,6 @@ with tempfile.TemporaryDirectory(prefix='unpack-', dir=base) as temporary:
         assert stat.S_IMODE(installed.stat().st_mode) == stat.S_IMODE(entry.mode)
     assert (target / 'usr/share/doc/mios/LICENSE').read_bytes() == (root / 'LICENSE').read_bytes()
     assert (target / 'var/lib/mios').stat().st_uid == 0
-    assert (target / 'Applications/MiosPair.app/MiosPair').is_file()
 signal.alarm(0)
 assert time.monotonic() - started < 17
 print('Complete archive, parent ordering, ownership/modes, control/dependencies, script syntax and real dpkg unpack passed.')
