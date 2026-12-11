@@ -41,6 +41,7 @@ NSDictionary *encoderTransferProperties(unsigned width, unsigned height) {
 
 #ifdef MIOS_CAPABILITY_TRIAL
 extern bool reuseCapabilitySessions;
+extern bool reverseCapabilityBitrates;
 #endif
 
 int exportCapabilities(void) {
@@ -65,6 +66,9 @@ int exportCapabilities(void) {
     NSMutableArray *bitrates = [NSMutableArray arrayWithArray:@[@10000000, @20000000, @40000000]];
     uint64_t estimate = (uint64_t)display->width * display->height * display->maximumFPS / 5;
     if (estimate > 40000000 && estimate <= UINT32_MAX) [bitrates addObject:@(estimate / 1000000 * 1000000)];
+#ifdef MIOS_CAPABILITY_TRIAL
+    if (reverseCapabilityBitrates) bitrates = [[[bitrates reverseObjectEnumerator] allObjects] mutableCopy];
+#endif
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (requireHardware && usingHardware) for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
