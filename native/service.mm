@@ -307,7 +307,11 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     require(error == 0, "Start isolated native worker");
     close(pipes[0][0]); close(pipes[1][1]); close(pipes[2][1]);
     int input = pipes[0][1], output = pipes[1][0], errors = pipes[2][0];
-    std::vector<unsigned char> outgoing, incoming, media, workerControl, requests;
+    std::vector<unsigned char> outgoing, incoming, workerControl, requests;
+    std::unique_ptr<unsigned char[]> media;
+    size_t mediaBegin = 0, mediaEnd = 0, mediaCapacity = 0;
+    const size_t mediaHeader = channel == MIOS_VIDEO ? sizeof(MIOSWireFrame) : sizeof(MIOSWireAudioBlock);
+    const size_t maxMediaPayload = channel == MIOS_VIDEO ? MIOS_MAX_ACCESS_UNIT : 4096;
     size_t sent = 0, written = 0;
     bool outputOpen = true, errorsOpen = true, networkOpen = true;
     bool finishInput = false, relayDiagnostics = false, statusLineOpen = false;
@@ -376,11 +380,30 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
             for (unsigned index = 2; index < 4 && sent == outgoing.size(); ++index) {
                 bool &open = index == 2 ? outputOpen : errorsOpen;
                 if (!open || !(fds[index].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-                unsigned char bytes[16384]; ssize_t count = read(fds[index].fd, bytes, sizeof bytes);
+                unsigned char scratch[16384];
+                unsigned char *bytes = scratch;
+                bool assemble = index == 2 && dtls;
+                if (assemble) {
+                    if (mediaCapacity - mediaEnd < sizeof scratch) {
+                        size_t pending = mediaEnd - mediaBegin;
+                        if (mediaCapacity - pending >= sizeof scratch) {
+                            std::memmove(media.get(), media.get() + mediaBegin, pending);
+                        } else {
+                            mediaCapacity = std::min(mediaHeader + maxMediaPayload + sizeof scratch,
+                                std::max(sizeof scratch, mediaCapacity * 2));
+                            std::unique_ptr<unsigned char[]> expanded(new unsigned char[mediaCapacity]);
+                            if (pending) std::memcpy(expanded.get(), media.get() + mediaBegin, pending);
+                            media = std::move(expanded);
+                        }
+                        mediaBegin = 0; mediaEnd = pending;
+                    }
+                    bytes = media.get() + mediaEnd;
+                }
+                ssize_t count = read(fds[index].fd, bytes, sizeof scratch);
                 if (!count) { open = false; continue; }
                 if (count < 0) { require(errno == EINTR || errno == EAGAIN, "Read native worker output"); continue; }
                 outgoing.clear(); sent = 0;
-                if (index == 3 || !dtls) {
+                if (!assemble) {
                     if (index == 3) statusLineOpen = bytes[count - 1] != '\n';
                     record(outgoing, index == 3 ? MIOS_STATUS : MIOS_DATA, bytes, static_cast<unsigned>(count));
                     continue;
@@ -393,14 +416,13 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                     at = std::min(formatRemaining, static_cast<unsigned>(count)); formatRemaining -= at;
                     record(outgoing, MIOS_DATA, bytes, at);
                 }
-                media.insert(media.end(), bytes + at, bytes + count);
-                size_t header = channel == MIOS_VIDEO ? sizeof(MIOSWireFrame) : sizeof(MIOSWireAudioBlock);
-                size_t consumed = 0;
-                while (!startup && !formatRemaining && media.size() - consumed >= header) {
-                    const auto *frameData = media.data() + consumed;
+                mediaEnd += static_cast<size_t>(count);
+                mediaBegin += at;
+                while (!startup && !formatRemaining && mediaEnd - mediaBegin >= mediaHeader) {
+                    const auto *frameData = media.get() + mediaBegin;
                     uint32_t size, magic; std::memcpy(&magic, frameData, 4); std::memcpy(&size, frameData + 4, 4);
-                    require(size <= (channel == MIOS_VIDEO ? MIOS_MAX_ACCESS_UNIT : 4096), "Oversized native media frame");
-                    if (media.size() - consumed < header + size) break;
+                    require(size <= maxMediaPayload, "Oversized native media frame");
+                    if (mediaEnd - mediaBegin < mediaHeader + size) break;
                     if (magic != MIOS_BOUNDARY_MAGIC) {
                         uint32_t timestamp; uint64_t seq; std::memcpy(&seq, frameData + 8, 8);
                         unsigned codec = 0;
@@ -411,7 +433,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
                         uint64_t sendBegin = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                        bool delivered = sender->send(frameData, static_cast<unsigned>(header), frameData + header, size, codec, timestamp,
+                        bool delivered = sender->send(frameData, static_cast<unsigned>(mediaHeader), frameData + mediaHeader, size, codec, timestamp,
                             [&](const void *p, int n) { return send(udp, p, static_cast<size_t>(n), 0) == n; });
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -429,9 +451,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             }
                         }
                     }
-                    consumed += header + size;
+                    mediaBegin += mediaHeader + size;
                 }
-                if (consumed) media.erase(media.begin(), media.begin() + consumed);
+                if (mediaBegin == mediaEnd) mediaBegin = mediaEnd = 0;
             }
         }
     } catch (...) { networkOpen = false; }
