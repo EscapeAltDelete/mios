@@ -87,10 +87,11 @@ static std::array<double, 4> validateTones(const std::vector<float> &recording, 
     constexpr size_t window = captureRate / 20;
     constexpr double windowSize = static_cast<double>(window);
     if (frames < window || frames + tolerance < expectedFrames || frames > expectedFrames + tolerance)
-        throw std::runtime_error("Loopback tone duration differs from the fixture");
+        throw std::runtime_error("Loopback tone duration differs from the fixture (observed " + std::to_string(frames) +
+            " frames, expected " + std::to_string(expectedFrames) + ")");
     std::array<double, 4> amplitudes{};
     size_t windows = 0;
-    for (size_t block = first;; block += window) {
+    for (size_t block = first;; block += window / 2) {
         block = (std::min)(block, end - window);
         for (unsigned channel = 0; channel < 2; ++channel) {
             std::array<double, 2> sine{}, cosine{};
@@ -247,6 +248,11 @@ int wmain(int argc, wchar_t **argv) {
                 else throw std::runtime_error("Audio endpoint stopped signaling");
                 return false;
             };
+            if (loopback) {
+                if (WaitForSingleObject(captured.get(), 1000) != WAIT_OBJECT_0)
+                    throw std::runtime_error("Process loopback did not signal before playback");
+                record();
+            }
             using Clock = std::chrono::steady_clock;
             auto start = Clock::now();
             uint64_t blocks = 0, fixtureFrames = 0;
@@ -275,7 +281,7 @@ int wmain(int argc, wchar_t **argv) {
             }
             while (!output.drained()) wait();
             if (loopback) {
-                uint64_t end = GetTickCount64() + static_cast<uint64_t>((capturePeriod * 2 + 9999) / 10000);
+                uint64_t end = GetTickCount64() + static_cast<uint64_t>((capturePeriod * 4 + 9999) / 10000);
                 do {
                     if (WaitForSingleObject(captured.get(), 1000) != WAIT_OBJECT_0) throw std::runtime_error("Loopback tail did not arrive");
                     record();
