@@ -34,6 +34,7 @@ public:
     void submit(const MIOSWireAudioBlock &);
     void pump(bool expectMore = true);
     unsigned queuedFrames() const;
+    HRESULT playbackClock(IAudioClock **clock) const { return client->GetService(IID_PPV_ARGS(clock)); }
     bool drained();
     void setVolume(float gain, bool muted);
     void stop();

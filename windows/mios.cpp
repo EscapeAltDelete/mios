@@ -818,6 +818,11 @@ void App::audioStream(Preferences prefs) {
         stream.setTimeout(15000);
         MIOSWireAudioFormat format{}; stream.read(&format, sizeof format);
         AudioOutput output(format, prefs.audioDevice, audioSession); output.setVolume(prefs.volume / 100.f, prefs.mute);
+        const bool avTiming = TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword);
+        Microsoft::WRL::ComPtr<IAudioClock> playbackClock;
+        uint64_t playbackFrequency = 0;
+        if (avTiming && SUCCEEDED(output.playbackClock(playbackClock.GetAddressOf())))
+            if (FAILED(playbackClock->GetFrequency(&playbackFrequency))) playbackFrequency = 0;
         bool stopping = false, announced = false;
         uint64_t lastAudioTiming = 0;
         auto commandAudio = [&] {
@@ -863,16 +868,21 @@ void App::audioStream(Preferences prefs) {
             stream.read(output.buffer(), block.bytes);
             if (!stopping) {
                 output.submit(block);
-                if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
+                if (avTiming) {
                     uint64_t now = clockNS();
                     if (now - lastAudioTiming >= 100000000) {
                         unsigned queued = output.queuedFrames();
+                        uint64_t position = 0, qpc = 0;
+                        uint64_t frequency = playbackFrequency;
+                        if (frequency && playbackClock->GetPosition(&position, &qpc) != S_OK) frequency = 0;
                         TraceLoggingWrite(trace, "AudioTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
                             TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(block.host_time_ns, "source_ns"),
                             TraceLoggingUInt64(now, "queued_at_ns"), TraceLoggingUInt32(queued, "queued_frames"),
                             TraceLoggingUInt32(block.bytes / 8, "block_frames"),
                             TraceLoggingUInt64(output.discontinuities, "discontinuities"),
-                            TraceLoggingUInt64(output.emptyBufferObservations, "empty_observations"), TraceLoggingUInt8(prefs.usb, "usb"));
+                            TraceLoggingUInt64(output.emptyBufferObservations, "empty_observations"), TraceLoggingUInt8(prefs.usb, "usb"),
+                            TraceLoggingUInt64(block.sample_position, "source_sample_position"), TraceLoggingUInt64(position, "playback_position"),
+                            TraceLoggingUInt64(qpc, "playback_qpc_100ns"), TraceLoggingUInt64(frequency, "playback_frequency"));
                         lastAudioTiming = now;
                     }
                 }
