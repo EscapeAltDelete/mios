@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 static inline void rtp16(unsigned char *p, unsigned v) { p[0] = static_cast<unsigned char>(v >> 8); p[1] = static_cast<unsigned char>(v); }
@@ -119,12 +120,18 @@ class RTPReceiver {
     uint64_t sourceSequence = 0;
     std::vector<bool> received;
     std::vector<std::pair<unsigned, unsigned>> ranges;
+    std::function<unsigned char *(unsigned)> allocate;
+    unsigned char *external = nullptr;
+    unsigned frameBytes = 0;
     unsigned count = 0;
     bool initialized = false;
 public:
     std::vector<unsigned char> frame;
     bool lost = false;
     explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
+    void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }
+    bool hasExternalStorage() const { return static_cast<bool>(allocate); }
+    unsigned char *data() { return allocate ? external : frame.data(); }
     bool receive(unsigned char *packet, int length) {
         if (length > 1400 || length < 24 + static_cast<int>(metadataSize) || !security.unprotect(packet, length)) return false;
         if (packet[0] != 0x90 || rtp16(packet + 12) != 0x4d49 || rtp16(packet + 14) * 4 != metadataSize + 8) return false;
@@ -139,11 +146,13 @@ public:
         if (!initialized || seq > sourceSequence) {
             if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
             sourceSequence = seq; initialized = true; count = 0;
-            received.assign(parts, false); ranges.resize(parts); frame.resize(metadataSize + bytes);
-            std::memcpy(frame.data(), packet + 16, metadataSize);
+            received.assign(parts, false); ranges.resize(parts); frameBytes = metadataSize + bytes;
+            if (allocate) external = allocate(frameBytes);
+            else frame.resize(frameBytes);
+            std::memcpy(data(), packet + 16, metadataSize);
         }
-        if (seq != sourceSequence || parts != received.size() || frame.size() != metadataSize + bytes ||
-            std::memcmp(frame.data(), packet + 16, metadataSize) || received[index]) return false;
+        if (seq != sourceSequence || parts != received.size() || frameBytes != metadataSize + bytes ||
+            received[index] || std::memcmp(data(), packet + 16, metadataSize)) return false;
         unsigned offset = static_cast<unsigned>(packet[16 + metadataSize]) << 24 | static_cast<unsigned>(packet[17 + metadataSize]) << 16 |
             static_cast<unsigned>(packet[18 + metadataSize]) << 8 | packet[19 + metadataSize];
         const auto *payload = packet + header; unsigned size = static_cast<unsigned>(length) - header;
@@ -166,8 +175,8 @@ public:
             } else { prefix[3] = 1; prefixSize = 4; }
         } else if (type != 97) return false;
         if (offset > bytes || prefixSize + size > bytes - offset) return false;
-        std::memcpy(frame.data() + metadataSize + offset, prefix.data(), prefixSize);
-        std::memcpy(frame.data() + metadataSize + offset + prefixSize, payload, size);
+        std::memcpy(data() + metadataSize + offset, prefix.data(), prefixSize);
+        std::memcpy(data() + metadataSize + offset + prefixSize, payload, size);
         received[index] = true; ranges[index] = {offset, offset + prefixSize + size}; ++count;
         if (count != parts) return false;
         unsigned end = 0;

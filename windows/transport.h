@@ -66,6 +66,7 @@ public:
     void write(const void *, DWORD);
     void finishInput();
     DWORD wait();
+    void setVideoStorage(std::function<unsigned char *(unsigned)> storage);
     void setTimeout(DWORD milliseconds) { responseTimeout = milliseconds; }
     void setActivity(HANDLE event, std::function<void()> callback) { activity = event; onActivity = std::move(callback); }
     void setCompletion(HANDLE event, std::function<void()> callback) { completion = event; onCompletion = std::move(callback); }

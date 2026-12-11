@@ -50,6 +50,7 @@ inline bool prepareCompressedPacket(AVPacket *packet, uint32_t size) {
     size_t required = static_cast<size_t>(size) + AV_INPUT_BUFFER_PADDING_SIZE;
     bool reused = packet->buf && av_buffer_is_writable(packet->buf) && packet->buf->size >= required;
     if (reused) {
+        packet->data = packet->buf->data;
         packet->size = static_cast<int>(size);
         std::memset(packet->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     } else {
@@ -253,6 +254,12 @@ public:
         packetReuses += reused; packetAllocations += !reused;
 #endif
         return packet->data;
+    }
+    void useReassembledPacket(uint32_t bytes) {
+        if (static_cast<size_t>(packet->size) != sizeof(MIOSWireFrame) + bytes)
+            throw std::runtime_error("Wi-Fi packet does not match its frame header");
+        packet->data += sizeof(MIOSWireFrame);
+        packet->size = static_cast<int>(bytes);
     }
     bool submit(const MIOSWireFrame &frame) {
         packet->pts = packet->dts = frame.presentation_ns;

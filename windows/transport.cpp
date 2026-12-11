@@ -246,7 +246,8 @@ bool Transport::next() {
             if (length > 0) {
                 if (receiver->receive(packet.data(), length)) {
                     if (channel == MIOS_VIDEO) {
-                        MIOSWireFrame frame; std::memcpy(&frame, receiver->frame.data(), sizeof frame);
+                        require(receiver->hasExternalStorage(), "Wi-Fi video arrived before packet storage was configured");
+                        MIOSWireFrame frame; std::memcpy(&frame, receiver->data(), sizeof frame);
                         if (receiver->lost || (lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1)) needKeyframe = true;
                         lastVideo = frame.sequence;
                         if (TraceLoggingProviderEnabled(trace, 5, 0))
@@ -256,9 +257,13 @@ bool Transport::next() {
                         if (needKeyframe && !frame.keyframe) { uint64_t request = MIOS_CONSUMER_KEYFRAME; write(&request, sizeof request); continue; }
                         bool boundary = needKeyframe && delivered != 0;
                         needKeyframe = false; receiver->lost = false;
-                        pending.swap(receiver->frame); frame.sequence = delivered++;
-                        std::memcpy(pending.data(), &frame, sizeof frame);
-                        if (boundary) { MIOSWireFrame reset{}; reset.magic = MIOS_BOUNDARY_MAGIC; reset.sequence = frame.sequence; pending.insert(pending.begin(), reinterpret_cast<unsigned char *>(&reset), reinterpret_cast<unsigned char *>(&reset) + sizeof reset); }
+                        frame.sequence = delivered++;
+                        pending.resize(boundary ? sizeof frame * 2 : sizeof frame);
+                        if (boundary) {
+                            MIOSWireFrame reset{}; reset.magic = MIOS_BOUNDARY_MAGIC; reset.sequence = frame.sequence;
+                            std::memcpy(pending.data(), &reset, sizeof reset);
+                        }
+                        std::memcpy(pending.data() + pending.size() - sizeof frame, &frame, sizeof frame);
                     } else pending.swap(receiver->frame);
                     offset = 0; return true;
                 }
@@ -288,9 +293,10 @@ bool Transport::next() {
         require(record.size <= 16384 && record.type >= MIOS_DATA && record.type <= MIOS_EXIT, "Invalid native service record");
         offset = 0;
         if (record.type == MIOS_DATA) {
+            if (!record.size) continue;
+            require(!receiver || !receiver->hasExternalStorage(), "Unexpected TLS payload in Wi-Fi video stream");
             pending.clear(); recordRemaining = record.size;
-            if (recordRemaining) return true;
-            continue;
+            return true;
         }
         if (record.type == MIOS_EXIT) {
             require(record.size == sizeof exitCode, "Invalid native service exit record");
@@ -304,6 +310,11 @@ bool Transport::next() {
         }
         pending.clear();
     }
+}
+
+void Transport::setVideoStorage(std::function<unsigned char *(unsigned)> storage) {
+    require(channel == MIOS_VIDEO && receiver && !recordRemaining && offset == pending.size(), "Configure Wi-Fi video packet storage");
+    receiver->setStorage(std::move(storage));
 }
 
 bool Transport::read(void *data, DWORD size, bool allowEnd) {

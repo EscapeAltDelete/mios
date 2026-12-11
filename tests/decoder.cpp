@@ -204,7 +204,9 @@ int wmain(int argc, wchar_t **argv) {
             if (prepareCompressedPacket(packet.get(), 1024)) throw std::runtime_error("An empty packet was reused");
             AVBuffer *original = packet->buf->buffer;
             std::memset(packet->data, 0x5a, 1024); packet->flags = AV_PKT_FLAG_KEY;
-            if (!prepareCompressedPacket(packet.get(), 64) || packet->buf->buffer != original || packet->size != 64 || packet->flags)
+            packet->data += sizeof(MIOSWireFrame); packet->size -= sizeof(MIOSWireFrame);
+            if (!prepareCompressedPacket(packet.get(), 64) || packet->buf->buffer != original ||
+                packet->data != packet->buf->data || packet->size != 64 || packet->flags)
                 throw std::runtime_error("Writable compressed storage was not reused or reset");
             for (unsigned i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; ++i)
                 if (packet->data[64 + i]) throw std::runtime_error("Reused packet padding contains old payload bytes");

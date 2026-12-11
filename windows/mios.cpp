@@ -468,6 +468,7 @@ void App::stream(Preferences prefs) {
                 auto offered = std::make_unique<std::vector<Mode>>(available);
                 if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
+                if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
                 stream.write(modeMessage, sizeof modeMessage);
                 const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
                 video.measure = diagnostics;
@@ -611,8 +612,8 @@ void App::stream(Preferences prefs) {
                         return mode.codec == frame.codec && mode.width == frame.visible_width && mode.height == frame.visible_height && mode.fps == frame.nominal_fps;
                     })) throw std::runtime_error("Frame does not match a negotiated hardware mode");
                     video.configure(frame);
-                    auto *bytes = video.input(frame.bytes);
-                    stream.read(bytes, frame.bytes);
+                    if (prefs.usb) stream.read(video.input(frame.bytes), frame.bytes);
+                    else video.useReassembledPacket(frame.bytes);
                     if (!performanceVisible.load()) intervalStart = 0;
                     else if (!intervalStart) {
                         intervalStart = clockNS(); previousDecoded = decoded;

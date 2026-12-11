@@ -54,6 +54,10 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
         };
         check(avcodec_open2(decoder, implementation, nullptr) >= 0, "Open bundled software decoder");
         RTPSender rtp(sender); RTPReceiver assembly(receiver, false);
+        assembly.setStorage([&](unsigned size) {
+            check(av_new_packet(packet, static_cast<int>(size)) == 0, "Allocate reference-counted RTP input");
+            return packet->data;
+        });
         std::vector<unsigned char> payload, expected(width * height * 3 / 2), source(expected.size());
         std::vector<double> packetize, reassemble, decode;
         uint64_t frames = 0, totalBytes = 0, totalPackets = 0, squareError = 0;
@@ -77,10 +81,12 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             unsigned complete = 0;
             for (auto &bytes : packets) complete += assembly.receive(bytes.data(), static_cast<int>(bytes.size())) ? 1u : 0u;
             auto received = Clock::now();
-            check(complete == 1 && !assembly.lost && assembly.frame.size() == sizeof header + header.bytes);
-            check(!std::memcmp(assembly.frame.data(), &header, sizeof header) && !std::memcmp(assembly.frame.data() + sizeof header, payload.data(), payload.size()));
-            assembly.frame.resize(assembly.frame.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-            packet->data = assembly.frame.data() + sizeof header; packet->size = static_cast<int>(header.bytes);
+            check(complete == 1 && !assembly.lost && assembly.frame.empty() && assembly.data() == packet->data);
+            check(static_cast<size_t>(packet->size) == sizeof header + header.bytes);
+            check(!std::memcmp(packet->data, &header, sizeof header) && !std::memcmp(packet->data + sizeof header, payload.data(), payload.size()));
+            for (unsigned i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; ++i)
+                check(packet->data[packet->size + i] == 0, "RTP input padding was overwritten");
+            packet->data += sizeof header; packet->size = static_cast<int>(header.bytes);
             packet->pts = packet->dts = header.presentation_ns;
             auto decodeBegin = Clock::now();
             check(avcodec_send_packet(decoder, packet) >= 0, "Submit complete generated access unit");
