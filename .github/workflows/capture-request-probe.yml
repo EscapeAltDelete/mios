@@ -2,7 +2,7 @@ name: Build native capture request probe
 on:
   push:
     branches: [main]
-    paths: ['tests/capture_request_probe.m', '.github/workflows/capture-request-probe.yml']
+    paths: ['tests/capture_request_probe.m', 'native/capture.m', '.github/workflows/capture-request-probe.yml']
 permissions:
   contents: read
 jobs:

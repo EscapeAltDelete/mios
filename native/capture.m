@@ -528,11 +528,22 @@ int captureSession(MIOSCaptureSettings *settings) {
         (unsigned long long)receiver->sequenceBase, receiver->codec, receiver->outputWidth, receiver->outputHeight, fps, bitrate);
     [controller startCapture];
 #ifdef MIOS_CAPTURE_WAKE_TEST
-    [controller suspendCapture];
-    captureProbeSuspended();
+    bool probePaused = false;
 #endif
     [receiver->condition lock];
     while (receiver->submitting || (!receiver->error && !receiver->stopping)) {
+#ifdef MIOS_CAPTURE_WAKE_TEST
+        if (!probePaused && receiver->completed && !receiver->inFlight && !receiver->submitting && !receiver->error && !receiver->stopping) {
+            probePaused = true;
+            receiver->submitting = true;
+            [receiver->condition unlock];
+            [controller suspendCapture];
+            captureProbeSuspended();
+            [receiver->condition lock];
+            receiver->submitting = false;
+            [receiver->condition broadcast];
+        }
+#endif
         if (!receiver->error && !receiver->stopping && !receiver->submitting && !receiver->inFlight &&
             receiver->refreshRequested && receiver->forceKeyframe) {
             receiver->refreshRequested = false;
