@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -41,6 +42,7 @@ class Transport {
     std::function<void()> onActivity, onCompletion;
     std::function<void(const std::string &)> status;
     std::mutex tlsMutex, writes;
+    std::array<unsigned char, sizeof(MIOSRecord) + 16384> writeRecord;
     DWORD responseTimeout = 0, exitCode = 0;
     uint64_t completionDeadline = 0, delivered = 0, lastVideo = UINT64_MAX;
     unsigned channel;

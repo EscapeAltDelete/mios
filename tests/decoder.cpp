@@ -135,7 +135,7 @@ static DWORD WINAPI runViewer(void *argument) {
                 QueryPerformanceCounter(&begin);
                 pending.push_back(header);
                 ++received;
-                video.submit(header);
+                if (!video.submit(header)) throw std::runtime_error("Decoder blocked after draining the available output");
                 QueryPerformanceCounter(&submitted);
                 while (video.present(pending.empty() ? nullptr : &pending.front())) {
                     video.waitForGPU();

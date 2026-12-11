@@ -620,15 +620,21 @@ void App::stream(Preferences prefs) {
                     }
                     uint64_t payloadRead = diagnostics ? clockNS() : 0;
                     uint64_t waitBegin = diagnostics ? clockNS() : 0;
-                    finishReady();
+                    if (gpuPending && video.gpuComplete()) finish();
+                    if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    pending[received % 2] = frame;
                     TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
-                    ++received;
-                    video.submit(frame);
+                    // Submission can run with displayed still referenced. Only consume() can replace it after the fence.
+                    if (!video.submit(frame)) {
+                        finishReady();
+                        consume();
+                        finishReady();
+                        if (!video.submit(frame)) throw std::runtime_error("Decoder still blocked after consuming its output");
+                    }
+                    pending[received++ % 2] = frame;
                     TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));

@@ -254,11 +254,14 @@ public:
 #endif
         return packet->data;
     }
-    void submit(const MIOSWireFrame &frame) {
+    bool submit(const MIOSWireFrame &frame) {
         packet->pts = packet->dts = frame.presentation_ns;
         if (frame.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
-        checkAV(avcodec_send_packet(decoder.get(), packet.get()), "Submit compressed frame");
+        int status = avcodec_send_packet(decoder.get(), packet.get());
+        if (status == AVERROR(EAGAIN)) return false;
+        checkAV(status, "Submit compressed frame");
         started = true;
+        return true;
     }
     bool present(const MIOSWireFrame *expected) {
         if (!started) return false;
