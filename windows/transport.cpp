@@ -280,7 +280,12 @@ bool Transport::next() {
                             std::memcpy(pending.data(), &reset, sizeof reset);
                         }
                         std::memcpy(pending.data() + pending.size() - sizeof frame, &frame, sizeof frame);
-                    } else pending.swap(receiver->frame);
+                    } else {
+                        missingAudioPackets = haveAudioPacket ? static_cast<uint16_t>(receiver->firstPacket - nextAudioPacket) : 0;
+                        nextAudioPacket = static_cast<uint16_t>(receiver->firstPacket + receiver->fragments());
+                        haveAudioPacket = true;
+                        pending.swap(receiver->frame);
+                    }
                     offset = 0; return true;
                 }
                 continue;

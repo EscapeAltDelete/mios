@@ -144,6 +144,8 @@ class RTPReceiver {
     bool initialized = false, keyframe = false;
 public:
     std::vector<unsigned char> frame;
+    uint16_t firstPacket = 0;
+    size_t fragments() const { return received.size(); }
     bool lost = false, lostKeyframe = false;
     explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
     void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }
@@ -196,6 +198,7 @@ public:
             } else { prefix[3] = 1; prefixSize = 4; }
         } else if (type != 97) return false;
         if (offset > bytes || prefixSize + size > bytes - offset) return false;
+        if (audio && index == 0) firstPacket = rtp16(packet + 2);
         std::memcpy(data() + metadataSize + offset, prefix.data(), prefixSize);
         std::memcpy(data() + metadataSize + offset + prefixSize, payload, size);
         received[index] = true; ranges[index] = {offset, offset + prefixSize + size}; ++count;

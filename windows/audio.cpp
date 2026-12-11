@@ -71,19 +71,23 @@ float *AudioOutput::buffer() {
     return blocks[head % blocks.size()].samples.data();
 }
 
-void AudioOutput::submit(const MIOSWireAudioBlock &wire) {
+std::pair<uint64_t, uint64_t> AudioOutput::submit(const MIOSWireAudioBlock &wire) {
     if (!available() || wire.magic != MIOS_AUDIO_BLOCK_MAGIC || !wire.bytes || wire.bytes > sizeof blocks[0].samples || wire.bytes % 8 ||
         wire.sample_position > UINT64_MAX - wire.bytes / 8)
         throw std::runtime_error("Invalid system audio block");
     if (haveSequence && (wire.sequence <= lastSequence || wire.sample_position < nextSample))
         throw std::runtime_error("System audio moved backwards");
-    if (haveSequence && (wire.sequence != lastSequence + 1 || wire.sample_position != nextSample)) {
+    std::pair<uint64_t, uint64_t> missing = haveSequence
+        ? std::pair{wire.sequence - lastSequence - 1, wire.sample_position - nextSample}
+        : std::pair<uint64_t, uint64_t>{};
+    if (missing.first || missing.second) {
         ++discontinuities;
         stop(); tail = head;
     }
     Block &block = blocks[head % blocks.size()]; block.wire = wire; block.offset = 0;
     lastSequence = wire.sequence; nextSample = wire.sample_position + wire.bytes / 8; haveSequence = true;
     ++head; pump();
+    return missing;
 }
 
 void AudioOutput::pump(bool expectMore) {

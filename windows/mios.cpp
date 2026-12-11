@@ -865,9 +865,15 @@ void App::audioStream(Preferences prefs) {
             }
             stream.read(output.buffer(), block.bytes);
             if (!stopping) {
-                output.submit(block);
+                auto [missingBlocks, missingSamples] = output.submit(block);
                 if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
                     uint64_t now = clockNS();
+                    if (missingBlocks || missingSamples)
+                        TraceLoggingWrite(trace, "AudioGap", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                            TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(now, "host_ns"),
+                            TraceLoggingUInt64(block.sequence, "source_sequence"), TraceLoggingUInt64(missingBlocks, "missing_blocks"),
+                            TraceLoggingUInt64(missingSamples, "missing_samples"), TraceLoggingUInt32(stream.audioPacketGap(), "missing_rtp_packets"),
+                            TraceLoggingUInt8(prefs.usb, "usb"));
                     if (now - lastAudioTiming >= 100000000) {
                         if (!clockQueried) {
                             clockQueried = true;

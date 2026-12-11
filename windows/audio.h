@@ -31,7 +31,7 @@ public:
     HANDLE event() const { return ready.get(); }
     bool available() const { return head - tail < blocks.size(); }
     float *buffer();
-    void submit(const MIOSWireAudioBlock &);
+    std::pair<uint64_t, uint64_t> submit(const MIOSWireAudioBlock &);
     void pump(bool expectMore = true);
     unsigned queuedFrames() const;
     HRESULT playbackClock(IAudioClock **clock) const { return client->GetService(IID_PPV_ARGS(clock)); }
