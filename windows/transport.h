@@ -47,6 +47,7 @@ class Transport {
     bool ended = false, needKeyframe = true;
     std::vector<unsigned char> pending;
     size_t offset = 0;
+    DWORD recordRemaining = 0;
     std::string statusLine;
     void waitReady(bool output, uint64_t deadline);
     int transfer(void *, int, bool);

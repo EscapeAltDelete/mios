@@ -159,7 +159,9 @@ int main(int argc, char **argv) {
         RTPSender rtp(sender);
         for (unsigned codec : {MIOS_CODEC_H264, MIOS_CODEC_HEVC}) {
             RTPReceiver assembly(receiver, false);
-            for (uint64_t sequence = 0; sequence < 3; ++sequence) {
+            std::vector<unsigned char> pending;
+            const unsigned char *firstStorage = nullptr;
+            for (uint64_t sequence = 0; sequence < 4; ++sequence) {
                 std::vector<unsigned char> source(4500, 0x55); source[0] = source[1] = source[2] = 0; source[3] = 1;
                 source[4] = codec == MIOS_CODEC_HEVC ? 0x26 : 0x65;
                 if (codec == MIOS_CODEC_HEVC) source[5] = 1;
@@ -181,9 +183,39 @@ int main(int argc, char **argv) {
                     packet = packets[i]; check(!assembly.receive(packet.data(), static_cast<int>(packet.size())));
                 }
                 check(complete == (sequence != 1));
-                if (complete) check(assembly.frame.size() == sizeof frame + source.size() && !std::memcmp(assembly.frame.data() + sizeof frame, source.data(), source.size()));
-                if (sequence == 2) check(assembly.lost);
+                if (complete) {
+                    if (sequence == 2) { check(assembly.lost); assembly.lost = false; }
+                    pending.swap(assembly.frame);
+                    check(pending.size() == sizeof frame + source.size() &&
+                          !std::memcmp(pending.data() + sizeof frame, source.data(), source.size()));
+                    if (!sequence) firstStorage = pending.data();
+                    if (sequence == 3) check(pending.data() == firstStorage && !assembly.lost, "Reuse RTP storage after frame loss");
+                    auto replay = packets.back(); check(!assembly.receive(replay.data(), static_cast<int>(replay.size())));
+                }
             }
+        }
+        RTPReceiver audio(receiver, true);
+        std::vector<unsigned char> pendingAudio;
+        const unsigned char *firstAudioStorage = nullptr;
+        for (uint64_t sequence = 0; sequence < 3; ++sequence) {
+            std::array<unsigned char, 4096> source;
+            source.fill(static_cast<unsigned char>(sequence + 1));
+            MIOSWireAudioBlock block{MIOS_AUDIO_BLOCK_MAGIC, static_cast<uint32_t>(source.size()), sequence, 0, sequence * 512};
+            unsigned completed = 0;
+            check(rtp.send(&block, sizeof block, source.data(), block.bytes, 0, static_cast<uint32_t>(block.sample_position),
+                [&](const void *bytes, int length) {
+                    const auto *first = static_cast<const unsigned char *>(bytes);
+                    std::vector<unsigned char> packet(first, first + length);
+                    completed += audio.receive(packet.data(), length) ? 1u : 0u;
+                    return true;
+                }));
+            check(completed == 1 && !audio.lost);
+            pendingAudio.swap(audio.frame);
+            check(pendingAudio.size() == sizeof block + source.size() &&
+                !std::memcmp(pendingAudio.data(), &block, sizeof block) &&
+                !std::memcmp(pendingAudio.data() + sizeof block, source.data(), source.size()));
+            if (!sequence) firstAudioStorage = pendingAudio.data();
+            if (sequence == 2) check(pendingAudio.data() == firstAudioStorage, "Reuse RTP audio storage");
         }
         puts("Real DTLS-SRTP handshake, H264/HEVC reconstruction, reordering, authentication, replay and loss contracts passed");
         }

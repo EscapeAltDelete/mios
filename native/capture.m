@@ -36,6 +36,18 @@ static OSStatus parameterSet(CMVideoFormatDescriptionRef format, size_t index, c
     return CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, index, bytes, length, count, headerLength);
 }
 
+enum { AccessUnitVectors = 32 };
+
+static int appendAccessUnitVector(struct iovec *vectors, int *used, const void *bytes, size_t length) {
+    if (*used == AccessUnitVectors) {
+        int error = writeVectors(vectors, *used);
+        if (error) return error;
+        *used = 0;
+    }
+    vectors[(*used)++] = (struct iovec){(void *)bytes, length};
+    return 0;
+}
+
 static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     CMVideoFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
     CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sample);
@@ -56,12 +68,13 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     }
     if (!total || total > MIOS_MAX_ACCESS_UNIT) return EOVERFLOW;
     wire->bytes = (uint32_t)total;
-    int error = writeAll(wire, sizeof *wire);
+    struct iovec vectors[AccessUnitVectors] = {{wire, sizeof *wire}};
+    int used = 1, error = 0;
     const uint8_t start[] = {0, 0, 0, 1};
     if (wire->keyframe) for (size_t i = 0; i < sets && !error; ++i) {
         if (parameterSet(format, i, &bytes, &length, NULL, NULL)) return EINVAL;
-        struct iovec vectors[] = {{(void *)start, sizeof start}, {(void *)bytes, length}};
-        error = writeVectors(vectors, 2);
+        error = appendAccessUnitVector(vectors, &used, start, sizeof start);
+        if (!error) error = appendAccessUnitVector(vectors, &used, bytes, length);
     }
     size_t offset = 0, encodedLength = CMBlockBufferGetDataLength(data);
     while (!error && offset < encodedLength) {
@@ -76,14 +89,14 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
             char *pointer = NULL;
             if (CMBlockBufferGetDataPointer(data, offset, &contiguous, NULL, &pointer) || !pointer || !contiguous) return EINVAL;
             size_t count = MIN(contiguous, remaining);
-            struct iovec vectors[] = {{(void *)start, first ? sizeof start : 0}, {pointer, count}};
-            error = writeVectors(vectors, 2);
+            if (first) error = appendAccessUnitVector(vectors, &used, start, sizeof start);
+            if (!error) error = appendAccessUnitVector(vectors, &used, pointer, count);
             first = false;
             offset += count;
             remaining -= count;
         }
     }
-    return error;
+    return error ? error : writeVectors(vectors, used);
 }
 
 @interface MIOSVideoEncoder : NSObject {

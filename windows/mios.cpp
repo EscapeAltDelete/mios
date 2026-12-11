@@ -525,7 +525,7 @@ void App::stream(Preferences prefs) {
                 });
                 streaming = true;
                 PostMessageW(window, StreamStartedMessage, 0, 0);
-                uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = clockNS(), frames = 0, bits = 0, encodeNS = 0, outputNS = 0, outputFrames = 0, outputBegin = 0;
+                uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = 0, frames = 0, bits = 0, encodeNS = 0, outputNS = 0, outputFrames = 0, outputBegin = 0;
                 MIOSWireFrame pending[2]{};
                 bool announceFrame = true, gpuPending = false;
                 uint64_t announcedTransform = UINT64_MAX;
@@ -563,14 +563,16 @@ void App::stream(Preferences prefs) {
                             TraceLoggingUInt32(static_cast<unsigned>(state), "reason"));
                     }
                     ++decoded;
-                    ++outputFrames;
-                    outputNS += clockNS() - outputBegin;
+                    if (intervalStart && outputBegin) {
+                        ++outputFrames;
+                        outputNS += clockNS() - outputBegin;
+                    }
                     gpuPending = false;
                     stream.setCompletionDeadline(0);
                 };
                 auto consume = [&]() {
                     while (!gpuPending) {
-                        uint64_t begin = clockNS();
+                        uint64_t begin = intervalStart ? clockNS() : 0;
                         if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
                         const auto &timing = video.timing;
                         TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
@@ -611,6 +613,11 @@ void App::stream(Preferences prefs) {
                     video.configure(frame);
                     auto *bytes = video.input(frame.bytes);
                     stream.read(bytes, frame.bytes);
+                    if (!performanceVisible.load()) intervalStart = 0;
+                    else if (!intervalStart) {
+                        intervalStart = clockNS(); previousDecoded = decoded;
+                        frames = bits = encodeNS = outputNS = outputFrames = 0;
+                    }
                     uint64_t payloadRead = diagnostics ? clockNS() : 0;
                     uint64_t waitBegin = diagnostics ? clockNS() : 0;
                     finishReady();
@@ -626,11 +633,12 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
                     consume();
-                    ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                     if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
+                    if (!intervalStart) continue;
+                    ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
                     encodeNS += frame.encode_end_ns - frame.encode_start_ns;
                     uint64_t now = clockNS(), elapsed = now - intervalStart;
-                    if (elapsed >= 1000000000 && performanceVisible.load()) {
+                    if (elapsed >= 1000000000) {
                         wchar_t stats[256];
                         wchar_t outputDuration[32];
                         if (outputFrames) swprintf_s(outputDuration, L"%.1f ms", outputNS / (outputFrames * 1e6));
@@ -642,8 +650,6 @@ void App::stream(Preferences prefs) {
                             (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                             encodeNS / (frames * 1e6), outputDuration);
                         post(stats, StreamStatsMessage);
-                    }
-                    if (elapsed >= 1000000000) {
                         intervalStart = now; previousDecoded = decoded; frames = bits = encodeNS = outputNS = outputFrames = 0;
                     }
                 }
@@ -827,7 +833,7 @@ void App::audioStream(Preferences prefs) {
             if (!stream.read(&block, sizeof block, true)) break;
             if (block.magic != MIOS_AUDIO_BLOCK_MAGIC || !block.bytes || block.bytes > 4096 || block.bytes % 8)
                 throw std::runtime_error("Invalid system audio packet");
-            if (!stopping) output.pump();
+            if (!stopping && !output.available()) output.pump();
             while (!stopping && !output.available()) {
                 HANDLE waits[] = {audioCancel.get(), audioCommand.get(), output.event()};
                 DWORD signaled = WaitForMultipleObjects(3, waits, FALSE, 1000);

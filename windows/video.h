@@ -101,6 +101,8 @@ class Video {
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
+    UINT configuredWidth = 0, configuredHeight = 0, configuredRotation = UINT_MAX;
+    bool configuredStretch = false;
     uint32_t codec = 0;
     bool draining = false, started = false;
     HWND window;
@@ -113,6 +115,7 @@ class Video {
     void resize(UINT w, UINT h) {
         destination.Reset(); inputViews.clear(); inputTexture.Reset();
         processor.Reset(); enumerator.Reset();
+        configuredRotation = UINT_MAX;
         if (w != outputWidth || h != outputHeight) {
             check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "Resize GPU output");
             outputWidth = w; outputHeight = h;
@@ -321,20 +324,21 @@ public:
         if (measure && frameTiming) timing.renderBegin = clockNS();
         auto *texture = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
         UINT subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
-        D3D11_TEXTURE2D_DESC layout;
-        texture->GetDesc(&layout);
-        if (!(layout.BindFlags & D3D11_BIND_DECODER) || layout.CPUAccessFlags || layout.Usage != D3D11_USAGE_DEFAULT)
-            throw std::runtime_error("Decoder output is not a native GPU decode target: bind flags " + std::to_string(layout.BindFlags));
-        if (layout.Format != DXGI_FORMAT_NV12 || layout.Width < width || layout.Height < height || layout.MipLevels != 1 || subresource >= layout.ArraySize)
-            throw std::runtime_error("Unexpected native decoded texture layout");
         RECT client;
         if (!GetClientRect(window, &client)) throw std::runtime_error("Read output window dimensions failed");
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
         if (!w || !h) return;
         if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
         if (inputTexture.Get() != texture) {
+            D3D11_TEXTURE2D_DESC layout;
+            texture->GetDesc(&layout);
+            if (!(layout.BindFlags & D3D11_BIND_DECODER) || layout.CPUAccessFlags || layout.Usage != D3D11_USAGE_DEFAULT)
+                throw std::runtime_error("Decoder output is not a native GPU decode target: bind flags " + std::to_string(layout.BindFlags));
+            if (layout.Format != DXGI_FORMAT_NV12 || layout.Width < width || layout.Height < height || layout.MipLevels != 1)
+                throw std::runtime_error("Unexpected native decoded texture layout");
             inputViews.clear(); inputViews.resize(layout.ArraySize); inputTexture = texture;
         }
+        if (subresource >= inputViews.size()) throw std::runtime_error("Unexpected native decoded texture slice");
         auto &input = inputViews[subresource];
         if (!input) {
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
@@ -345,12 +349,23 @@ public:
             ++inputViewCreations;
 #endif
         }
-        RECT source = {0, 0, static_cast<LONG>(visibleWidth), static_cast<LONG>(visibleHeight)};
         unsigned rotation = (sourceRotation(transform) + (display ? display->rotation.load() : 0)) % 4;
-        RECT target = displayRect(visibleWidth, visibleHeight, w, h, rotation, display && display->stretch.load());
-        videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source);
-        videoContext->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &target);
-        videoContext->VideoProcessorSetStreamRotation(processor.Get(), 0, TRUE, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(rotation));
+        bool stretch = display && display->stretch.load();
+        bool newSource = configuredRotation == UINT_MAX || configuredWidth != visibleWidth || configuredHeight != visibleHeight;
+        if (newSource) {
+            RECT source{0, 0, static_cast<LONG>(visibleWidth), static_cast<LONG>(visibleHeight)};
+            videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source);
+            configuredWidth = visibleWidth; configuredHeight = visibleHeight;
+        }
+        if (newSource || configuredRotation != rotation || configuredStretch != stretch) {
+            RECT target = displayRect(visibleWidth, visibleHeight, w, h, rotation, stretch);
+            videoContext->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &target);
+            configuredStretch = stretch;
+        }
+        if (configuredRotation != rotation) {
+            videoContext->VideoProcessorSetStreamRotation(processor.Get(), 0, TRUE, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(rotation));
+            configuredRotation = rotation;
+        }
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = input.Get();
         if (measure && frameTiming) {

@@ -256,10 +256,10 @@ bool Transport::next() {
                         if (needKeyframe && !frame.keyframe) { uint64_t request = MIOS_CONSUMER_KEYFRAME; write(&request, sizeof request); continue; }
                         bool boundary = needKeyframe && delivered != 0;
                         needKeyframe = false; receiver->lost = false;
-                        pending = std::move(receiver->frame); frame.sequence = delivered++;
+                        pending.swap(receiver->frame); frame.sequence = delivered++;
                         std::memcpy(pending.data(), &frame, sizeof frame);
                         if (boundary) { MIOSWireFrame reset{}; reset.magic = MIOS_BOUNDARY_MAGIC; reset.sequence = frame.sequence; pending.insert(pending.begin(), reinterpret_cast<unsigned char *>(&reset), reinterpret_cast<unsigned char *>(&reset) + sizeof reset); }
-                    } else pending = std::move(receiver->frame);
+                    } else pending.swap(receiver->frame);
                     offset = 0; return true;
                 }
                 continue;
@@ -286,9 +286,18 @@ bool Transport::next() {
         }
         MIOSRecord record{}; rawRead(&record, sizeof record);
         require(record.size <= 16384 && record.type >= MIOS_DATA && record.type <= MIOS_EXIT, "Invalid native service record");
-        pending.resize(record.size); if (record.size) rawRead(pending.data(), record.size); offset = 0;
-        if (record.type == MIOS_DATA) return true;
-        if (record.type == MIOS_EXIT) { require(record.size == 4, "Invalid native service exit record"); std::memcpy(&exitCode, pending.data(), 4); ended = true; pending.clear(); return false; }
+        offset = 0;
+        if (record.type == MIOS_DATA) {
+            pending.clear(); recordRemaining = record.size;
+            if (recordRemaining) return true;
+            continue;
+        }
+        if (record.type == MIOS_EXIT) {
+            require(record.size == sizeof exitCode, "Invalid native service exit record");
+            rawRead(&exitCode, sizeof exitCode); ended = true; pending.clear(); return false;
+        }
+        pending.resize(record.size);
+        if (record.size) rawRead(pending.data(), record.size);
         for (unsigned char byte : pending) {
             if (byte == '\n') { status(statusLine); statusLine.clear(); }
             else { require(statusLine.size() < 65536, "Oversized native service status"); statusLine += static_cast<char>(byte); }
@@ -300,7 +309,15 @@ bool Transport::next() {
 bool Transport::read(void *data, DWORD size, bool allowEnd) {
     auto *bytes = static_cast<unsigned char *>(data); DWORD used = 0;
     while (used < size) {
-        if (offset == pending.size() && !next()) { if (!used && allowEnd) return false; throw std::runtime_error("Native stream ended inside a message"); }
+        if (!recordRemaining && offset == pending.size() && !next()) {
+            if (!used && allowEnd) return false;
+            throw std::runtime_error("Native stream ended inside a message");
+        }
+        if (recordRemaining) {
+            DWORD count = (std::min)(size - used, recordRemaining);
+            rawRead(bytes + used, count); recordRemaining -= count; used += count;
+            continue;
+        }
         size_t count = std::min(size_t(size - used), pending.size() - offset);
         std::memcpy(bytes + used, pending.data() + offset, count); offset += count; used += static_cast<DWORD>(count);
     }
@@ -311,7 +328,17 @@ void Transport::write(const void *data, DWORD size) {
     while (size) { DWORD count = std::min(size, DWORD(16384)); MIOSRecord header{MIOS_DATA, count}; rawWrite(&header, sizeof header); rawWrite(bytes, count); bytes += count; size -= count; }
 }
 void Transport::finishInput() { std::lock_guard lock(writes); MIOSRecord end{4, 0}; rawWrite(&end, sizeof end); }
-DWORD Transport::wait() { while (!ended) { if (!next()) break; offset = pending.size(); } return exitCode; }
+DWORD Transport::wait() {
+    while (!ended) {
+        offset = pending.size();
+        if (recordRemaining) {
+            std::array<unsigned char, 16384> discarded;
+            rawRead(discarded.data(), std::exchange(recordRemaining, 0));
+        }
+        if (!next()) break;
+    }
+    return exitCode;
+}
 void Transport::forget(const Connection &connection, bool usb, HANDLE cancellation) {
     Transport revoke(connection, usb, MIOS_REVOKE, cancellation, [](const std::string &) {});
     X509 *certificate = SSL_get1_peer_certificate(revoke.session);
