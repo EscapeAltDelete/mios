@@ -87,7 +87,7 @@ static std::array<double, 4> validateTones(const std::vector<float> &recording, 
     for (size_t i = first, silent = 0; i < end; ++i) {
         silent = active(i) ? 0 : silent + 1;
         if (silent >= (captureRate * 3 + 999) / 1000)
-            throw std::runtime_error("Loopback playback contains an audible-signal gap of at least 3 ms");
+            throw std::runtime_error("Loopback playback contains a signal gap of at least 3 ms");
     }
     constexpr size_t window = captureRate / 20;
     constexpr double windowSize = static_cast<double>(window);

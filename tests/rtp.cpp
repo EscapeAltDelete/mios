@@ -26,7 +26,8 @@ extern "C" {
 static void check(bool valid, const char *operation = "DTLS-SRTP contract failed") { if (!valid) throw std::runtime_error(operation); }
 
 static void recovery(RTPSender &sender, SecureRTP &receiver) {
-    for (bool stationary : {false, true}) {
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        bool stationary = scenario == 1, wholeKeyframeLost = scenario == 2;
         std::array<unsigned, 3> resumed{}, requests{};
         for (unsigned policy = 0; policy < resumed.size(); ++policy) {
             RTPReceiver assembly(receiver, false);
@@ -54,7 +55,7 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
                 bool complete = false;
                 check(sender.send(&frame, sizeof frame, source.data(), frame.bytes, frame.codec, 0, [&](const void *bytes, int length) {
                     ++fragment;
-                    if (sequence == 1 || (sequence == 3 && fragment == 2)) return true;
+                    if (sequence == 1 || (sequence == 3 && (wholeKeyframeLost || fragment == 2))) return true;
                     const auto *first = static_cast<const unsigned char *>(bytes);
                     std::vector<unsigned char> packet(first, first + length);
                     complete = assembly.receive(packet.data(), length) || complete;
@@ -63,7 +64,8 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
                 check(complete == (sequence != 1 && sequence != 3), "Unexpected completion during controlled media loss");
                 if (!complete) continue;
                 if (assembly.lost) recovering = true;
-                if (sequence == 4 && !stationary) check(assembly.lostKeyframe, "Missing fragment did not identify lost keyframe");
+                if (sequence == 4 && !stationary)
+                    check(assembly.lostKeyframe != wholeKeyframeLost, "Incorrect keyframe loss classification");
                 if (recovering && keyframe) {
                     resumed[policy] = static_cast<unsigned>(now);
                     retry.reset();
@@ -80,10 +82,12 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
             }
         }
         check(requests == std::array<unsigned, 3>{2, 2, 2}, "Recovery sent an unexpected number of requests");
-        check(resumed == (stationary ? std::array<unsigned, 3>{272, 272, 255} : std::array<unsigned, 3>{85, 153, 85}),
+        check(resumed == (stationary ? std::array<unsigned, 3>{272, 272, 255} :
+            std::array<unsigned, 3>{85, 153, wholeKeyframeLost ? 153u : 85u}),
             "Keyframe recovery exceeded the expected fixture interval");
         std::printf("RTP recovery %s: last-good-to-recovered ms unthrottled=%u throttled=%u current=%u\n",
-            stationary ? "stationary source" : "missing keyframe fragment", resumed[0], resumed[1], resumed[2]);
+            stationary ? "stationary source" : wholeKeyframeLost ? "all keyframe packets lost" : "missing keyframe fragment",
+            resumed[0], resumed[1], resumed[2]);
     }
 }
 
