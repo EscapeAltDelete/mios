@@ -14,6 +14,7 @@
 - (void)reset;
 - (BOOL)waitForFrame;
 - (CMTime)pts;
+- (unsigned)frameCount;
 @end
 
 @implementation CaptureRequestProbe
@@ -50,6 +51,17 @@
     [lock unlock];
     return value;
 }
+- (unsigned)frameCount {
+    [lock lock];
+    unsigned value = frames;
+    [lock unlock];
+    return value;
+}
+@end
+
+@interface FigScreenCaptureController (CaptureRequestProbe)
+- (void)suspendCapture;
+- (void)resumeCapture;
 @end
 
 static void selectors(Class type) {
@@ -77,24 +89,37 @@ int main(void) {
         configuration.clientName = @"mios";
         FigScreenCaptureController *controller = [controllerClass screenCaptureControllerWithCaptureConfiguration:configuration];
         if (!controller) return 1;
-        CMTime previous = kCMTimeInvalid;
+        Method suspend = class_getInstanceMethod(controllerClass, @selector(suspendCapture));
+        Method resume = class_getInstanceMethod(controllerClass, @selector(resumeCapture));
+        char suspendReturn[8] = {}, resumeReturn[8] = {};
+        if (!suspend || !resume || method_getNumberOfArguments(suspend) != 2 || method_getNumberOfArguments(resume) != 2) return 1;
+        method_getReturnType(suspend, suspendReturn, sizeof suspendReturn);
+        method_getReturnType(resume, resumeReturn, sizeof resumeReturn);
+        if (suspendReturn[0] != 'v' || resumeReturn[0] != 'v') return 1;
+        CaptureRequestProbe *probe = [CaptureRequestProbe new];
+        controller.delegate = probe;
+        [controller startCapture];
+        if (![probe waitForFrame]) { controller.delegate = nil; [controller stopCapture]; return 1; }
+        CMTime previous = [probe pts];
         for (unsigned attempt = 0; attempt < 4; ++attempt) {
-            if (attempt == 2) controller = [controllerClass screenCaptureControllerWithCaptureConfiguration:configuration];
-            if (!controller) return 1;
-            CaptureRequestProbe *probe = [CaptureRequestProbe new];
-            controller.delegate = probe;
+            [controller suspendCapture];
+            [NSThread sleepForTimeInterval:.06];
+            unsigned before = [probe frameCount];
+            [NSThread sleepForTimeInterval:.20];
+            unsigned idle = [probe frameCount] - before;
+            [probe reset];
             uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            [controller startCapture];
+            [controller resumeCapture];
             BOOL received = [probe waitForFrame];
             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-            controller.delegate = nil;
-            [controller stopCapture];
             CMTime pts = [probe pts];
             BOOL monotonic = CMTIME_IS_NUMERIC(pts) && (!CMTIME_IS_NUMERIC(previous) || CMTimeCompare(pts, previous) > 0);
-            printf("attempt=%u received=%d elapsed_ns=%llu increasing_pts=%d\n", attempt, received,
-                (unsigned long long)elapsed, monotonic);
+            printf("attempt=%u received=%d elapsed_ns=%llu increasing_pts=%d idle_callbacks=%u\n", attempt, received,
+                (unsigned long long)elapsed, monotonic, idle);
             if (received) previous = pts;
         }
+        controller.delegate = nil;
+        [controller stopCapture];
         return 0;
     }
 }
