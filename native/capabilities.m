@@ -39,6 +39,10 @@ NSDictionary *encoderTransferProperties(unsigned width, unsigned height) {
             (__bridge NSString *)kCVImageBufferCleanApertureVerticalOffsetKey:@(-((double)codedHeight - height) / 2)}};
 }
 
+#ifdef MIOS_CAPABILITY_TRIAL
+extern bool reuseCapabilitySessions;
+#endif
+
 int exportCapabilities(void) {
     const MIOSNativeDisplay *display = nativeDisplay();
     if (!display) return 1;
@@ -64,7 +68,11 @@ int exportCapabilities(void) {
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (requireHardware && usingHardware) for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
-    for (NSNumber *height in heights) for (NSNumber *fps in rates.array) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
+    for (NSNumber *height in heights) for (NSNumber *fps in rates.array) {
+#ifdef MIOS_CAPABILITY_TRIAL
+        VTCompressionSessionRef prepared = NULL;
+#endif
+    for (NSNumber *bitrate in bitrates) { @autoreleasepool {
         VTCompressionSessionRef session = NULL;
         bool lowLatency = codec.unsignedIntValue == kCMVideoCodecType_H264;
         NSMutableDictionary *specification = [@{(__bridge NSString *)*requireHardware:@YES} mutableCopy];
@@ -78,7 +86,13 @@ int exportCapabilities(void) {
         unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
         if (visibleWidth < 2) continue;
         int32_t outputHeight = (int32_t)MIOSCodedDimension(visibleHeight), outputWidth = (int32_t)MIOSCodedDimension(visibleWidth);
-        OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, outputWidth, outputHeight, codec.unsignedIntValue,
+        OSStatus status;
+#ifdef MIOS_CAPABILITY_TRIAL
+        session = prepared;
+        if (session) status = noErr;
+        else
+#endif
+        status = VTCompressionSessionCreate(kCFAllocatorDefault, outputWidth, outputHeight, codec.unsignedIntValue,
             (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, NULL, NULL, &session);
         NSMutableDictionary *entry = [@{@"codec":codec, @"create_status":@(status), @"requested_pixel_format":@(sourceFormat),
             @"width":@(visibleWidth), @"height":height, @"coded_width":@(outputWidth), @"coded_height":@(outputHeight), @"fps":fps, @"bitrate":bitrate, @"low_latency":@(lowLatency), @"available":@NO, @"hardware_required":@YES} mutableCopy];
@@ -91,6 +105,10 @@ int exportCapabilities(void) {
                 (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(codec.unsignedIntValue == kCMVideoCodecType_H264 ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)} mutableCopy];
             NSDictionary *transfer = encoderTransferProperties(visibleWidth, visibleHeight);
             if (transfer) properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = transfer;
+#ifdef MIOS_CAPABILITY_TRIAL
+            if (prepared) status = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)bitrate);
+            else
+#endif
             status = VTSessionSetProperties(session, (__bridge CFDictionaryRef)properties);
             entry[@"configure_status"] = @(status);
             if (!status) status = VTCompressionSessionPrepareToEncodeFrames(session);
@@ -105,9 +123,19 @@ int exportCapabilities(void) {
             CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
             entry[@"source_pool_present"] = @(pool != NULL);
         }
-        if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
+#ifdef MIOS_CAPABILITY_TRIAL
+        if (reuseCapabilitySessions && !status) prepared = session;
+        if (session && session != prepared)
+#else
+        if (session)
+#endif
+        { VTCompressionSessionInvalidate(session); CFRelease(session); }
         [encoders addObject:entry];
     } }
+#ifdef MIOS_CAPABILITY_TRIAL
+        if (prepared) { VTCompressionSessionInvalidate(prepared); CFRelease(prepared); }
+#endif
+    }
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"protocol_version":@(MIOS_CAPTURE_PROTOCOL), @"display":@{@"native_width":@(display->width), @"native_height":@(display->height), @"maximum_fps":@(display->maximumFPS)},
         @"hardware_requirement_exported":@(requireHardware != NULL),
