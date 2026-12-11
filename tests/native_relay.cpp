@@ -1,0 +1,73 @@
+#include "../native/relay.h"
+#include <cassert>
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
+#include <vector>
+
+int main() {
+    int pipeEnds[2];
+    assert(pipe(pipeEnds) == 0);
+    ServiceRecord record;
+    constexpr char payload[] = "READY\n";
+    assert(write(pipeEnds[1], payload, sizeof payload) == static_cast<ssize_t>(sizeof payload));
+    ssize_t count = read(pipeEnds[0], record.payload(), workerReadSize);
+    assert(count == static_cast<ssize_t>(sizeof payload));
+    record.finish(MIOS_DATA, static_cast<unsigned>(count));
+    MIOSRecord header;
+    std::memcpy(&header, record.bytes.data(), sizeof header);
+    assert(header.type == MIOS_DATA && header.size == sizeof payload);
+    assert(record.size == sizeof header + sizeof payload && !std::memcmp(record.payload(), payload, sizeof payload));
+
+    MIOSWireFrame frame{};
+    frame.magic = MIOS_FRAME_MAGIC;
+    frame.bytes = 3 * workerReadSize / 4;
+    std::vector<unsigned char> data(sizeof frame + frame.bytes);
+    std::memcpy(data.data(), &frame, sizeof frame);
+    for (size_t i = sizeof frame; i < data.size(); ++i) data[i] = static_cast<unsigned char>(i % 251);
+    MediaPipe media(sizeof frame, MIOS_MAX_ACCESS_UNIT);
+    auto append = [&](const void *bytes, size_t size) {
+        std::memcpy(media.appendBuffer(), bytes, size);
+        media.commit(size);
+    };
+    append(data.data(), 3);
+    assert(!media.frameSize());
+    struct sigaction action{};
+    action.sa_handler = [](int) {};
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGALRM, &action, nullptr) == 0);
+    alarm(1);
+    assert(read(pipeEnds[0], media.appendBuffer(), workerReadSize) == -1 && errno == EINTR);
+    assert(!media.frameSize());
+    append(data.data() + 3, 83);
+    assert(!media.frameSize());
+    append(data.data() + 86, data.size() - 86);
+    assert(media.frameSize() == data.size() && !std::memcmp(media.data(), data.data(), data.size()));
+    append(data.data(), 12000);
+    media.consume(data.size());
+    auto *uncompacted = media.data();
+    assert(!media.frameSize());
+
+    MIOSWireFrame boundary{};
+    boundary.magic = MIOS_BOUNDARY_MAGIC;
+    std::vector<unsigned char> combined(data.begin() + 12000, data.end());
+    const auto *boundaryBytes = reinterpret_cast<const unsigned char *>(&boundary);
+    combined.insert(combined.end(), boundaryBytes, boundaryBytes + sizeof boundary);
+    combined.insert(combined.end(), data.begin(), data.begin() + 64);
+    append(combined.data(), combined.size());
+    assert(media.data() != uncompacted);
+    assert(media.frameSize() == data.size() && !std::memcmp(media.data(), data.data(), data.size()));
+    media.consume(media.frameSize());
+    assert(media.frameSize() == sizeof boundary && !std::memcmp(media.data(), &boundary, sizeof boundary));
+    media.consume(media.frameSize());
+    assert(!media.frameSize());
+    append(data.data() + 64, data.size() - 64);
+    assert(media.frameSize() == data.size() && !std::memcmp(media.data(), data.data(), data.size()));
+    media.consume(media.frameSize());
+    assert(!media.frameSize());
+
+    frame.bytes = MIOS_MAX_ACCESS_UNIT + 1;
+    append(&frame, sizeof frame);
+    try { media.frameSize(); } catch (const std::runtime_error &) { return 0; }
+    return 1;
+}

@@ -3,13 +3,11 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/err.h>
-#include <stdint.h>
+#include "protocol.h"
 
 #define MIOS_SERVICE_PORT 49177
 #define MIOS_SERVICE_MAGIC 0x344f494du
 enum { MIOS_VIDEO = 1, MIOS_AUDIO = 2, MIOS_INPUT = 3, MIOS_PAIR = 4, MIOS_REVOKE = 5 };
-enum { MIOS_DATA = 1, MIOS_STATUS = 2, MIOS_EXIT = 3 };
-typedef struct { uint32_t type, size; } MIOSRecord;
 
 /* Certificate chains are deliberately replaced by explicit peer pins after the
    handshake. Unknown peers may only enter the mutually approved pairing flow. */

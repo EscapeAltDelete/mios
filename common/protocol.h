@@ -2,6 +2,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+enum { MIOS_DATA = 1, MIOS_STATUS = 2, MIOS_EXIT = 3 };
+typedef struct { uint32_t type, size; } MIOSRecord;
+
 #define MIOS_CAPTURE_PROTOCOL 5u
 #define MIOS_FRAME_MAGIC UINT32_C(0x3530494d)
 #define MIOS_BOUNDARY_MAGIC UINT32_C(0x354f494d)

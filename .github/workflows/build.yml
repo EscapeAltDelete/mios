@@ -105,6 +105,10 @@ jobs:
                   if result:
                       raise subprocess.CalledProcessError(result, [executable, case])
           PY
+      - name: Test native relay records, partial reads and assembly
+        run: |
+          xcrun --sdk macosx clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/native_relay.cpp -o "$HOME/Downloads/mios/build/mios-relay-test"
+          python3 -c 'import os, subprocess; subprocess.run([os.path.expanduser("~/Downloads/mios/build/mios-relay-test")], timeout=15, check=True)'
       - name: Test native audio queue wakeup and coalescing
         run: |
           xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation tests/native_audio.m native/io.m -o "$HOME/Downloads/mios/build/mios-audio-queue-test"

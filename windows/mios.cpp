@@ -596,7 +596,12 @@ void App::stream(Preferences prefs) {
                     }
                 };
                 auto finishReady = [&]() { while (gpuPending) { finish(); consume(); } };
-                stream.setActivity(redraw.get(), [&] { finish(); video.redraw(); consume(); });
+                stream.setActivity(redraw.get(), [&] {
+                    finish();
+                    uint64_t before = decoded;
+                    consume();
+                    if (!gpuPending && decoded == before) video.redraw();
+                });
                 stream.setCompletion(video.completionEvent(), [&] { finish(); consume(); });
                 MIOSWireFrame frame;
                 while (stream.read(&frame, sizeof frame, true)) {

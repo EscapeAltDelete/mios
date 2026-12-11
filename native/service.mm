@@ -2,6 +2,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include "../common/tls.h"
 #include "../common/rtp.h"
+#include "relay.h"
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -90,12 +91,6 @@ static void tlsRead(SSL *tls, void *data, size_t size) {
         if (count > 0) { bytes += count; size -= count; }
         else waitTLS(tls, SSL_get_error(tls, count), deadline);
     }
-}
-
-static void record(std::vector<unsigned char> &output, unsigned type, const void *bytes, unsigned size) {
-    MIOSRecord header{type, size};
-    output.resize(sizeof header + size); std::memcpy(output.data(), &header, sizeof header);
-    if (size) std::memcpy(output.data() + sizeof header, bytes, size);
 }
 
 // Foreground UIKit pairing: the service creates this short-lived local socket
@@ -307,11 +302,10 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     require(error == 0, "Start isolated native worker");
     close(pipes[0][0]); close(pipes[1][1]); close(pipes[2][1]);
     int input = pipes[0][1], output = pipes[1][0], errors = pipes[2][0];
-    std::vector<unsigned char> outgoing, incoming, workerControl, requests;
-    std::unique_ptr<unsigned char[]> media;
-    size_t mediaBegin = 0, mediaEnd = 0, mediaCapacity = 0;
+    std::vector<unsigned char> incoming, workerControl, requests;
+    ServiceRecord outgoing;
     const size_t mediaHeader = channel == MIOS_VIDEO ? sizeof(MIOSWireFrame) : sizeof(MIOSWireAudioBlock);
-    const size_t maxMediaPayload = channel == MIOS_VIDEO ? MIOS_MAX_ACCESS_UNIT : 4096;
+    MediaPipe media(mediaHeader, channel == MIOS_VIDEO ? MIOS_MAX_ACCESS_UNIT : 4096);
     size_t sent = 0, written = 0;
     bool outputOpen = true, errorsOpen = true, networkOpen = true;
     bool finishInput = false, relayDiagnostics = false, statusLineOpen = false;
@@ -325,11 +319,11 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
         auto *p = reinterpret_cast<unsigned char *>(&value); incoming.insert(incoming.end(), p, p + sizeof value);
     };
     try {
-        while (!terminateService && (outputOpen || errorsOpen || sent < outgoing.size())) {
-            pollfd fds[] = {{network, static_cast<short>((incoming.size() == written ? POLLIN : 0) | (sent < outgoing.size() ? POLLOUT : 0)), 0},
+        while (!terminateService && (outputOpen || errorsOpen || sent < outgoing.size)) {
+            pollfd fds[] = {{network, static_cast<short>((incoming.size() == written ? POLLIN : 0) | (sent < outgoing.size ? POLLOUT : 0)), 0},
                 {input, static_cast<short>(written < incoming.size() ? POLLOUT : 0), 0},
-                {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0},
-                {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size() ? POLLIN : 0), 0}, {signalRead, POLLIN, 0}};
+                {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0},
+                {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0}, {signalRead, POLLIN, 0}};
             int ready = SSL_pending(tls) && incoming.size() == written ? 1 : poll(fds, 5, -1);
             if (ready < 0 && errno == EINTR) { if (terminateService) { networkOpen = false; break; } continue; }
             require(ready >= 0, "Wait for native service I/O");
@@ -366,8 +360,8 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                     }
                 } else if (SSL_get_error(tls, count) != SSL_ERROR_WANT_READ && SSL_get_error(tls, count) != SSL_ERROR_WANT_WRITE) { networkOpen = false; break; }
             }
-            if (sent < outgoing.size()) {
-                int count = SSL_write(tls, outgoing.data() + sent, static_cast<int>(outgoing.size() - sent));
+            if (sent < outgoing.size) {
+                int count = SSL_write(tls, outgoing.bytes.data() + sent, static_cast<int>(outgoing.size - sent));
                 if (count > 0) sent += static_cast<size_t>(count);
                 else require(SSL_get_error(tls, count) == SSL_ERROR_WANT_READ || SSL_get_error(tls, count) == SSL_ERROR_WANT_WRITE, "Write native service record");
             }
@@ -377,52 +371,35 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 else require(errno == EINTR || errno == EAGAIN, "Write native worker command");
             }
             if (finishInput && incoming.empty() && input >= 0) { close(input); input = -1; }
-            for (unsigned index = 2; index < 4 && sent == outgoing.size(); ++index) {
+            for (unsigned index = 2; index < 4 && sent == outgoing.size; ++index) {
                 bool &open = index == 2 ? outputOpen : errorsOpen;
                 if (!open || !(fds[index].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-                unsigned char scratch[16384];
-                unsigned char *bytes = scratch;
-                bool assemble = index == 2 && dtls;
-                if (assemble) {
-                    if (mediaCapacity - mediaEnd < sizeof scratch) {
-                        size_t pending = mediaEnd - mediaBegin;
-                        if (mediaCapacity - pending >= sizeof scratch) {
-                            std::memmove(media.get(), media.get() + mediaBegin, pending);
-                        } else {
-                            mediaCapacity = std::min(mediaHeader + maxMediaPayload + sizeof scratch,
-                                std::max(sizeof scratch, mediaCapacity * 2));
-                            std::unique_ptr<unsigned char[]> expanded(new unsigned char[mediaCapacity]);
-                            if (pending) std::memcpy(expanded.get(), media.get() + mediaBegin, pending);
-                            media = std::move(expanded);
-                        }
-                        mediaBegin = 0; mediaEnd = pending;
-                    }
-                    bytes = media.get() + mediaEnd;
-                }
-                ssize_t count = read(fds[index].fd, bytes, sizeof scratch);
+                const bool assemble = index == 2 && dtls;
+                auto *bytes = assemble ? media.appendBuffer() : outgoing.payload();
+                ssize_t count = read(fds[index].fd, bytes, workerReadSize);
                 if (!count) { open = false; continue; }
                 if (count < 0) { require(errno == EINTR || errno == EAGAIN, "Read native worker output"); continue; }
-                outgoing.clear(); sent = 0;
+                outgoing.size = sent = 0;
                 if (!assemble) {
                     if (index == 3) statusLineOpen = bytes[count - 1] != '\n';
-                    record(outgoing, index == 3 ? MIOS_STATUS : MIOS_DATA, bytes, static_cast<unsigned>(count));
+                    outgoing.finish(index == 3 ? MIOS_STATUS : MIOS_DATA, static_cast<unsigned>(count));
                     continue;
                 }
                 unsigned at = 0;
                 if (startup) {
                     while (at < static_cast<unsigned>(count) && startup) if (bytes[at++] == '\n') --startup;
-                    record(outgoing, MIOS_DATA, bytes, at);
+                    outgoing.copy(MIOS_DATA, bytes, at);
                 } else if (formatRemaining) {
                     at = std::min(formatRemaining, static_cast<unsigned>(count)); formatRemaining -= at;
-                    record(outgoing, MIOS_DATA, bytes, at);
+                    outgoing.copy(MIOS_DATA, bytes, at);
                 }
-                mediaEnd += static_cast<size_t>(count);
-                mediaBegin += at;
-                while (!startup && !formatRemaining && mediaEnd - mediaBegin >= mediaHeader) {
-                    const auto *frameData = media.get() + mediaBegin;
-                    uint32_t size, magic; std::memcpy(&magic, frameData, 4); std::memcpy(&size, frameData + 4, 4);
-                    require(size <= maxMediaPayload, "Oversized native media frame");
-                    if (mediaEnd - mediaBegin < mediaHeader + size) break;
+                media.commit(static_cast<size_t>(count));
+                media.consume(at);
+                while (!startup && !formatRemaining) {
+                    size_t frameSize = media.frameSize();
+                    if (!frameSize) break;
+                    const auto *frameData = media.data();
+                    uint32_t magic; std::memcpy(&magic, frameData, sizeof magic);
                     if (magic != MIOS_BOUNDARY_MAGIC) {
                         uint32_t timestamp; uint64_t seq; std::memcpy(&seq, frameData + 8, 8);
                         unsigned codec = 0;
@@ -433,7 +410,8 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
                         uint64_t sendBegin = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                        bool delivered = sender->send(frameData, static_cast<unsigned>(mediaHeader), frameData + mediaHeader, size, codec, timestamp,
+                        bool delivered = sender->send(frameData, static_cast<unsigned>(mediaHeader), frameData + mediaHeader,
+                            static_cast<unsigned>(frameSize - mediaHeader), codec, timestamp,
                             [&](const void *p, int n) { return send(udp, p, static_cast<size_t>(n), 0) == n; });
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -447,13 +425,12 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                                     static_cast<unsigned long long>(seq), static_cast<unsigned long long>(sendBegin),
                                     static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered));
                                 require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format media relay timing failed");
-                                record(outgoing, MIOS_STATUS, timing, static_cast<unsigned>(length));
+                                outgoing.copy(MIOS_STATUS, timing, static_cast<unsigned>(length));
                             }
                         }
                     }
-                    mediaBegin += mediaHeader + size;
+                    media.consume(frameSize);
                 }
-                if (mediaBegin == mediaEnd) mediaBegin = mediaEnd = 0;
             }
         }
     } catch (...) { networkOpen = false; }
