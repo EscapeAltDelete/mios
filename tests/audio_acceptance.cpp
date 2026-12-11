@@ -11,8 +11,10 @@
 #include <ksmedia.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 
 using Microsoft::WRL::ComPtr;
 
@@ -72,6 +74,72 @@ static void verifyVolume(IMMDevice *device, AudioOutput &output, const GUID &ses
     output.setVolume(1, false);
 }
 
+static constexpr unsigned captureRate = 44100;
+static constexpr float loopbackGain = .02f;
+static constexpr std::array<unsigned, 2> frequencies{440, 660};
+
+static std::array<double, 4> validateTones(const std::vector<float> &recording, size_t expectedFrames) {
+    size_t first = 0, end = recording.size() / 2;
+    auto active = [&](size_t i) { return std::abs(recording[2 * i]) > .02f || std::abs(recording[2 * i + 1]) > .02f; };
+    while (first < end && !active(first)) ++first;
+    while (first < end && !active(end - 1)) --end;
+    size_t frames = end - first, tolerance = captureRate * 8 / 1000;
+    constexpr size_t window = captureRate / 20;
+    constexpr double windowSize = static_cast<double>(window);
+    if (frames < window || frames + tolerance < expectedFrames || frames > expectedFrames + tolerance)
+        throw std::runtime_error("Loopback tone duration differs from the fixture");
+    std::array<double, 4> amplitudes{};
+    size_t windows = 0;
+    for (size_t block = first;; block += window) {
+        block = (std::min)(block, end - window);
+        for (unsigned channel = 0; channel < 2; ++channel) {
+            std::array<double, 2> sine{}, cosine{};
+            double energy = 0;
+            for (size_t i = 0; i < window; ++i) {
+                double value = recording[(block + i) * 2 + channel];
+                energy += value * value;
+                for (unsigned tone = 0; tone < 2; ++tone) {
+                    double phase = 2 * std::numbers::pi * frequencies[tone] * static_cast<double>(i) / captureRate;
+                    sine[tone] += value * std::sin(phase); cosine[tone] += value * std::cos(phase);
+                }
+            }
+            double wanted = 2 * std::hypot(sine[channel], cosine[channel]) / windowSize;
+            double leakage = 2 * std::hypot(sine[1 - channel], cosine[1 - channel]) / windowSize;
+            double residual = energy / windowSize - (wanted * wanted + leakage * leakage) / 2;
+            if (!std::isfinite(residual) || std::abs(wanted - .25) > .035 || leakage > .018 || residual > .03 * .03)
+                throw std::runtime_error("Loopback tone level, channel separation or continuity differs from the fixture");
+            amplitudes[channel * 2 + channel] += wanted;
+            amplitudes[channel * 2 + 1 - channel] += leakage;
+        }
+        ++windows;
+        if (block + window == end) break;
+    }
+    for (auto &amplitude : amplitudes) amplitude /= static_cast<double>(windows);
+    return amplitudes;
+}
+
+static void checkFidelityContract() {
+    constexpr size_t frames = captureRate / 2, pad = captureRate / 100;
+    std::vector<float> good(2 * (frames + 2 * pad));
+    for (size_t i = 0; i < frames; ++i)
+        for (unsigned channel = 0; channel < 2; ++channel)
+            good[(pad + i) * 2 + channel] = .25f * static_cast<float>(
+                std::sin(2 * std::numbers::pi * frequencies[channel] * static_cast<double>(i) / captureRate));
+    validateTones(good, frames);
+    for (unsigned defect = 0; defect < 4; ++defect) {
+        auto bad = good;
+        for (size_t i = pad; i < pad + frames; ++i) {
+            if (defect == 0) std::swap(bad[2 * i], bad[2 * i + 1]);
+            if (defect == 1) bad[2 * i] *= .6f;
+            if (defect == 2 && i >= pad + frames / 2 && i < pad + frames / 2 + captureRate / 200)
+                bad[2 * i] = bad[2 * i + 1] = 0;
+            if (defect == 3 && i >= pad + frames - captureRate / 50) bad[2 * i] = bad[2 * i + 1] = 0;
+        }
+        try { validateTones(bad, frames); } catch (const std::runtime_error &) { continue; }
+        throw std::runtime_error("Loopback fidelity validator accepted damaged audio");
+    }
+}
+
 int wmain(int argc, wchar_t **argv) {
     bool apartment = false;
     try {
@@ -90,10 +158,13 @@ int wmain(int argc, wchar_t **argv) {
                 }
                 if (MIOSAudioFormatIsValid(invalid)) throw std::runtime_error("Invalid audio format accepted");
             }
-            puts("Audio format contracts passed"); return 0;
+            checkFidelityContract();
+            puts("Audio format and full-recording fidelity contracts passed"); return 0;
         }
-        bool loopback = argc == 4 && std::wstring(argv[3]) == L"--loopback";
-        if (argc != 3 && !loopback) throw std::runtime_error("Usage: mios-audio-test stream-file report-json [--loopback]");
+        std::wstring mode = argc == 4 ? argv[3] : L"";
+        bool paced = mode == L"--paced-loopback" || mode == L"--late-loopback";
+        bool loopback = mode == L"--loopback" || paced;
+        if (argc != 3 && !loopback) throw std::runtime_error("Usage: mios-audio-test stream-file report-json [--loopback | --paced-loopback | --late-loopback]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
@@ -108,8 +179,7 @@ int wmain(int argc, wchar_t **argv) {
             check(CoCreateGuid(&session), "Create audio session");
             AudioOutput output(format, L"", session); output.setVolume(1, false);
             ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
-            Handle captured;
-            constexpr unsigned captureRate = 44100;
+            Handle captured, delivery;
             unsigned captureDiscontinuities = 0;
             UINT32 sharedDefault = 0, sharedFundamental = 0, sharedMin = 0, sharedMax = 0;
             HRESULT sharedPeriodStatus = E_NOINTERFACE;
@@ -121,6 +191,7 @@ int wmain(int argc, wchar_t **argv) {
                 check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open loopback endpoint");
                 check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device), "Read loopback render endpoint");
                 verifyVolume(device.Get(), output, session, format);
+                output.setVolume(loopbackGain, false);
                 ComPtr<IAudioClient3> engine;
                 sharedPeriodStatus = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(engine.GetAddressOf()));
                 if (SUCCEEDED(sharedPeriodStatus)) {
@@ -143,6 +214,10 @@ int wmain(int argc, wchar_t **argv) {
                 recording.reserve(static_cast<size_t>(captureRate) * 4);
                 check(capture->Start(), "Start loopback capture");
             }
+            if (paced) {
+                delivery.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+                if (!delivery.get()) throw std::runtime_error("Create fixture delivery timer failed");
+            }
             auto record = [&] {
                 if (!loopback) return;
                 UINT32 count = 0; check(samples->GetNextPacketSize(&count), "Read loopback packet size");
@@ -154,7 +229,7 @@ int wmain(int argc, wchar_t **argv) {
                         size_t offset = recording.size(); recording.resize(offset + static_cast<size_t>(count) * 2);
                         if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
                             const auto *pcm = reinterpret_cast<const int16_t *>(data);
-                            for (size_t i = 0; i < static_cast<size_t>(count) * 2; ++i) recording[offset + i] = pcm[i] / 32768.0f;
+                            for (size_t i = 0; i < static_cast<size_t>(count) * 2; ++i) recording[offset + i] = pcm[i] / (32768.0f * loopbackGain);
                         }
                     }
                     if (capturePackets++ && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) ++captureDiscontinuities;
@@ -163,21 +238,40 @@ int wmain(int argc, wchar_t **argv) {
                     check(samples->GetNextPacketSize(&count), "Read next loopback packet size");
                 }
             };
-            auto wait = [&] {
-                HANDLE events[] = {output.event(), captured.get()};
-                DWORD signaled = WaitForMultipleObjects(loopback ? 2 : 1, events, FALSE, 2000);
-                if (signaled == WAIT_OBJECT_0) output.pump(false);
+            auto wait = [&](bool waitingForDelivery = false) {
+                HANDLE events[] = {output.event(), captured.get(), delivery.get()};
+                DWORD signaled = WaitForMultipleObjects(waitingForDelivery ? 3 : loopback ? 2 : 1, events, FALSE, 2000);
+                if (signaled == WAIT_OBJECT_0) output.pump(waitingForDelivery);
                 else if (loopback && signaled == WAIT_OBJECT_0 + 1) record();
+                else if (waitingForDelivery && signaled == WAIT_OBJECT_0 + 2) return true;
                 else throw std::runtime_error("Audio endpoint stopped signaling");
+                return false;
             };
-            uint64_t blocks = 0;
+            using Clock = std::chrono::steady_clock;
+            auto start = Clock::now();
+            uint64_t blocks = 0, fixtureFrames = 0;
             while (source.peek() != EOF) {
                 MIOSWireAudioBlock block{}; read(&block, sizeof block);
                 if (block.bytes > format.frames_per_block * 8 || !block.bytes || block.bytes % 8) throw std::runtime_error("Invalid audio payload length");
+                if (paced && block.bytes != format.frames_per_block * 8) throw std::runtime_error("Paced fixture requires full audio blocks");
+                if (paced && blocks >= 3) {
+                    uint64_t scheduledFrames = fixtureFrames - 2 * format.frames_per_block;
+                    // A small initial burst leaves room for routine arrival jitter without changing playback.
+                    auto jitter = std::chrono::milliseconds(blocks % 13 == 0 ? 6 : static_cast<int>(blocks % 3));
+                    if (mode == L"--late-loopback" && blocks == 40) jitter += std::chrono::milliseconds(65);
+                    auto due = start + std::chrono::nanoseconds(static_cast<int64_t>(scheduledFrames * 1000000000 / format.sample_rate)) + jitter;
+                    auto until = std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
+                    if (until > 0) {
+                        LARGE_INTEGER delay; delay.QuadPart = -((until + 99) / 100);
+                        if (!SetWaitableTimer(delivery.get(), &delay, 0, nullptr, nullptr, FALSE))
+                            throw std::runtime_error("Schedule fixture delivery failed");
+                        while (!wait(true)) {}
+                    }
+                }
                 while (!output.available()) {
                     wait();
                 }
-                read(output.buffer(), block.bytes); output.submit(block); ++blocks; record();
+                read(output.buffer(), block.bytes); output.submit(block); ++blocks; fixtureFrames += block.bytes / 8; record();
             }
             while (!output.drained()) wait();
             if (loopback) {
@@ -191,22 +285,9 @@ int wmain(int argc, wchar_t **argv) {
             output.stop();
             std::array<double, 4> tones{};
             if (loopback) {
-                size_t frames = recording.size() / 2, window = captureRate / 20, best = 0;
-                if (frames < window || captureDiscontinuities) throw std::runtime_error("Loopback capture is incomplete or discontinuous");
-                double energy = 0, maximum = -1;
-                for (size_t i = 0; i < frames; ++i) {
-                    energy += recording[i * 2] * recording[i * 2] + recording[i * 2 + 1] * recording[i * 2 + 1];
-                    if (i >= window) energy -= recording[(i - window) * 2] * recording[(i - window) * 2] + recording[(i - window) * 2 + 1] * recording[(i - window) * 2 + 1];
-                    if (i + 1 >= window && energy > maximum) { maximum = energy; best = i + 1 - window; }
-                }
-                for (unsigned channel = 0; channel < 2; ++channel) for (unsigned tone = 0; tone < 2; ++tone) {
-                    double sine = 0, cosine = 0, step = 2 * 3.14159265358979323846 * (tone ? 660 : 440) / captureRate;
-                    for (size_t i = 0; i < window; ++i) {
-                        double value = recording[(best + i) * 2 + channel];
-                        sine += value * std::sin(step * static_cast<double>(i)); cosine += value * std::cos(step * static_cast<double>(i));
-                    }
-                    tones[channel * 2 + tone] = 2 * std::hypot(sine, cosine) / static_cast<double>(window);
-                }
+                if (captureDiscontinuities || output.discontinuities || output.submittedFrames != fixtureFrames)
+                    throw std::runtime_error("Loopback capture or playback sequence is discontinuous");
+                tones = validateTones(recording, static_cast<size_t>((fixtureFrames * captureRate + format.sample_rate / 2) / format.sample_rate));
             }
             std::ofstream report(argv[2]);
             report << "{\"blocks\":" << blocks << ",\"submitted_frames\":" << output.submittedFrames
@@ -215,6 +296,7 @@ int wmain(int argc, wchar_t **argv) {
                 << ",\"reported_stream_latency_100ns\":" << output.streamLatency;
             if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << captureRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
+                << ",\"playback_gain\":" << loopbackGain << ",\"paced_delivery\":" << (paced ? "true" : "false")
                 << ",\"shared_period_query_hresult\":" << sharedPeriodStatus << ",\"shared_default_frames\":" << sharedDefault
                 << ",\"shared_fundamental_frames\":" << sharedFundamental << ",\"shared_min_frames\":" << sharedMin
                 << ",\"shared_max_frames\":" << sharedMax

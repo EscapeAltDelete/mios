@@ -379,7 +379,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 ssize_t count = read(fds[index].fd, bytes, workerReadSize);
                 if (!count) { open = false; continue; }
                 if (count < 0) { require(errno == EINTR || errno == EAGAIN, "Read native worker output"); continue; }
-                outgoing.size = sent = 0;
+                outgoing.reset(); sent = 0;
                 if (!assemble) {
                     if (index == 3) statusLineOpen = bytes[count - 1] != '\n';
                     outgoing.finish(index == 3 ? MIOS_STATUS : MIOS_DATA, static_cast<unsigned>(count));
@@ -419,13 +419,13 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             if (!delivered) command(MIOS_CONSUMER_KEYFRAME);
                             // Relay lines must not split an in-progress worker status line.
                             if (relayDiagnostics && !statusLineOpen) {
-                                char timing[192];
+                                char timing[relayTimingLineSize];
                                 int length = std::snprintf(timing, sizeof timing,
                                     "MIOS_RELAY {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"delivered\":%u}\n",
                                     static_cast<unsigned long long>(seq), static_cast<unsigned long long>(sendBegin),
                                     static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered));
                                 require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format media relay timing failed");
-                                outgoing.copy(MIOS_STATUS, timing, static_cast<unsigned>(length));
+                                outgoing.appendStatus(timing, static_cast<unsigned>(length));
                             }
                         }
                     }

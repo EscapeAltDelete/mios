@@ -254,9 +254,17 @@ bool Transport::next() {
                             TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
                                 TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.keyframe, "keyframe"),
                                 TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
-                        if (needKeyframe && !frame.keyframe) { uint64_t request = MIOS_CONSUMER_KEYFRAME; write(&request, sizeof request); continue; }
+                        if (needKeyframe && !frame.keyframe) {
+                            uint64_t now = GetTickCount64();
+                            if (now >= nextKeyframeRequest) {
+                                uint64_t request = MIOS_CONSUMER_KEYFRAME;
+                                write(&request, sizeof request);
+                                nextKeyframeRequest = now + 100;
+                            }
+                            continue;
+                        }
                         bool boundary = needKeyframe && delivered != 0;
-                        needKeyframe = false; receiver->lost = false;
+                        needKeyframe = false; nextKeyframeRequest = 0; receiver->lost = false;
                         frame.sequence = delivered++;
                         pending.resize(boundary ? sizeof frame * 2 : sizeof frame);
                         if (boundary) {

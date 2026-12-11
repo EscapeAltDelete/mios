@@ -18,6 +18,25 @@ int main() {
     std::memcpy(&header, record.bytes.data(), sizeof header);
     assert(header.type == MIOS_DATA && header.size == sizeof payload);
     assert(record.size == sizeof header + sizeof payload && !std::memcmp(record.payload(), payload, sizeof payload));
+    std::array<unsigned char, relayTimingLineSize> line;
+    for (size_t i = 0; i < ServiceRecord::maxTimingLines; ++i) {
+        line.fill(static_cast<unsigned char>(i));
+        record.appendStatus(line.data(), line.size());
+    }
+    const size_t firstStatus = sizeof header + sizeof payload;
+    assert(!std::memcmp(record.payload(), payload, sizeof payload));
+    size_t lineIndex = 0;
+    for (size_t at = firstStatus; at < record.size;) {
+        std::memcpy(&header, record.bytes.data() + at, sizeof header);
+        assert(header.type == MIOS_STATUS && header.size <= workerReadSize && header.size % line.size() == 0);
+        at += sizeof header;
+        for (size_t j = 0; j < header.size; j += line.size(), ++lineIndex) {
+            line.fill(static_cast<unsigned char>(lineIndex));
+            assert(!std::memcmp(record.bytes.data() + at + j, line.data(), line.size()));
+        }
+        at += header.size;
+    }
+    assert(lineIndex == ServiceRecord::maxTimingLines);
 
     MIOSWireFrame frame{};
     frame.magic = MIOS_FRAME_MAGIC;

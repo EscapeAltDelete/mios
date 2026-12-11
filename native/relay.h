@@ -8,20 +8,39 @@
 #include <utility>
 
 constexpr size_t workerReadSize = 16384;
+constexpr size_t relayTimingLineSize = 192;
 
 struct ServiceRecord {
-    std::array<unsigned char, sizeof(MIOSRecord) + workerReadSize> bytes;
+    // At most one frame began before this read, then each completion consumes a video header.
+    static constexpr size_t maxTimingLines = 1 + workerReadSize / sizeof(MIOSWireFrame);
+    std::array<unsigned char, sizeof(MIOSRecord) + workerReadSize +
+        maxTimingLines * (sizeof(MIOSRecord) + relayTimingLineSize)> bytes;
     size_t size = 0;
+    size_t statusOffset = 0;
 
+    void reset() { size = statusOffset = 0; }
     unsigned char *payload() { return bytes.data() + sizeof(MIOSRecord); }
     void finish(unsigned type, unsigned count) {
         MIOSRecord header{type, count};
         std::memcpy(bytes.data(), &header, sizeof header);
         size = sizeof header + count;
+        statusOffset = type == MIOS_STATUS ? 0 : size;
     }
     void copy(unsigned type, const void *source, unsigned count) {
         if (count) std::memcpy(payload(), source, count);
         finish(type, count);
+    }
+    void appendStatus(const void *source, unsigned count) {
+        if (statusOffset == size || size - statusOffset - sizeof(MIOSRecord) + count > workerReadSize) {
+            if (bytes.size() - size < sizeof(MIOSRecord)) throw std::runtime_error("Relay status buffer exhausted");
+            statusOffset = size;
+            size += sizeof(MIOSRecord);
+        }
+        if (count > workerReadSize || bytes.size() - size < count) throw std::runtime_error("Relay status buffer exhausted");
+        std::memcpy(bytes.data() + size, source, count);
+        size += count;
+        MIOSRecord header{MIOS_STATUS, static_cast<uint32_t>(size - statusOffset - sizeof(MIOSRecord))};
+        std::memcpy(bytes.data() + statusOffset, &header, sizeof header);
     }
 };
 
