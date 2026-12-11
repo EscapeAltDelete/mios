@@ -89,27 +89,36 @@ void AudioOutput::submit(const MIOSWireAudioBlock &wire) {
 void AudioOutput::pump(bool expectMore) {
     UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read audio playback padding");
     if (!padding && started && expectMore) { if (!starved) ++emptyBufferObservations; starved = true; }
-    unsigned free = bufferFrames - padding;
-    while (free && tail != head) {
+    if (padding == bufferFrames || tail == head) return;
+    unsigned frames = (std::min)(bufferFrames - padding, pendingFrames());
+    BYTE *destination = nullptr;
+    audioCheck(render->GetBuffer(frames, &destination), "Acquire audio playback buffer");
+    for (unsigned remaining = frames; remaining;) {
         Block &block = blocks[tail % blocks.size()];
-        unsigned count = std::min(free, block.wire.bytes / 8 - block.offset);
-        BYTE *destination = nullptr; audioCheck(render->GetBuffer(count, &destination), "Acquire audio playback buffer");
+        unsigned count = (std::min)(remaining, block.wire.bytes / 8 - block.offset);
         std::memcpy(destination, block.samples.data() + block.offset * 2, count * 8);
-        audioCheck(render->ReleaseBuffer(count, 0), "Submit audio playback samples");
-        submittedFrames += count; block.offset += count; free -= count; starved = false;
+        destination += count * 8;
+        block.offset += count; remaining -= count;
         if (block.offset == block.wire.bytes / 8) ++tail;
-        if (!started) { audioCheck(client->Start(), "Start audio playback"); started = true; }
     }
+    audioCheck(render->ReleaseBuffer(frames, 0), "Submit audio playback samples");
+    submittedFrames += frames; starved = false;
+    if (!started) { audioCheck(client->Start(), "Start audio playback"); started = true; }
+}
+
+unsigned AudioOutput::pendingFrames() const {
+    unsigned frames = 0;
+    for (unsigned i = tail; i != head; ++i) {
+        const auto &block = blocks[i % blocks.size()];
+        frames += block.wire.bytes / 8 - block.offset;
+    }
+    return frames;
 }
 
 unsigned AudioOutput::queuedFrames() const {
     UINT32 padding = 0;
     audioCheck(client->GetCurrentPadding(&padding), "Read audio playback padding");
-    for (unsigned i = tail; i != head; ++i) {
-        const auto &block = blocks[i % blocks.size()];
-        padding += block.wire.bytes / 8 - block.offset;
-    }
-    return padding;
+    return padding + pendingFrames();
 }
 
 bool AudioOutput::drained() {

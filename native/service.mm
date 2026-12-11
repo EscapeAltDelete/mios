@@ -395,21 +395,23 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 }
                 media.insert(media.end(), bytes + at, bytes + count);
                 size_t header = channel == MIOS_VIDEO ? sizeof(MIOSWireFrame) : sizeof(MIOSWireAudioBlock);
-                while (!startup && !formatRemaining && media.size() >= header) {
-                    uint32_t size, magic; std::memcpy(&magic, media.data(), 4); std::memcpy(&size, media.data() + 4, 4);
+                size_t consumed = 0;
+                while (!startup && !formatRemaining && media.size() - consumed >= header) {
+                    const auto *frameData = media.data() + consumed;
+                    uint32_t size, magic; std::memcpy(&magic, frameData, 4); std::memcpy(&size, frameData + 4, 4);
                     require(size <= (channel == MIOS_VIDEO ? MIOS_MAX_ACCESS_UNIT : 4096), "Oversized native media frame");
-                    if (media.size() < header + size) break;
+                    if (media.size() - consumed < header + size) break;
                     if (magic != MIOS_BOUNDARY_MAGIC) {
-                        uint32_t timestamp; uint64_t seq; std::memcpy(&seq, media.data() + 8, 8);
+                        uint32_t timestamp; uint64_t seq; std::memcpy(&seq, frameData + 8, 8);
                         unsigned codec = 0;
                         if (channel == MIOS_VIDEO) {
-                            MIOSWireFrame frame; std::memcpy(&frame, media.data(), sizeof frame); codec = frame.codec;
+                            MIOSWireFrame frame; std::memcpy(&frame, frameData, sizeof frame); codec = frame.codec;
                             timestamp = static_cast<uint32_t>(frame.presentation_ns / 100000 * 9);
                         } else {
-                            MIOSWireAudioBlock block; std::memcpy(&block, media.data(), sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
+                            MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
                         uint64_t sendBegin = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                        bool delivered = sender->send(media.data(), static_cast<unsigned>(header), media.data() + header, size, codec, timestamp,
+                        bool delivered = sender->send(frameData, static_cast<unsigned>(header), frameData + header, size, codec, timestamp,
                             [&](const void *p, int n) { return send(udp, p, static_cast<size_t>(n), 0) == n; });
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -427,8 +429,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             }
                         }
                     }
-                    media.erase(media.begin(), media.begin() + header + size);
+                    consumed += header + size;
                 }
+                if (consumed) media.erase(media.begin(), media.begin() + consumed);
             }
         }
     } catch (...) { networkOpen = false; }

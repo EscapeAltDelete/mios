@@ -139,7 +139,7 @@ public:
         if (!initialized || seq > sourceSequence) {
             if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
             sourceSequence = seq; initialized = true; count = 0;
-            received.assign(parts, false); ranges.assign(parts, {}); frame.resize(metadataSize + bytes);
+            received.assign(parts, false); ranges.resize(parts); frame.resize(metadataSize + bytes);
             std::memcpy(frame.data(), packet + 16, metadataSize);
         }
         if (seq != sourceSequence || parts != received.size() || frame.size() != metadataSize + bytes ||

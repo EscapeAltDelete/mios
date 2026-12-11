@@ -325,7 +325,15 @@ bool Transport::read(void *data, DWORD size, bool allowEnd) {
 }
 void Transport::write(const void *data, DWORD size) {
     std::lock_guard lock(writes); auto *bytes = static_cast<const unsigned char *>(data);
-    while (size) { DWORD count = std::min(size, DWORD(16384)); MIOSRecord header{MIOS_DATA, count}; rawWrite(&header, sizeof header); rawWrite(bytes, count); bytes += count; size -= count; }
+    std::array<unsigned char, sizeof(MIOSRecord) + 16384> record;
+    while (size) {
+        DWORD count = (std::min)(size, DWORD(16384));
+        MIOSRecord header{MIOS_DATA, count};
+        std::memcpy(record.data(), &header, sizeof header);
+        std::memcpy(record.data() + sizeof header, bytes, count);
+        rawWrite(record.data(), static_cast<unsigned>(sizeof header) + count);
+        bytes += count; size -= count;
+    }
 }
 void Transport::finishInput() { std::lock_guard lock(writes); MIOSRecord end{4, 0}; rawWrite(&end, sizeof end); }
 DWORD Transport::wait() {

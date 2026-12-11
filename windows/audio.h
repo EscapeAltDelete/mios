@@ -18,6 +18,7 @@ class AudioOutput {
     unsigned head = 0, tail = 0;
     uint64_t lastSequence = 0, nextSample = 0;
     bool haveSequence = false, started = false, starved = false;
+    unsigned pendingFrames() const;
 public:
     uint64_t submittedFrames = 0, discontinuities = 0, emptyBufferObservations = 0;
     unsigned defaultPeriodFrames = 0, bufferFrames = 0;
