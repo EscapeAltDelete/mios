@@ -300,7 +300,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-decoder-test.exe" "$env:MIOS_BUILD\decoder.obj" d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib ole32.lib user32.lib bcrypt.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\rtp.obj" /LIBPATH:"$env:MIOS_SECURITY\lib" libssl.lib libcrypto.lib srtp2.lib crypt32.lib ws2_32.lib advapi32.lib bcrypt.lib user32.lib psapi.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\rtp.obj" "$env:MIOS_BUILD\transport.obj" "$env:MIOS_BUILD\usb.obj" /LIBPATH:"$env:MIOS_SECURITY\lib" libssl.lib libcrypto.lib srtp2.lib crypt32.lib ws2_32.lib advapi32.lib bcrypt.lib user32.lib psapi.lib ole32.lib shlwapi.lib xmllite.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio.obj" ole32.lib uuid.lib mmdevapi.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

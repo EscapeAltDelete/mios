@@ -117,15 +117,18 @@ public:
 
 class KeyframeRetry {
     uint64_t next = 0;
-    bool idleRetry = true;
+    bool idleRetry = true, earlyRetry = true;
 public:
-    bool due(uint64_t now, bool knownLoss = false) const { return knownLoss || now >= next; }
+    bool due(uint64_t now, bool newLoss = false) const { return now >= next || (newLoss && earlyRetry); }
     uint64_t idleDeadline() const { return idleRetry ? next : 0; }
     void requested(uint64_t now, bool idle = false) {
-        next = now + 100;
+        if (now >= next) {
+            next = now + 100;
+            earlyRetry = true;
+        } else earlyRetry = false;
         if (idle) idleRetry = false;
     }
-    void reset() { next = 0; idleRetry = true; }
+    void reset() { next = 0; idleRetry = earlyRetry = true; }
 };
 
 class RTPReceiver {

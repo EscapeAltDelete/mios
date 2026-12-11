@@ -32,6 +32,8 @@ public:
 };
 
 class Transport {
+    friend struct TransportRecoveryFixture;
+    explicit Transport(HANDLE cancellation);
     SOCKET socket = INVALID_SOCKET, datagram = INVALID_SOCKET;
     SSL_CTX *context = nullptr, *datagramContext = nullptr;
     SSL *session = nullptr, *dtls = nullptr;

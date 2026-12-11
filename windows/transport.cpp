@@ -256,7 +256,8 @@ bool Transport::next() {
                     if (channel == MIOS_VIDEO) {
                         require(receiver->hasExternalStorage(), "Wi-Fi video arrived before packet storage was configured");
                         MIOSWireFrame frame; std::memcpy(&frame, receiver->data(), sizeof frame);
-                        if (receiver->lost || (lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1)) needKeyframe = true;
+                        bool sequenceGap = lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1;
+                        if (receiver->lost || sequenceGap) needKeyframe = true;
                         lastVideo = frame.sequence;
                         if (TraceLoggingProviderEnabled(trace, 5, 0))
                             TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
@@ -264,7 +265,7 @@ bool Transport::next() {
                                 TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
                         if (needKeyframe && !frame.keyframe) {
                             uint64_t now = GetTickCount64();
-                            if (keyframeRetry.due(now, receiver->lostKeyframe)) requestKeyframe(now);
+                            if (keyframeRetry.due(now, receiver->lostKeyframe || sequenceGap)) requestKeyframe(now);
                             continue;
                         }
                         bool boundary = needKeyframe && delivered != 0;

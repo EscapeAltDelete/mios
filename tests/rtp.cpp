@@ -21,9 +21,106 @@ extern "C" {
 }
 #ifdef _WIN32
 #include <psapi.h>
+#include "../windows/transport.h"
+#include "../windows/trace.h"
 #endif
 
 static void check(bool valid, const char *operation = "DTLS-SRTP contract failed") { if (!valid) throw std::runtime_error(operation); }
+
+#ifdef _WIN32
+TRACELOGGING_DEFINE_PROVIDER(trace, "mios.transport.acceptance", (0x6f663886, 0xc162, 0x4e29, 0xbd, 0x96, 0xa2, 0xe9, 0x8e, 0x36, 0x5e, 0xf3));
+const std::filesystem::path &applicationDirectory() { throw std::runtime_error("Recovery fixture cannot use stored credentials"); }
+Transport::Transport(HANDLE cancellation): stop(cancellation), channel(MIOS_VIDEO) {}
+
+struct TransportRecoveryFixture {
+    static void run(RTPSender &sender, SSL *datagramTLS, SOCKET source, SOCKET &destination) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> identity(miosNewIdentity(), BIO_free);
+        std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> server(miosContext(1), SSL_CTX_free), client(miosContext(0), SSL_CTX_free);
+        char *pem = nullptr;
+        check(identity && server && client);
+        auto identitySize = static_cast<int>(BIO_get_mem_data(identity.get(), &pem));
+        check(identitySize > 0 && miosIdentity(server.get(), pem, identitySize) && miosIdentity(client.get(), pem, identitySize));
+        std::unique_ptr<SSL, decltype(&SSL_free)> peer(SSL_new(server.get()), SSL_free), local(SSL_new(client.get()), SSL_free);
+        BIO *left = nullptr, *right = nullptr;
+        check(peer && local && BIO_new_bio_pair(&left, 0, &right, 0) == 1);
+        SSL_set_bio(peer.get(), left, left); SSL_set_bio(local.get(), right, right);
+        SSL_set_accept_state(peer.get()); SSL_set_connect_state(local.get());
+        for (unsigned i = 0; i < 32 && (!SSL_is_init_finished(peer.get()) || !SSL_is_init_finished(local.get())); ++i)
+            for (auto *endpoint : {local.get(), peer.get()}) {
+                if (SSL_is_init_finished(endpoint)) continue;
+                int result = SSL_do_handshake(endpoint);
+                check(result == 1 || SSL_get_error(endpoint, result) == SSL_ERROR_WANT_READ, "Loopback control handshake");
+            }
+        check(SSL_is_init_finished(peer.get()) && SSL_is_init_finished(local.get()), "Loopback TLS did not authenticate");
+
+        Handle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        check(stop.get() != nullptr);
+        Transport stream(stop.get());
+        stream.session = local.release();
+        stream.ready.reset(WSACreateEvent()); stream.udpReady.reset(WSACreateEvent());
+        stream.datagram = std::exchange(destination, INVALID_SOCKET);
+        check(stream.ready.get() && stream.udpReady.get() &&
+            WSAEventSelect(stream.datagram, stream.udpReady.get(), FD_READ | FD_CLOSE) == 0);
+        stream.security = std::make_unique<SecureRTP>(datagramTLS, false);
+        stream.receiver = std::make_unique<RTPReceiver>(*stream.security, false);
+        std::vector<unsigned char> storage;
+        stream.setVideoStorage([&](unsigned size) { storage.resize(size); return storage.data(); });
+        auto emit = [&](uint64_t seq, bool key, bool omitFragment = false) {
+            std::vector<unsigned char> payload(3500, 0x55);
+            payload[0] = payload[1] = payload[2] = 0; payload[3] = 1; payload[4] = key ? 0x65 : 0x41;
+            MIOSWireFrame frame{};
+            frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(payload.size());
+            frame.sequence = seq; frame.codec = MIOS_CODEC_H264; frame.keyframe = key;
+            unsigned fragments = 0;
+            check(sender.send(&frame, sizeof frame, payload.data(), frame.bytes, frame.codec, 0,
+                [&](const void *bytes, int size) {
+                    if (++fragments == 2 && omitFragment) return true;
+                    return send(source, static_cast<const char *>(bytes), size, 0) == size;
+                }), "Send generated RTP access unit");
+        };
+        auto read = [&] {
+            MIOSWireFrame frame{};
+            check(stream.read(&frame, sizeof frame));
+            return frame;
+        };
+        auto timeout = [&](DWORD ms, const char *expected = "Device response timed out") {
+            stream.setTimeout(ms);
+            try { read(); } catch (const std::runtime_error &error) {
+                check(!std::strcmp(error.what(), expected), error.what());
+                return;
+            }
+            throw std::runtime_error("Unexpected frame during recovery or cancellation");
+        };
+        auto request = [&](bool expected) {
+            MIOSRecord header{};
+            int count = SSL_read(peer.get(), &header, sizeof header);
+            if (!expected) {
+                check(count < 0 && SSL_get_error(peer.get(), count) == SSL_ERROR_WANT_READ, "Excess keyframe request");
+                return;
+            }
+            uint64_t value = 0;
+            check(count == static_cast<int>(sizeof header) && header.type == MIOS_DATA && header.size == sizeof value &&
+                SSL_read(peer.get(), &value, sizeof value) == static_cast<int>(sizeof value) && value == MIOS_CONSUMER_KEYFRAME,
+                "Missing authenticated keyframe request");
+        };
+        stream.setTimeout(500);
+        emit(0, true); check(read().sequence == 0);
+        emit(2, false); timeout(12); request(true);
+        emit(3, true, true); emit(4, false); timeout(12); request(true);
+        emit(6, false); timeout(12); request(false);
+        timeout(160); request(true); request(false);
+        emit(7, true); check(read().magic == MIOS_BOUNDARY_MAGIC);
+        auto first = read(); check(first.sequence == 1 && first.keyframe);
+        emit(9, false); timeout(12); request(true);
+        emit(11, false); timeout(12); request(true);
+        emit(12, true); check(read().magic == MIOS_BOUNDARY_MAGIC);
+        check(read().sequence == 2);
+        std::jthread cancel([&] { Sleep(15); SetEvent(stop.get()); });
+        timeout(500, "Connection cancelled");
+        puts("Production transport passed partial loss, whole loss, repeated loss, idle retry, timeout and cancellation");
+    }
+};
+#endif
 
 static void recovery(RTPSender &sender, SecureRTP &receiver) {
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
@@ -34,6 +131,7 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
             KeyframeRetry retry;
             bool force = false, recovering = false;
             uint64_t legacyDeadline = 0;
+            unsigned last = 0;
             for (unsigned sequence = 0; sequence < 20; ++sequence) {
                 uint64_t now = sequence * 17;
                 bool paused = stationary && sequence >= 4 && sequence < 15;
@@ -63,6 +161,8 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
                 }));
                 check(complete == (sequence != 1 && sequence != 3), "Unexpected completion during controlled media loss");
                 if (!complete) continue;
+                bool sequenceGap = sequence && sequence != last + 1;
+                last = sequence;
                 if (assembly.lost) recovering = true;
                 if (sequence == 4 && !stationary)
                     check(assembly.lostKeyframe != wholeKeyframeLost, "Incorrect keyframe loss classification");
@@ -73,7 +173,7 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
                     break;
                 }
                 if (recovering && (policy == 0 || (policy == 1 && now >= legacyDeadline) ||
-                    (policy == 2 && retry.due(now, assembly.lostKeyframe)))) {
+                    (policy == 2 && retry.due(now, assembly.lostKeyframe || sequenceGap)))) {
                     legacyDeadline = now + 100;
                     retry.requested(now);
                     assembly.lostKeyframe = false;
@@ -83,7 +183,7 @@ static void recovery(RTPSender &sender, SecureRTP &receiver) {
         }
         check(requests == std::array<unsigned, 3>{2, 2, 2}, "Recovery sent an unexpected number of requests");
         check(resumed == (stationary ? std::array<unsigned, 3>{272, 272, 255} :
-            std::array<unsigned, 3>{85, 153, wholeKeyframeLost ? 153u : 85u}),
+            std::array<unsigned, 3>{85, 153, 85}),
             "Keyframe recovery exceeded the expected fixture interval");
         std::printf("RTP recovery %s: last-good-to-recovered ms unthrottled=%u throttled=%u current=%u\n",
             stationary ? "stationary source" : wholeKeyframeLost ? "all keyframe packets lost" : "missing keyframe fragment",
@@ -291,6 +391,9 @@ int main(int argc, char **argv) {
             if (sequence == 2) check(pendingAudio.data() == firstAudioStorage, "Reuse RTP audio storage");
         }
         puts("Real DTLS-SRTP handshake, H264/HEVC reconstruction, reordering, authentication, replay and loss contracts passed");
+#ifdef _WIN32
+        TransportRecoveryFixture::run(rtp, b, sa, sb);
+#endif
         }
         SSL_free(a); SSL_free(b); SSL_CTX_free(server); SSL_CTX_free(client); closesocket(sa); closesocket(sb);
         return 0;
