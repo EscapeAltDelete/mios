@@ -25,6 +25,68 @@ extern "C" {
 
 static void check(bool valid, const char *operation = "DTLS-SRTP contract failed") { if (!valid) throw std::runtime_error(operation); }
 
+static void recovery(RTPSender &sender, SecureRTP &receiver) {
+    for (bool stationary : {false, true}) {
+        std::array<unsigned, 3> resumed{}, requests{};
+        for (unsigned policy = 0; policy < resumed.size(); ++policy) {
+            RTPReceiver assembly(receiver, false);
+            KeyframeRetry retry;
+            bool force = false, recovering = false;
+            uint64_t legacyDeadline = 0;
+            for (unsigned sequence = 0; sequence < 20; ++sequence) {
+                uint64_t now = sequence * 17;
+                bool paused = stationary && sequence >= 4 && sequence < 15;
+                if (paused) {
+                    if (policy == 2 && retry.idleDeadline() && now >= retry.idleDeadline()) {
+                        retry.requested(now, true);
+                        check(!retry.idleDeadline(), "Idle keyframe retry rearmed without an arriving frame");
+                        force = true; ++requests[policy];
+                    }
+                    continue;
+                }
+                bool keyframe = !sequence || std::exchange(force, false);
+                std::vector<unsigned char> source(3500, 0x55);
+                source[0] = source[1] = source[2] = 0; source[3] = 1; source[4] = keyframe ? 0x65 : 0x41;
+                MIOSWireFrame frame{};
+                frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(source.size());
+                frame.sequence = sequence; frame.codec = MIOS_CODEC_H264; frame.keyframe = keyframe;
+                unsigned fragment = 0;
+                bool complete = false;
+                check(sender.send(&frame, sizeof frame, source.data(), frame.bytes, frame.codec, 0, [&](const void *bytes, int length) {
+                    ++fragment;
+                    if (sequence == 1 || (sequence == 3 && fragment == 2)) return true;
+                    const auto *first = static_cast<const unsigned char *>(bytes);
+                    std::vector<unsigned char> packet(first, first + length);
+                    complete = assembly.receive(packet.data(), length) || complete;
+                    return true;
+                }));
+                check(complete == (sequence != 1 && sequence != 3), "Unexpected completion during controlled media loss");
+                if (!complete) continue;
+                if (assembly.lost) recovering = true;
+                if (sequence == 4 && !stationary) check(assembly.lostKeyframe, "Missing fragment did not identify lost keyframe");
+                if (recovering && keyframe) {
+                    resumed[policy] = static_cast<unsigned>(now);
+                    retry.reset();
+                    check(!retry.idleDeadline() && retry.due(now));
+                    break;
+                }
+                if (recovering && (policy == 0 || (policy == 1 && now >= legacyDeadline) ||
+                    (policy == 2 && retry.due(now, assembly.lostKeyframe)))) {
+                    legacyDeadline = now + 100;
+                    retry.requested(now);
+                    assembly.lostKeyframe = false;
+                    force = true; ++requests[policy];
+                }
+            }
+        }
+        check(requests == std::array<unsigned, 3>{2, 2, 2}, "Recovery sent an unexpected number of requests");
+        check(resumed == (stationary ? std::array<unsigned, 3>{272, 272, 255} : std::array<unsigned, 3>{85, 153, 85}),
+            "Keyframe recovery exceeded the expected fixture interval");
+        std::printf("RTP recovery %s: last-good-to-recovered ms unthrottled=%u throttled=%u current=%u\n",
+            stationary ? "stationary source" : "missing keyframe fragment", resumed[0], resumed[1], resumed[2]);
+    }
+}
+
 
 static void statistics(const char *name, std::vector<double> values) {
     std::sort(values.begin(), values.end());
@@ -200,6 +262,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        recovery(rtp, receiver);
         RTPReceiver audio(receiver, true);
         std::vector<unsigned char> pendingAudio;
         const unsigned char *firstAudioStorage = nullptr;

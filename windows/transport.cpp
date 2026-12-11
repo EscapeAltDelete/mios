@@ -229,13 +229,21 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
     } catch (...) { cleanup(); throw; }
 }
 
+void Transport::requestKeyframe(uint64_t now, bool idle) {
+    uint64_t request = MIOS_CONSUMER_KEYFRAME;
+    write(&request, sizeof request);
+    keyframeRetry.requested(now, idle);
+    receiver->lostKeyframe = false;
+}
+
 bool Transport::next() {
     unsigned packets = 0;
     for (;;) {
-        require(WaitForSingleObject(stop, 0) != WAIT_OBJECT_0, "Connection cancelled");
+        bool periodic = (++packets & 15) == 0;
+        if (!receiver || packets == 1 || periodic)
+            require(WaitForSingleObject(stop, 0) != WAIT_OBJECT_0, "Connection cancelled");
         if (ended) return false;
-        if (++packets == 16) {
-            packets = 0;
+        if (periodic) {
             if (activity && WaitForSingleObject(activity, 0) == WAIT_OBJECT_0) onActivity();
             if (completion && (WaitForSingleObject(completion, 0) == WAIT_OBJECT_0 ||
                 (completionDeadline && GetTickCount64() >= completionDeadline))) onCompletion();
@@ -256,15 +264,14 @@ bool Transport::next() {
                                 TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
                         if (needKeyframe && !frame.keyframe) {
                             uint64_t now = GetTickCount64();
-                            if (now >= nextKeyframeRequest) {
-                                uint64_t request = MIOS_CONSUMER_KEYFRAME;
-                                write(&request, sizeof request);
-                                nextKeyframeRequest = now + 100;
-                            }
+                            if (keyframeRetry.due(now, receiver->lostKeyframe)) requestKeyframe(now);
                             continue;
                         }
                         bool boundary = needKeyframe && delivered != 0;
-                        needKeyframe = false; nextKeyframeRequest = 0; receiver->lost = false;
+                        if (needKeyframe) {
+                            needKeyframe = false; keyframeRetry.reset();
+                            receiver->lost = receiver->lostKeyframe = false;
+                        }
                         frame.sequence = delivered++;
                         pending.resize(boundary ? sizeof frame * 2 : sizeof frame);
                         if (boundary) {
@@ -281,20 +288,31 @@ bool Transport::next() {
             bool buffered;
             { std::lock_guard lock(tlsMutex); buffered = SSL_pending(session) != 0; }
             if (!buffered) {
-                HANDLE waits[5] = {ready.get(), udpReady.get(), stop}; DWORD count = 3, a = MAXDWORD, c = MAXDWORD;
+                HANDLE waits[5] = {stop, ready.get(), udpReady.get()}; DWORD count = 3, a = MAXDWORD, c = MAXDWORD;
                 if (activity) { a = count; waits[count++] = activity; }
                 if (completion) { c = count; waits[count++] = completion; }
                 DWORD timeout = responseTimeout ? responseTimeout : INFINITE;
-                if (completionDeadline) { uint64_t now = GetTickCount64(); timeout = std::min(timeout, static_cast<DWORD>(completionDeadline > now ? completionDeadline - now : 0)); }
+                uint64_t retryDeadline = keyframeRetry.idleDeadline();
+                if (completionDeadline || retryDeadline) {
+                    uint64_t now = GetTickCount64();
+                    if (completionDeadline) timeout = std::min(timeout, static_cast<DWORD>(completionDeadline > now ? completionDeadline - now : 0));
+                    if (retryDeadline) timeout = std::min(timeout, static_cast<DWORD>(retryDeadline > now ? retryDeadline - now : 0));
+                }
                 DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
-                if (event == WAIT_OBJECT_0 + 2) throw std::runtime_error("Connection cancelled");
+                if (event == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
                 if (event == WAIT_OBJECT_0 + a) { onActivity(); continue; }
-                if (event == WAIT_OBJECT_0 + c || (event == WAIT_TIMEOUT && completionDeadline)) { onCompletion(); continue; }
-                if (event == WAIT_TIMEOUT) throw std::runtime_error("Device response timed out");
-                require(event == WAIT_OBJECT_0 || event == WAIT_OBJECT_0 + 1, "Wait for authenticated media failed");
+                if (event == WAIT_OBJECT_0 + c) { onCompletion(); continue; }
+                if (event == WAIT_TIMEOUT) {
+                    uint64_t now = GetTickCount64();
+                    if (completionDeadline && now >= completionDeadline) onCompletion();
+                    else if (retryDeadline && now >= retryDeadline) requestKeyframe(now, true);
+                    else if (responseTimeout && timeout == responseTimeout) throw std::runtime_error("Device response timed out");
+                    continue;
+                }
+                require(event == WAIT_OBJECT_0 + 1 || event == WAIT_OBJECT_0 + 2, "Wait for authenticated media failed");
                 WSANETWORKEVENTS events{};
-                require(WSAEnumNetworkEvents(event == WAIT_OBJECT_0 ? socket : datagram, event == WAIT_OBJECT_0 ? ready.get() : udpReady.get(), &events) == 0, "Read media readiness failed");
-                if (event == WAIT_OBJECT_0 + 1 || !(events.lNetworkEvents & (FD_READ | FD_CLOSE))) continue;
+                require(WSAEnumNetworkEvents(event == WAIT_OBJECT_0 + 1 ? socket : datagram, event == WAIT_OBJECT_0 + 1 ? ready.get() : udpReady.get(), &events) == 0, "Read media readiness failed");
+                if (event == WAIT_OBJECT_0 + 2 || !(events.lNetworkEvents & (FD_READ | FD_CLOSE))) continue;
             }
         }
         MIOSRecord record{}; rawRead(&record, sizeof record);

@@ -45,7 +45,7 @@ class Transport {
     std::array<unsigned char, sizeof(MIOSRecord) + 16384> writeRecord;
     DWORD responseTimeout = 0, exitCode = 0;
     uint64_t completionDeadline = 0, delivered = 0, lastVideo = UINT64_MAX;
-    uint64_t nextKeyframeRequest = 0;
+    KeyframeRetry keyframeRetry;
     unsigned channel;
     bool ended = false, needKeyframe = true;
     std::vector<unsigned char> pending;
@@ -56,6 +56,7 @@ class Transport {
     int transfer(void *, int, bool);
     void rawRead(void *, unsigned);
     void rawWrite(const void *, unsigned);
+    void requestKeyframe(uint64_t now, bool idle = false);
     bool next();
     void cleanup();
 public:

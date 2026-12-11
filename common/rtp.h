@@ -5,6 +5,7 @@
 #include <openssl/rand.h>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
@@ -114,6 +115,19 @@ public:
     }
 };
 
+class KeyframeRetry {
+    uint64_t next = 0;
+    bool idleRetry = true;
+public:
+    bool due(uint64_t now, bool knownLoss = false) const { return knownLoss || now >= next; }
+    uint64_t idleDeadline() const { return idleRetry ? next : 0; }
+    void requested(uint64_t now, bool idle = false) {
+        next = now + 100;
+        if (idle) idleRetry = false;
+    }
+    void reset() { next = 0; idleRetry = true; }
+};
+
 class RTPReceiver {
     SecureRTP &security;
     unsigned metadataSize;
@@ -124,10 +138,10 @@ class RTPReceiver {
     unsigned char *external = nullptr;
     unsigned frameBytes = 0;
     unsigned count = 0;
-    bool initialized = false;
+    bool initialized = false, keyframe = false;
 public:
     std::vector<unsigned char> frame;
-    bool lost = false;
+    bool lost = false, lostKeyframe = false;
     explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
     void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }
     bool hasExternalStorage() const { return static_cast<bool>(allocate); }
@@ -144,12 +158,16 @@ public:
         unsigned parts = rtp16(packet + 22 + metadataSize), index = rtp16(packet + 20 + metadataSize);
         if (!parts || index >= parts || parts > bytes) return false;
         if (!initialized || seq > sourceSequence) {
+            if (initialized && keyframe && count != received.size()) lostKeyframe = true;
             if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
             sourceSequence = seq; initialized = true; count = 0;
             received.assign(parts, false); ranges.resize(parts); frameBytes = metadataSize + bytes;
             if (allocate) external = allocate(frameBytes);
             else frame.resize(frameBytes);
             std::memcpy(data(), packet + 16, metadataSize);
+            uint32_t key = 0;
+            if (!audio) std::memcpy(&key, data() + offsetof(MIOSWireFrame, keyframe), sizeof key);
+            keyframe = key != 0;
         }
         if (seq != sourceSequence || parts != received.size() || frameBytes != metadataSize + bytes ||
             received[index] || std::memcmp(data(), packet + 16, metadataSize)) return false;

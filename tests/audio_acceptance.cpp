@@ -84,6 +84,11 @@ static std::array<double, 4> validateTones(const std::vector<float> &recording, 
     while (first < end && !active(first)) ++first;
     while (first < end && !active(end - 1)) --end;
     size_t frames = end - first, tolerance = captureRate * 8 / 1000;
+    for (size_t i = first, silent = 0; i < end; ++i) {
+        silent = active(i) ? 0 : silent + 1;
+        if (silent >= (captureRate * 3 + 999) / 1000)
+            throw std::runtime_error("Loopback playback contains an audible-signal gap of at least 3 ms");
+    }
     constexpr size_t window = captureRate / 20;
     constexpr double windowSize = static_cast<double>(window);
     if (frames < window || frames + tolerance < expectedFrames || frames > expectedFrames + tolerance)
@@ -163,9 +168,11 @@ int wmain(int argc, wchar_t **argv) {
             puts("Audio format and full-recording fidelity contracts passed"); return 0;
         }
         std::wstring mode = argc == 4 ? argv[3] : L"";
-        bool paced = mode == L"--paced-loopback" || mode == L"--late-loopback";
+        unsigned startupBlocks = mode == L"--single-block-loopback" ? 1u :
+            mode == L"--paced-loopback" || mode == L"--late-loopback" ? 3u : 0u;
+        bool paced = startupBlocks != 0;
         bool loopback = mode == L"--loopback" || paced;
-        if (argc != 3 && !loopback) throw std::runtime_error("Usage: mios-audio-test stream-file report-json [--loopback | --paced-loopback | --late-loopback]");
+        if (argc != 3 && !loopback) throw std::runtime_error("Usage: mios-audio-test stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
@@ -260,9 +267,8 @@ int wmain(int argc, wchar_t **argv) {
                 MIOSWireAudioBlock block{}; read(&block, sizeof block);
                 if (block.bytes > format.frames_per_block * 8 || !block.bytes || block.bytes % 8) throw std::runtime_error("Invalid audio payload length");
                 if (paced && block.bytes != format.frames_per_block * 8) throw std::runtime_error("Paced fixture requires full audio blocks");
-                if (paced && blocks >= 3) {
-                    uint64_t scheduledFrames = fixtureFrames - 2 * format.frames_per_block;
-                    // A small initial burst leaves room for routine arrival jitter without changing playback.
+                if (paced && blocks >= startupBlocks) {
+                    uint64_t scheduledFrames = fixtureFrames - (startupBlocks - 1) * format.frames_per_block;
                     auto jitter = std::chrono::milliseconds(blocks % 13 == 0 ? 6 : static_cast<int>(blocks % 3));
                     if (mode == L"--late-loopback" && blocks == 40) jitter += std::chrono::milliseconds(65);
                     auto due = start + std::chrono::nanoseconds(static_cast<int64_t>(scheduledFrames * 1000000000 / format.sample_rate)) + jitter;
@@ -303,6 +309,7 @@ int wmain(int argc, wchar_t **argv) {
             if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << captureRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
                 << ",\"playback_gain\":" << loopbackGain << ",\"paced_delivery\":" << (paced ? "true" : "false")
+                << ",\"initial_burst_blocks\":" << startupBlocks
                 << ",\"shared_period_query_hresult\":" << sharedPeriodStatus << ",\"shared_default_frames\":" << sharedDefault
                 << ",\"shared_fundamental_frames\":" << sharedFundamental << ",\"shared_min_frames\":" << sharedMin
                 << ",\"shared_max_frames\":" << sharedMax
