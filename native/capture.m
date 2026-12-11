@@ -94,7 +94,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, visibleWidth, visibleHeight, inFlight, bitrate, expectedFPS;
     const MIOSNativeDisplay *display;
-    uint64_t submitted, completed, acknowledged, skipped, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
+    uint64_t submitted, completed, acknowledged, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
     OSType sourceFormat;
@@ -149,7 +149,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             [condition signal]; [condition unlock]; return;
         }
         if (inFlight == 2 || submitting) {
-            ++skipped;
             if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
             [condition unlock]; return;
         }
@@ -275,7 +274,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         (unsigned long long)nowNS(), (unsigned long long)memory.phys_footprint,
         (unsigned long long)usage.ru_utime.tv_sec * 1000000000 + (unsigned long long)usage.ru_utime.tv_usec * 1000,
         (unsigned long long)usage.ru_stime.tv_sec * 1000000000 + (unsigned long long)usage.ru_stime.tv_usec * 1000,
-        (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged, (unsigned long long)skipped, inFlight,
+        (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged,
+        (unsigned long long)(skippedCredits + skippedSubmitting), inFlight,
         (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)skippedSubmitting, (unsigned long long)encoderDropped);
     return 0;
 }
@@ -374,9 +374,8 @@ int captureSession(MIOSCaptureSettings *settings) {
     status = VTSessionCopyProperty(receiver->session, *usingHardware, kCFAllocatorDefault, &hardware);
     bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
     if (hardware) CFRelease(hardware);
-    OSStatus hardwarePropertyStatus = status;
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
-    if (hardwarePropertyStatus) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", hardwarePropertyStatus);
+    if (status) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = receiver->sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
@@ -467,25 +466,23 @@ int captureSession(MIOSCaptureSettings *settings) {
             }
         });
         dispatch_source_set_cancel_handler(input, ^{ close(descriptor); dispatch_group_leave(inputClosed); });
-        if (settings) {
-            inactivity = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, inputQueue);
-            __weak dispatch_source_t weakInactivity = inactivity;
-            dispatch_group_enter(inputClosed);
-            dispatch_source_set_event_handler(inactivity, ^{
-                uint64_t now = nowNS(), expires = lastControl + MIOS_CONTROL_TIMEOUT_NS;
-                if (now < expires) {
-                    dispatch_source_set_timer(weakInactivity, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(expires - now)), DISPATCH_TIME_FOREVER, 0);
-                } else {
-                    [receiver->condition lock];
-                    if (!receiver->error) receiver->error = ETIMEDOUT;
-                    [receiver->condition broadcast]; [receiver->condition unlock];
-                    cancelOutput();
-                }
-            });
-            dispatch_source_set_cancel_handler(inactivity, ^{ dispatch_group_leave(inputClosed); });
-            dispatch_source_set_timer(inactivity, dispatch_time(DISPATCH_TIME_NOW, MIOS_CONTROL_TIMEOUT_NS), DISPATCH_TIME_FOREVER, 0);
-            dispatch_resume(inactivity);
-        }
+        inactivity = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, inputQueue);
+        __weak dispatch_source_t weakInactivity = inactivity;
+        dispatch_group_enter(inputClosed);
+        dispatch_source_set_event_handler(inactivity, ^{
+            uint64_t now = nowNS(), expires = lastControl + MIOS_CONTROL_TIMEOUT_NS;
+            if (now < expires) {
+                dispatch_source_set_timer(weakInactivity, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(expires - now)), DISPATCH_TIME_FOREVER, 0);
+            } else {
+                [receiver->condition lock];
+                if (!receiver->error) receiver->error = ETIMEDOUT;
+                [receiver->condition broadcast]; [receiver->condition unlock];
+                cancelOutput();
+            }
+        });
+        dispatch_source_set_cancel_handler(inactivity, ^{ dispatch_group_leave(inputClosed); });
+        dispatch_source_set_timer(inactivity, dispatch_time(DISPATCH_TIME_NOW, MIOS_CONTROL_TIMEOUT_NS), DISPATCH_TIME_FOREVER, 0);
+        dispatch_resume(inactivity);
         dispatch_resume(input);
     }
     fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
@@ -526,7 +523,8 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (status || receiver->error) {
         fprintf(stderr, "Encoder run failed: %d completed=%llu submitted=%llu acknowledged=%llu inflight=%u skipped=%llu\n",
             status ? status : receiver->error, (unsigned long long)receiver->completed, (unsigned long long)receiver->submitted,
-            (unsigned long long)receiver->acknowledged, receiver->inFlight, (unsigned long long)receiver->skipped);
+            (unsigned long long)receiver->acknowledged, receiver->inFlight,
+            (unsigned long long)(receiver->skippedCredits + receiver->skippedSubmitting));
         return 1;
     }
     return 0;

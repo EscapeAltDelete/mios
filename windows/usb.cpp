@@ -41,14 +41,13 @@ static void request(SOCKET socket, const std::string &fields) {
 static std::wstring message(SOCKET socket, std::vector<uint32_t> *devices = nullptr) {
     uint32_t header[4]; readBytes(socket, header, sizeof header);
     if (header[0] < 16 || header[0] > 1048576 || header[1] != 1 || header[2] != 8) throw std::runtime_error("Invalid USB mux message");
-    std::vector<BYTE> bytes(header[0] - 16); readBytes(socket, bytes.data(), static_cast<int>(bytes.size()));
-    std::string xml(bytes.begin(), bytes.end());
+    std::string xml(header[0] - 16, '\0');
+    readBytes(socket, xml.data(), static_cast<int>(xml.size()));
     const std::string doctype = "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">";
     auto dtd = xml.find(doctype);
     if (dtd != std::string::npos) xml.erase(dtd, doctype.size());
-    bytes.assign(xml.begin(), xml.end());
     Microsoft::WRL::ComPtr<IStream> stream;
-    stream.Attach(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
+    stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE *>(xml.data()), static_cast<UINT>(xml.size())));
     Microsoft::WRL::ComPtr<IXmlReader> reader;
     if (!stream || FAILED(CreateXmlReader(IID_PPV_ARGS(&reader), nullptr)) ||
         FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) || FAILED(reader->SetInput(stream.Get())))
