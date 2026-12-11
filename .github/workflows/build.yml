@@ -302,7 +302,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-transport-test.exe" "$env:MIOS_BUILD\rtp.obj" /LIBPATH:"$env:MIOS_SECURITY\lib" libssl.lib libcrypto.lib srtp2.lib crypt32.lib ws2_32.lib advapi32.lib bcrypt.lib user32.lib psapi.lib /LIBPATH:"$env:MIOS_FFMPEG\bin" avcodec.lib avutil.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio.obj" ole32.lib uuid.lib
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio.obj" ole32.lib uuid.lib mmdevapi.lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & cl.exe /nologo /c /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /DMIOS_AUDIO_PERIOD_TRIAL "/external:I$env:MIOS_SECURITY/include" /external:W0 windows/audio.cpp "/Fo$env:MIOS_BUILD\audio-period.obj"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-audio-period-test.exe" "$env:MIOS_BUILD\audio_acceptance.obj" "$env:MIOS_BUILD\audio-period.obj" ole32.lib uuid.lib mmdevapi.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & link.exe /nologo /OUT:"$env:MIOS_BUILD\mios-trace-test.exe" "$env:MIOS_BUILD\trace.obj" advapi32.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -329,6 +333,14 @@ jobs:
             Get-Content (Join-Path $env:MIOS_BUILD "media-$codec.txt"), (Join-Path $env:MIOS_BUILD "media-$codec-errors.txt")
             if ($process.ExitCode -ne 0) { throw "Software $codec media regression failed" }
           }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-audio-acceptance
+          path: |
+            ~/Downloads/mios/build/mios-audio-test.exe
+            ~/Downloads/mios/build/mios-audio-period-test.exe
+          retention-days: 1
+          if-no-files-found: error
       - name: Test standalone runtime extraction and library ownership
         shell: pwsh
         run: |

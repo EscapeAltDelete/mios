@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <string>
 #include <audiopolicy.h>
+#include <audioclientactivationparams.h>
+#include <wrl/implements.h>
 #include <mmreg.h>
 #include <ks.h>
 #include <ksmedia.h>
@@ -19,6 +21,36 @@ static void check(HRESULT status, const char *operation) {
         char message[256]; std::snprintf(message, sizeof message, "%s: HRESULT 0x%08lx", operation, static_cast<unsigned long>(status));
         throw std::runtime_error(message);
     }
+}
+
+struct LoopbackActivation : Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IActivateAudioInterfaceCompletionHandler, Microsoft::WRL::FtmBase> {
+    Handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation *) override {
+        return SetEvent(ready.get()) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    }
+};
+
+static ComPtr<IAudioClient> openProcessLoopback() {
+    AUDIOCLIENT_ACTIVATION_PARAMS settings{};
+    settings.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    settings.ProcessLoopbackParams = {GetCurrentProcessId(), PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE};
+    PROPVARIANT params{};
+    params.vt = VT_BLOB;
+    params.blob = {sizeof settings, reinterpret_cast<BYTE *>(&settings)};
+    auto callback = Microsoft::WRL::Make<LoopbackActivation>();
+    if (!callback || !callback->ready.get()) throw std::runtime_error("Create process loopback completion event");
+    ComPtr<IActivateAudioInterfaceAsyncOperation> activation;
+    check(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &params, callback.Get(), &activation),
+        "Activate process-only loopback");
+    if (WaitForSingleObject(callback->ready.get(), 3000) != WAIT_OBJECT_0) throw std::runtime_error("Process loopback activation timed out");
+    HRESULT result = E_FAIL;
+    ComPtr<IUnknown> instance;
+    check(activation->GetActivateResult(&result, &instance), "Read process loopback activation");
+    check(result, "Open process-only audio capture");
+    ComPtr<IAudioClient> capture;
+    check(instance.As(&capture), "Read process loopback audio client");
+    return capture;
 }
 
 static void verifyVolume(IMMDevice *device, AudioOutput &output, const GUID &session, const MIOSWireAudioFormat &format) {
@@ -77,7 +109,10 @@ int wmain(int argc, wchar_t **argv) {
             AudioOutput output(format, L"", session); output.setVolume(1, false);
             ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
             Handle captured;
-            unsigned captureRate = 0, captureDiscontinuities = 0;
+            constexpr unsigned captureRate = 44100;
+            unsigned captureDiscontinuities = 0;
+            UINT32 sharedDefault = 0, sharedFundamental = 0, sharedMin = 0, sharedMax = 0;
+            HRESULT sharedPeriodStatus = E_NOINTERFACE;
             uint64_t capturePackets = 0;
             REFERENCE_TIME capturePeriod = 0;
             std::vector<float> recording;
@@ -86,16 +121,21 @@ int wmain(int argc, wchar_t **argv) {
                 check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open loopback endpoint");
                 check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device), "Read loopback render endpoint");
                 verifyVolume(device.Get(), output, session, format);
-                check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(capture.GetAddressOf())), "Activate loopback capture");
-                WAVEFORMATEX *mix = nullptr; check(capture->GetMixFormat(&mix), "Read loopback mix format");
-                bool floating = mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-                    reinterpret_cast<WAVEFORMATEXTENSIBLE *>(mix)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
-                bool supported = floating && mix->nChannels == 2 && mix->wBitsPerSample == 32 && mix->nBlockAlign == 8;
-                captureRate = mix->nSamplesPerSec;
-                HRESULT status = supported ? capture->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    0, 0, mix, nullptr) : AUDCLNT_E_UNSUPPORTED_FORMAT;
-                CoTaskMemFree(mix); check(status, "Initialize float stereo loopback");
-                check(capture->GetDevicePeriod(&capturePeriod, nullptr), "Read loopback engine period");
+                ComPtr<IAudioClient3> engine;
+                sharedPeriodStatus = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(engine.GetAddressOf()));
+                if (SUCCEEDED(sharedPeriodStatus)) {
+                    WAVEFORMATEXTENSIBLE playback{};
+                    playback.Format = {WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 8, 8, 32, 22};
+                    playback.Samples.wValidBitsPerSample = 32;
+                    playback.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+                    playback.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+                    sharedPeriodStatus = engine->GetSharedModeEnginePeriod(&playback.Format, &sharedDefault, &sharedFundamental, &sharedMin, &sharedMax);
+                }
+                capture = openProcessLoopback();
+                WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, captureRate, captureRate * 4, 4, 16, 0};
+                check(capture->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 0, 0, &pcm, nullptr), "Initialize process-only stereo loopback");
+                capturePeriod = static_cast<REFERENCE_TIME>(output.defaultPeriodFrames) * 10000000 / 48000;
                 captured.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
                 if (!captured.get()) throw std::runtime_error("Create loopback event failed");
                 check(capture->SetEventHandle(captured.get()), "Set loopback event");
@@ -112,7 +152,10 @@ int wmain(int argc, wchar_t **argv) {
                     bool tooLong = recording.size() + static_cast<size_t>(count) * 2 > static_cast<size_t>(captureRate) * 4;
                     if (!tooLong) {
                         size_t offset = recording.size(); recording.resize(offset + static_cast<size_t>(count) * 2);
-                        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) std::memcpy(recording.data() + offset, data, static_cast<size_t>(count) * 8);
+                        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                            const auto *pcm = reinterpret_cast<const int16_t *>(data);
+                            for (size_t i = 0; i < static_cast<size_t>(count) * 2; ++i) recording[offset + i] = pcm[i] / 32768.0f;
+                        }
                     }
                     if (capturePackets++ && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) ++captureDiscontinuities;
                     check(samples->ReleaseBuffer(count), "Release loopback samples");
@@ -172,6 +215,9 @@ int wmain(int argc, wchar_t **argv) {
                 << ",\"reported_stream_latency_100ns\":" << output.streamLatency;
             if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << captureRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
+                << ",\"shared_period_query_hresult\":" << sharedPeriodStatus << ",\"shared_default_frames\":" << sharedDefault
+                << ",\"shared_fundamental_frames\":" << sharedFundamental << ",\"shared_min_frames\":" << sharedMin
+                << ",\"shared_max_frames\":" << sharedMax
                 << ",\"loopback_tone_amplitudes_left440_left660_right440_right660\":[" << tones[0] << ',' << tones[1] << ',' << tones[2] << ',' << tones[3] << ']';
             report << "}";
             if (!report) throw std::runtime_error("Write audio report failed");

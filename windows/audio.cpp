@@ -53,8 +53,17 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     REFERENCE_TIME period = 0;
     audioCheck(client->GetDevicePeriod(&period, nullptr), "Query native audio period");
     defaultPeriodFrames = static_cast<unsigned>((period * 48000 + 9999999) / 10000000);
+#ifdef MIOS_AUDIO_PERIOD_TRIAL
+    ComPtr<IAudioClient3> engine;
+    audioCheck(client.As(&engine), "Open shared-mode audio engine for period trial");
+    UINT32 normal, fundamental, minimum, maximum;
+    audioCheck(engine->GetSharedModeEnginePeriod(&wave.Format, &normal, &fundamental, &minimum, &maximum), "Query shared-mode trial periods");
+    audioCheck(engine->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minimum, &wave.Format, &session),
+        "Initialize minimum-period shared audio");
+#else
     audioCheck(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST |
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &wave.Format, &session), "Initialize event-driven playback");
+#endif
     ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready.get()) throw std::runtime_error("Create audio playback event failed");
     audioCheck(client->SetEventHandle(ready.get()), "Set audio playback event");
