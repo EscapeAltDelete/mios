@@ -17,6 +17,7 @@ extern void cancelOutput(void);
 extern void captureProbeSuspended(void);
 extern void captureProbeResumed(void);
 extern void captureProbeExported(uint64_t sequence, unsigned keyframe);
+static atomic_bool captureProbeDropsCallbacks;
 #endif
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 
@@ -149,6 +150,9 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)sample transformFlags:(uint64_t)flags {
     (void)controller;
     @autoreleasepool {
+#ifdef MIOS_CAPTURE_WAKE_TEST
+        if (atomic_load(&captureProbeDropsCallbacks)) return;
+#endif
         uint64_t arrival = nowNS();
         [condition lock];
         if (error || stopping) { [condition unlock]; return; }
@@ -535,13 +539,8 @@ int captureSession(MIOSCaptureSettings *settings) {
 #ifdef MIOS_CAPTURE_WAKE_TEST
         if (!probePaused && receiver->completed && !receiver->inFlight && !receiver->submitting && !receiver->error && !receiver->stopping) {
             probePaused = true;
-            receiver->submitting = true;
-            [receiver->condition unlock];
-            [controller suspendCapture];
+            atomic_store(&captureProbeDropsCallbacks, true);
             captureProbeSuspended();
-            [receiver->condition lock];
-            receiver->submitting = false;
-            [receiver->condition broadcast];
         }
 #endif
         if (!receiver->error && !receiver->stopping && !receiver->submitting && !receiver->inFlight &&
@@ -556,6 +555,7 @@ int captureSession(MIOSCaptureSettings *settings) {
             if (receiver->error || receiver->stopping) continue;
             [receiver->condition unlock];
 #ifdef MIOS_CAPTURE_WAKE_TEST
+            atomic_store(&captureProbeDropsCallbacks, false);
             captureProbeResumed();
 #endif
             [controller resumeCapture];
