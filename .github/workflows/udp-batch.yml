@@ -1,0 +1,35 @@
+name: Native UDP batch probe
+on:
+  push:
+    branches: [main]
+    paths: ['tests/native_udp_batch.cpp', '.github/workflows/udp-batch.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 5
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and verify the probe
+        run: |
+          mkdir out
+          xcrun --sdk macosx clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/native_udp_batch.cpp -o out/host-probe
+          python3 -c 'import subprocess; subprocess.run(["out/host-probe"], timeout=15, check=True)'
+          xcrun --sdk iphoneos clang++ -arch arm64 -std=c++17 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror tests/native_udp_batch.cpp -o out/udp-batch-probe
+          codesign --force --sign - --timestamp=none out/udp-batch-probe
+          codesign --verify --strict out/udp-batch-probe
+          (cd out && shasum -a 256 udp-batch-probe > udp-batch-probe.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-udp-batch-probe
+          path: |
+            out/udp-batch-probe
+            out/udp-batch-probe.sha256
+          if-no-files-found: error
+          retention-days: 1
