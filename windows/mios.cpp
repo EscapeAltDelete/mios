@@ -615,11 +615,20 @@ void App::stream(Preferences prefs) {
                 while (stream.read(&frame, sizeof frame, true)) {
                     uint64_t headerRead = diagnostics ? clockNS() : 0;
                     validate(frame, received);
-                    if (frame.magic == MIOS_BOUNDARY_MAGIC) {
+                    const bool explicitBoundary = frame.magic == MIOS_BOUNDARY_MAGIC;
+                    bool modeChanged = false;
+                    // Wi-Fi mode changes arrive as keyframes without the worker's pipe boundary.
+                    if (!prefs.usb && !explicitBoundary && !announceFrame && received && frame.keyframe) {
+                        const auto &previous = pending[(received - 1) % 2];
+                        modeChanged = frame.codec != previous.codec || frame.width != previous.width || frame.height != previous.height ||
+                            frame.visible_width != previous.visible_width || frame.visible_height != previous.visible_height ||
+                            frame.nominal_fps != previous.nominal_fps;
+                    }
+                    if (explicitBoundary || modeChanged) {
                         finishReady(); video.drain(); consume(); finishReady();
                         if (decoded != received) throw std::runtime_error("Decoder did not consume the complete stream boundary");
                         announceFrame = true;
-                        continue;
+                        if (explicitBoundary) continue;
                     }
                     if (announceFrame && !std::any_of(available.begin(), available.end(), [&](const Mode &mode) {
                         return mode.codec == frame.codec && mode.width == frame.visible_width && mode.height == frame.visible_height && mode.fps == frame.nominal_fps;
