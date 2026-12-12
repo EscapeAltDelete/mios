@@ -115,6 +115,8 @@ struct TransportRecoveryFixture {
         emit(11, false); timeout(12); request(true);
         emit(12, true); check(read().magic == MIOS_BOUNDARY_MAGIC);
         check(read().sequence == 2);
+        emit(13, false, true);
+        timeout(160); request(false);
         std::jthread cancel([&] { Sleep(15); SetEvent(stop.get()); });
         timeout(500, "Connection cancelled");
         puts("Production transport passed partial loss, whole loss, repeated loss, idle retry, timeout and cancellation");
@@ -367,6 +369,31 @@ int main(int argc, char **argv) {
             }
         }
         recovery(rtp, receiver);
+        {
+            RTPReceiver assembly(receiver, true);
+            std::array<unsigned char, 4096> source{};
+            std::array<std::vector<std::vector<unsigned char>>, 2> blocks;
+            for (uint64_t seq = 0; seq < blocks.size(); ++seq) {
+                MIOSWireAudioBlock block{MIOS_AUDIO_BLOCK_MAGIC, static_cast<uint32_t>(source.size()), seq, 0, seq * 512};
+                check(rtp.send(&block, sizeof block, source.data(), block.bytes, 0, 0, [&](const void *bytes, int size) {
+                    const auto *packet = static_cast<const unsigned char *>(bytes);
+                    blocks[seq].emplace_back(packet, packet + size);
+                    return true;
+                }));
+            }
+            auto receive = [&](std::vector<unsigned char> &packet) {
+                return assembly.receive(packet.data(), static_cast<int>(packet.size()));
+            };
+            const auto &first = blocks[0];
+            check(first.size() > 1 && blocks[1].size() == first.size());
+            for (size_t i = 0; i + 1 < first.size(); ++i) check(!receive(blocks[0][i]));
+            check(!receive(blocks[1].front()));
+            check(!receive(blocks[0].back()), "A newer block supersedes an incomplete block");
+            unsigned completed = 0;
+            for (size_t i = 1; i < blocks[1].size(); ++i) completed += receive(blocks[1][i]) ? 1u : 0u;
+            check(completed == 1 && assembly.lost, "Cross-block reordering loses one block without withholding packets");
+            puts("RTP cross-block reorder fixture: one complete block delivered, one abandoned, all packets supplied");
+        }
         RTPReceiver audio(receiver, true);
         std::vector<unsigned char> pendingAudio;
         const unsigned char *firstAudioStorage = nullptr;
