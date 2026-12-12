@@ -59,7 +59,7 @@ static bool metadata(CVPixelBufferRef a,CVPixelBufferRef b) {
     bool match=true;
     for(unsigned i=0;i<sizeof(keys)/sizeof(*keys);++i) {
         CFTypeRef x=CVBufferCopyAttachment(a,keys[i],NULL),y=CVBufferCopyAttachment(b,keys[i],NULL);
-        if(!x||!y||!CFEqual(x,y)) match=false;
+        if((x!=NULL)!=(y!=NULL)||(x&&y&&!CFEqual(x,y))) match=false;
         if(x)CFRelease(x); if(y)CFRelease(y);
     }
     return match;
@@ -106,7 +106,7 @@ static void padding(CVPixelBufferRef b,const char *label) {
     printf("%s visible=%zux%zu stride=%zu,%zu padding=%zu,%zu,%zu,%zu\n",label,
         CVPixelBufferGetWidth(b),CVPixelBufferGetHeight(b),CVPixelBufferGetBytesPerRowOfPlane(b,0),CVPixelBufferGetBytesPerRowOfPlane(b,1),l,r,t,d);
 }
-static uint64_t differences(CVPixelBufferRef a,CVPixelBufferRef b) {
+static uint64_t differences(CVPixelBufferRef a,CVPixelBufferRef b,uint64_t *planeDiff,unsigned *maxDiff) {
     unsigned w=(unsigned)CVPixelBufferGetWidth(a),h=(unsigned)CVPixelBufferGetHeight(a);
     if(!layout(b,w,h,CVPixelBufferGetPixelFormatType(a)))return UINT64_MAX;
     if(CVPixelBufferLockBaseAddress(a,kCVPixelBufferLock_ReadOnly))return UINT64_MAX;
@@ -118,10 +118,34 @@ static uint64_t differences(CVPixelBufferRef a,CVPixelBufferRef b) {
         const uint8_t *x=CVPixelBufferGetBaseAddressOfPlane(a,p),*y=CVPixelBufferGetBaseAddressOfPlane(b,p);
         size_t xs=CVPixelBufferGetBytesPerRowOfPlane(a,p),ys=CVPixelBufferGetBytesPerRowOfPlane(b,p);
         for(unsigned r=0;r<(p?h/2:h);++r)
-            if(memcmp(x+r*xs,y+r*ys,w))for(unsigned c=0;c<w;++c)n+=x[r*xs+c]!=y[r*ys+c];
+            if(memcmp(x+r*xs,y+r*ys,w))for(unsigned c=0;c<w;++c){
+                unsigned d=(unsigned)abs((int)x[r*xs+c]-(int)y[r*ys+c]);
+                n+=d!=0;planeDiff[p]+=d!=0;if(d>maxDiff[p])maxDiff[p]=d;
+            }
     }
     CVPixelBufferUnlockBaseAddress(b,kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(a,kCVPixelBufferLock_ReadOnly);return n;
+}
+static OSStatus copyVisible(CVPixelBufferRef a,CVPixelBufferRef b) {
+    unsigned w=(unsigned)CVPixelBufferGetWidth(a),h=(unsigned)CVPixelBufferGetHeight(a);
+    if(!layout(b,w,h,CVPixelBufferGetPixelFormatType(a)))return EINVAL;
+    CVReturn status=CVPixelBufferLockBaseAddress(a,kCVPixelBufferLock_ReadOnly);
+    if(status)return status;
+    status=CVPixelBufferLockBaseAddress(b,0);
+    if(!status) {
+        for(unsigned p=0;p<2;++p) {
+            const uint8_t *src=CVPixelBufferGetBaseAddressOfPlane(a,p);
+            uint8_t *dst=CVPixelBufferGetBaseAddressOfPlane(b,p);
+            size_t ss=CVPixelBufferGetBytesPerRowOfPlane(a,p),ds=CVPixelBufferGetBytesPerRowOfPlane(b,p);
+            for(unsigned r=0;r<(p?h/2:h);++r)memcpy(dst+r*ds,src+r*ss,w);
+        }
+        status=CVPixelBufferUnlockBaseAddress(b,0);
+    }
+    CVReturn unlocked=CVPixelBufferUnlockBaseAddress(a,kCVPixelBufferLock_ReadOnly);
+    if(status||unlocked)return status?status:unlocked;
+    CVBufferRemoveAllAttachments(b);
+    CVBufferPropagateAttachments(a,b);
+    return CVPixelBufferFillExtendedPixels(b);
 }
 static int compare(const void *a,const void *b) {
     double x=*(const double *)a,y=*(const double *)b;return (x>y)-(x<y);
@@ -133,9 +157,10 @@ static void stats(const char *label,double *a,unsigned n) {
         label,n,n%2?a[n/2]:(a[n/2-1]+a[n/2])/2,a[(95*n+99)/100-1],a[(99*n+99)/100-1],a[n-1]);
 }
 static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,unsigned bitrate,unsigned variant,const char *dir) {
-    bool fidelity=!strcmp(mode,"fidelity")||!strcmp(mode,"fidelity-propagate"),quality=!strcmp(mode,"quality")||!strcmp(mode,"quality-ll");
+    bool fidelity=!strncmp(mode,"fidelity",8),quality=!strcmp(mode,"quality")||!strcmp(mode,"quality-ll");
+    bool copy=!strcmp(mode,"copy")||!strcmp(mode,"fidelity-copy");
     bool hevc=quality,low=!hevc||!strcmp(mode,"quality-ll");
-    bool transfer=fidelity||!strcmp(mode,"transfer"),external=transfer||!strcmp(mode,"basic")||!strcmp(mode,"padded")||sw!=w||sh!=h;
+    bool transfer=!copy&&(fidelity||!strcmp(mode,"transfer")),external=transfer||copy||!strcmp(mode,"basic")||!strcmp(mode,"padded")||sw!=w||sh!=h;
     OSType fmt=variant==3?kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSMutableDictionary *spec=[@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
     if(low)spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl]=@YES;
@@ -191,14 +216,19 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
             s=CVPixelBufferPoolCreate(NULL,NULL,(__bridge CFDictionaryRef)a,&sourcePool);
             if(s||!sourcePool){printf("BLOCKED source pool=%d\n",s);return 2;}
         }
-        if(transfer){s=VTPixelTransferSessionCreate(NULL,&pixelTransfer);if(s||!pixelTransfer){printf("BLOCKED transfer=%d\n",s);return 2;}}
+        if(transfer){s=VTPixelTransferSessionCreate(NULL,&pixelTransfer);if(s||!pixelTransfer){printf("BLOCKED transfer=%d\n",s);return 2;}
+            if(!strcmp(mode,"fidelity-decimate")){
+                s=VTSessionSetProperty(pixelTransfer,kVTPixelTransferPropertyKey_DownsamplingMode,kVTDownsamplingMode_Decimate);
+                if(s){printf("BLOCKED downsampling mode=%d\n",s);return 2;}
+            }
+        }
         if(quality) {
             raw=fopen([[NSString stringWithUTF8String:dir] stringByAppendingPathComponent:@"source.yuv"].fileSystemRepresentation,"wb");
             wireFile=fopen([[NSString stringWithUTF8String:dir] stringByAppendingPathComponent:@"stream.mios"].fileSystemRepresentation,"wb");
             if(!raw||!wireFile)return 1;
         }
         unsigned submitted=0,skipped=0,metadataFailures=0,peakPending=0;
-        uint64_t mismatches=0,checked=0;
+        uint64_t mismatches=0,checked=0,planeDiff[2]={0};unsigned maxDiff[2]={0};
         double transferMS[Frames];
         unsigned count=fidelity?12:Frames;
         uint64_t begin=ns(),previousSubmit=0;
@@ -216,17 +246,19 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
             if(s||!layout(b,sw,sh,fmt)){if(b)CVPixelBufferRelease(b);printf("SOURCE creation=%d\n",s);return 1;}
             if(!submitted&&!checked)padding(b,"SOURCE");
             if(!fill(b,i,variant,raw)){CVPixelBufferRelease(b);return 1;}
+            if(!strcmp(mode,"fidelity-center"))CVBufferSetAttachment(b,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,kCVAttachmentMode_ShouldPropagate);
+            else if(!strcmp(mode,"fidelity-no-chroma"))CVBufferRemoveAttachment(b,kCVImageBufferChromaLocationTopFieldKey);
             uint64_t ready=ns();
-            if(transfer) {
+            if(transfer||copy) {
                 CVPixelBufferRef dst=NULL;
                 s=CVPixelBufferPoolCreatePixelBuffer(NULL,encoderPool,&dst);
                 if(s||!layout(dst,w,h,fmt)){if(dst)CVPixelBufferRelease(dst);CVPixelBufferRelease(b);return 1;}
                 if(!strcmp(mode,"fidelity-propagate"))CVBufferPropagateAttachments(b,dst);
-                s=VTPixelTransferSessionTransferImage(pixelTransfer,b,dst);
+                s=copy?copyVisible(b,dst):VTPixelTransferSessionTransferImage(pixelTransfer,b,dst);
                 if(s){printf("TRANSFER status=%d\n",s);CVPixelBufferRelease(b);CVPixelBufferRelease(dst);return 1;}
                 if(fidelity) {
                     transferMS[i]=(ns()-ready)/1e6;
-                    uint64_t diff=differences(b,dst);
+                    uint64_t diff=differences(b,dst,planeDiff,maxDiff);
                     if(diff==UINT64_MAX){CVPixelBufferRelease(b);CVPixelBufferRelease(dst);return 1;}
                     mismatches+=diff; checked+=(uint64_t)w*h*3/2;
                     metadataFailures+=!metadata(b,dst);
@@ -244,7 +276,8 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
         }
         if(fidelity){
             printf("FIDELITY frames=%u visible_bytes=%llu mismatches=%llu metadata_mismatches=%u\n",count,(unsigned long long)checked,(unsigned long long)mismatches,metadataFailures);
-            stats("transfer",transferMS,count);return 0;
+            printf("PLANE_DIFF Y=%llu UV=%llu max_Y=%u max_UV=%u\n",(unsigned long long)planeDiff[0],(unsigned long long)planeDiff[1],maxDiff[0],maxDiff[1]);
+            stats("transfer",transferMS,count);return copy&&(mismatches||metadataFailures)?1:0;
         }
         s=VTCompressionSessionCompleteFrames(session,kCMTimeInvalid);
         if(s){printf("COMPLETE status=%d\n",s);return 1;}
