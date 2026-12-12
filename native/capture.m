@@ -385,7 +385,9 @@ int captureSession(MIOSCaptureSettings *settings) {
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
     if (status) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
-    configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = sourceFormat;
+    configuration.size = receiver->visibleWidth == receiver->outputWidth && height == receiver->outputHeight ?
+        (CGSize){receiver->visibleWidth, height} : (CGSize){display->width, display->height};
+    configuration.pixelFormat = sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
     configuration.imagePoolSize = 3; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";

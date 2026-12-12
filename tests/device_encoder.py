@@ -1,6 +1,8 @@
 
 from pathlib import Path
-src=Path("native/capture.m").read_text()
+src=Path("native/capture.m").read_text().replace("""    configuration.size = receiver->visibleWidth == receiver->outputWidth && height == receiver->outputHeight ?
+        (CGSize){receiver->visibleWidth, height} : (CGSize){display->width, display->height};
+    configuration.pixelFormat = sourceFormat;""", """    configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = sourceFormat;""")
 def replace(before, after):
     global src
     assert src.count(before)==1, before
@@ -41,7 +43,7 @@ replace("    bool cancelled = frame->finished;","""    CVPixelBufferRef trialIma
     bool cancelled = frame->finished;""")
 replace("    if (source) CFRelease(source);","    if (source) CFRelease(source);\n    if (trialImage) CVPixelBufferRelease(trialImage);")
 replace("        int exportError = exportAccessUnit(sample, &frame->wire);",
-    "        if (trialQuality) verifyFixture(sample);\\n        int exportError = exportAccessUnit(sample, &frame->wire);")
+    "        if (trialQuality) verifyFixture(sample);\n        int exportError = exportAccessUnit(sample, &frame->wire);")
 replace("        } else ++completed;","        } else { ++completed; acknowledged=completed; }")
 replace("bool hevc = settings->hevc, lowLatency = !hevc;","bool hevc = settings->hevc, lowLatency = !hevc || trialLowLatency;")
 replace("    configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = sourceFormat;",'''    configuration.size = trialScaled ? (CGSize){receiver->visibleWidth, receiver->visibleHeight} : (CGSize){display->width, display->height};
