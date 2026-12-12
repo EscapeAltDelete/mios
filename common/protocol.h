@@ -5,7 +5,9 @@
 enum { MIOS_DATA = 1, MIOS_STATUS = 2, MIOS_EXIT = 3 };
 typedef struct { uint32_t type, size; } MIOSRecord;
 
-#define MIOS_CAPTURE_PROTOCOL 5u
+#define MIOS_CAPTURE_PROTOCOL 6u
+#define MIOS_CAPTURE_READY "CAPS1\n"
+#define MIOS_MAX_ENCODER_MODES 72u
 #define MIOS_FRAME_MAGIC UINT32_C(0x3530494d)
 #define MIOS_BOUNDARY_MAGIC UINT32_C(0x354f494d)
 #define MIOS_MAX_ACCESS_UNIT (64u * 1024u * 1024u)
@@ -36,6 +38,11 @@ typedef struct { uint32_t type, size; } MIOSRecord;
 typedef struct {
     uint64_t codec, height, fps, bitrate;
 } MIOSWireMode;
+
+typedef struct {
+    uint32_t version, width, height, maximum_fps, count, reserved;
+    MIOSWireMode modes[MIOS_MAX_ENCODER_MODES];
+} MIOSWireCapabilities;
 
 static inline bool MIOSModeIsValid(MIOSWireMode mode) {
     return (mode.codec == MIOS_CODEC_H264 || mode.codec == MIOS_CODEC_HEVC) &&
@@ -93,6 +100,7 @@ typedef struct {
 
 #ifdef __cplusplus
 static_assert(sizeof(MIOSWireFrame) == 80);
+static_assert(sizeof(MIOSWireCapabilities) == 2328);
 static_assert(sizeof(MIOSWireInput) == 32 && sizeof(MIOSWireInputFormat) == 24);
 static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32);
 #else

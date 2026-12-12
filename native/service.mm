@@ -349,8 +349,8 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     size_t sent = 0, written = 0;
     bool outputOpen = true, errorsOpen = true, networkOpen = true;
     bool finishInput = false, relayDiagnostics = false, statusLineOpen = false;
-    unsigned startup = channel == MIOS_VIDEO ? 2u : 0u;
-    unsigned formatRemaining = channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
+    unsigned formatRemaining = channel == MIOS_VIDEO ? sizeof MIOS_CAPTURE_READY - 1 + sizeof(MIOSWireCapabilities) :
+        channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
     std::unique_ptr<SecureRTP> security;
     std::unique_ptr<RTPSender> sender;
     if (dtls) { security = std::make_unique<SecureRTP>(dtls, true); sender = std::make_unique<RTPSender>(*security); }
@@ -436,10 +436,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                     continue;
                 }
                 unsigned at = 0;
-                if (startup) {
-                    while (at < static_cast<unsigned>(count) && startup) if (bytes[at++] == '\n') --startup;
-                    outgoing.copy(MIOS_DATA, bytes, at);
-                } else if (formatRemaining) {
+                if (formatRemaining) {
                     at = std::min(formatRemaining, static_cast<unsigned>(count)); formatRemaining -= at;
                     outgoing.copy(MIOS_DATA, bytes, at);
                 }
@@ -448,7 +445,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 uint64_t firstAudioFailure = 0;
                 unsigned audioFailures = 0;
                 int firstAudioError = 0;
-                while (!startup && !formatRemaining) {
+                while (!formatRemaining) {
                     size_t frameSize = media.frameSize();
                     if (!frameSize) break;
                     const auto *frameData = media.data();

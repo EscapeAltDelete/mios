@@ -30,9 +30,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --audio | --input\n"); return 2;
         }
         NSString *cache = argc >= 3 ? [NSString stringWithUTF8String:argv[2]] : nil;
-        if (writeAll("READY\n", 6)) return 1;
+        if (writeAll(MIOS_CAPTURE_READY, sizeof MIOS_CAPTURE_READY - 1)) return 1;
         const uint64_t caps=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (exportCapabilities(cache) || writeAll("\n", 1)) return 1;
+        if (exportCapabilities(cache)) return 1;
         if (argc==5) fprintf(stderr,"MIOS_TRIAL_WORKER {\"connection\":%llu,\"worker\":%llu,\"caps\":%llu}\n",
             strtoull(argv[4],NULL,10),(unsigned long long)(started-strtoull(argv[3],NULL,10)),
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-caps));

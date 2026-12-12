@@ -177,18 +177,6 @@ static HFONT headingFont(HWND window, HFONT body) {
     return font;
 }
 
-static std::string line(Transport &stream, size_t limit = 1048576) {
-    std::string value;
-    char c;
-    while (stream.read(&c, 1)) {
-        if (c == '\n') return value;
-        if (value.size() == limit) throw std::runtime_error("Oversized device response");
-        value += c;
-    }
-    throw std::runtime_error("Device response ended unexpectedly");
-}
-
-
 struct App;
 using Sessions = std::list<std::unique_ptr<App>>;
 static void openSession(Sessions &, Preferences, bool, int);
@@ -448,33 +436,33 @@ void App::stream(Preferences prefs) {
         Transport stream(prefs.connection, prefs.usb, MIOS_VIDEO, cancel.get(), errorLine, window);
         stream.setTimeout(15000);
         try {
-            if (line(stream, 64) != "READY") throw std::runtime_error("Unexpected native service startup response");
+            char ready[sizeof MIOS_CAPTURE_READY - 1];
+            stream.read(ready, sizeof ready);
+            if (std::memcmp(ready, MIOS_CAPTURE_READY, sizeof ready))
+                throw std::runtime_error("Update the iOS mios package to match this application before streaming");
             { std::lock_guard lock(errorMutex); lastError.clear(); }
             Video video(videoWindow, cancel.get(), &display);
-            auto capabilities = JsonObject::Parse(widen(line(stream)));
+            MIOSWireCapabilities capabilities{};
+            stream.read(&capabilities, sizeof capabilities);
             stream.setTimeout(0);
-            if (capabilities.GetNamedNumber(L"protocol_version", 0) != MIOS_CAPTURE_PROTOCOL)
+            if (capabilities.version != MIOS_CAPTURE_PROTOCOL)
                 throw std::runtime_error("Update the iOS mios package to match this application before streaming");
-            auto number = [](const JsonObject &object, const wchar_t *name, uint32_t maximum) {
-                double value = object.GetNamedNumber(name);
-                if (!std::isfinite(value) || value < 1 || value > maximum || value != static_cast<uint32_t>(value))
-                    throw std::runtime_error("Device reported an invalid capability value");
-                return static_cast<uint32_t>(value);
-            };
-            auto native = capabilities.GetNamedObject(L"display");
-            unsigned maximumFPS = number(native, L"maximum_fps", INT32_MAX);
-            unsigned nativeWidth = number(native, L"native_width", UINT16_MAX - 1), nativeHeight = number(native, L"native_height", UINT16_MAX - 1);
+            if (capabilities.width < 2 || capabilities.height < 2 ||
+                capabilities.width >= UINT16_MAX || capabilities.height >= UINT16_MAX ||
+                !capabilities.maximum_fps || capabilities.maximum_fps > INT32_MAX ||
+                capabilities.count > MIOS_MAX_ENCODER_MODES || capabilities.reserved)
+                throw std::runtime_error("Device reported invalid display capabilities");
             std::vector<Mode> available;
-            for (auto entry : capabilities.GetNamedArray(L"encoders")) {
-                auto item = entry.GetObject();
-                if (!item.GetNamedBoolean(L"available")) continue;
-                Mode mode{number(item, L"codec", UINT32_MAX), number(item, L"width", UINT16_MAX - 1), number(item, L"height", UINT16_MAX - 1),
-                    number(item, L"fps", maximumFPS), number(item, L"bitrate", UINT32_MAX)};
-                if (!MIOSModeIsValid(mode.wire()) || mode.width < 2 || mode.width > nativeWidth || mode.height > nativeHeight ||
-                    number(item, L"coded_width", UINT16_MAX - 1) != MIOSCodedDimension(mode.width) ||
-                    number(item, L"coded_height", UINT16_MAX - 1) != MIOSCodedDimension(mode.height))
+            available.reserve(capabilities.count);
+            for (unsigned i = 0; i < capabilities.count; ++i) {
+                const auto &wire = capabilities.modes[i];
+                if (!MIOSModeIsValid(wire) || wire.height > capabilities.height || wire.fps > capabilities.maximum_fps)
                     throw std::runtime_error("Device reported an invalid encoded geometry or codec");
-                available.push_back(mode);
+                unsigned height = static_cast<unsigned>(wire.height);
+                unsigned width = MIOSScaledWidth(capabilities.width, capabilities.height, height);
+                if (width < 2) throw std::runtime_error("Device reported an invalid encoded width");
+                available.push_back({static_cast<uint32_t>(wire.codec), width, height,
+                    static_cast<unsigned>(wire.fps), static_cast<unsigned>(wire.bitrate)});
             }
             MIOSWireFrame initial{};
             try {

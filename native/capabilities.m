@@ -64,11 +64,12 @@ int exportCapabilities(NSString *cachePath) {
             cacheKey = @[@MIOS_COMMIT, @(model), @(build), @(display->width), @(display->height), @(display->maximumFPS)];
             NSDictionary *cached = [NSDictionary dictionaryWithContentsOfFile:cachePath];
             NSData *response = cached[@"response"];
-            if ([cacheKey isEqual:cached[@"key"]] && [response isKindOfClass:NSData.class] && response.length)
+            if ([cacheKey isEqual:cached[@"key"]] && [response isKindOfClass:NSData.class] && response.length == sizeof(MIOSWireCapabilities))
                 return writeAll(response.bytes, response.length);
         }
     }
-    NSMutableArray *encoders = [NSMutableArray array];
+    MIOSWireCapabilities result = { .version=MIOS_CAPTURE_PROTOCOL, .width=display->width,
+        .height=display->height, .maximum_fps=display->maximumFPS };
     bool complete = true;
     OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSArray *heights = [[NSOrderedSet orderedSetWithArray:@[@(display->height), @(MAX(2u, display->height * 2 / 3) & ~1u), @(MAX(2u, display->height * 4 / 9) & ~1u)]] array];
@@ -96,8 +97,7 @@ int exportCapabilities(NSString *cachePath) {
         int32_t outputHeight = (int32_t)MIOSCodedDimension(visibleHeight), outputWidth = (int32_t)MIOSCodedDimension(visibleWidth);
         OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, outputWidth, outputHeight, codec.unsignedIntValue,
             (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, NULL, NULL, &session);
-        NSMutableDictionary *entry = [@{@"codec":codec, @"create_status":@(status), @"requested_pixel_format":@(sourceFormat),
-            @"width":@(visibleWidth), @"height":height, @"coded_width":@(outputWidth), @"coded_height":@(outputHeight), @"fps":fps, @"bitrate":bitrate, @"low_latency":@(lowLatency), @"available":@NO, @"hardware_required":@YES} mutableCopy];
+        bool available = false;
         if (!status) {
             NSMutableDictionary *properties = [@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
                 (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
@@ -108,33 +108,27 @@ int exportCapabilities(NSString *cachePath) {
             NSDictionary *transfer = encoderTransferProperties(visibleWidth, visibleHeight);
             if (transfer) properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = transfer;
             status = VTSessionSetProperties(session, (__bridge CFDictionaryRef)properties);
-            entry[@"configure_status"] = @(status);
             if (!status) status = VTCompressionSessionPrepareToEncodeFrames(session);
-            entry[@"prepare_status"] = @(status);
             CFTypeRef hardware = NULL;
             OSStatus propertyStatus = VTSessionCopyProperty(session, *usingHardware,
                 kCFAllocatorDefault, &hardware);
-            entry[@"hardware_property_status"] = @(propertyStatus);
             bool accelerated = !propertyStatus && hardware && CFEqual(hardware, kCFBooleanTrue);
-            entry[@"hardware_accelerated"] = hardware ? CFBridgingRelease(hardware) : [NSNull null];
-            entry[@"available"] = !status && (accelerated || (lowLatency && propertyStatus == kVTPropertyNotSupportedErr)) ? @YES : @NO;
-            CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
-            entry[@"source_pool_present"] = @(pool != NULL);
+            if (hardware) CFRelease(hardware);
+            available = !status && (accelerated || (lowLatency && propertyStatus == kVTPropertyNotSupportedErr));
         }
         if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
-        complete &= [entry[@"available"] boolValue];
-        [encoders addObject:entry];
+        complete &= available;
+        if (available) {
+            if (result.count == MIOS_MAX_ENCODER_MODES) return 1;
+            result.modes[result.count++] = (MIOSWireMode){codec.unsignedIntValue, visibleHeight, fps.unsignedIntValue, bitrate.unsignedIntValue};
+        }
     } }
-    NSError *error = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"protocol_version":@(MIOS_CAPTURE_PROTOCOL), @"display":@{@"native_width":@(display->width), @"native_height":@(display->height), @"maximum_fps":@(display->maximumFPS)},
-        @"hardware_requirement_exported":@(requireHardware != NULL),
-        @"hardware_status_exported":@(usingHardware != NULL), @"encoders":encoders} options:0 error:&error];
-    if (!data) { fprintf(stderr, "Encoder capability serialization failed: %s\n", error.description.UTF8String); return 1; }
     // A failed probe can reflect temporary hardware contention rather than a missing mode.
-    if (cacheKey && complete && encoders.count &&
-        ![@{@"key":cacheKey, @"response":data} writeToURL:[NSURL fileURLWithPath:cachePath] error:NULL])
+    if (cacheKey && complete && result.count &&
+        ![@{@"key":cacheKey, @"response":[NSData dataWithBytes:&result length:sizeof result]}
+            writeToURL:[NSURL fileURLWithPath:cachePath] error:NULL])
         fprintf(stderr, "MIOS_INFO Could not save encoder capability cache\n");
-    int status = writeAll(data.bytes, data.length);
+    int status = writeAll(&result, sizeof result);
     if (status) { fprintf(stderr, "Encoder capability export: %s\n", strerror(status)); return 1; }
     return 0;
 }
