@@ -1,7 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <signal.h>
-#import <sys/resource.h>
-#import <time.h>
 #import "capture.h"
 #import <string.h>
 
@@ -30,15 +28,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --audio | --input\n"); return 2;
         }
         NSString *cache = argc == 3 ? [NSString stringWithUTF8String:argv[2]] : nil;
-        if (writeAll("READY\n", 6)) return 1;
-        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (exportCapabilities(cache) || writeAll("\n", 1)) return 1;
-        struct rusage usage;
-        if (!getrusage(RUSAGE_SELF,&usage))
-            fprintf(stderr,"MIOS_STARTUP_NATIVE {\"capability_ns\":%llu,\"cpu_us\":%llu,\"peak_bytes\":%llu}\n",
-                (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start),
-                (unsigned long long)(usage.ru_utime.tv_sec+usage.ru_stime.tv_sec)*1000000+usage.ru_utime.tv_usec+usage.ru_stime.tv_usec,
-                (unsigned long long)usage.ru_maxrss);
+        if (writeAll("READY\n", 6) || exportCapabilities(cache) || writeAll("\n", 1)) return 1;
         MIOSWireMode mode;
         int initial = readInitialMode(&mode);
         if (initial) { fprintf(stderr, "Initial capture mode: %s (%d)\n", strerror(initial), initial); return 1; }
