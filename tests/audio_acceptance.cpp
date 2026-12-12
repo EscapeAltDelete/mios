@@ -390,7 +390,7 @@ int wmain(int argc, wchar_t **argv) {
                 } catch (const std::runtime_error &error) {
                     std::fprintf(stderr, "%s\n", error.what());
                 }
-                constexpr size_t window = captureRate / 20, step = captureRate / 100;
+                constexpr size_t window = captureRate * 6 / 100, step = captureRate / 100;
                 for (size_t frame = 0; frame + window <= gapRuns.back(); frame += step) {
                     try {
                         validateTones(tail.subspan(frame * 2, window * 2), window);
