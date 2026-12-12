@@ -26,12 +26,19 @@ jobs:
           plutil -insert platform-application -bool YES out/udp-probe.entitlements
           codesign --force --sign - --timestamp=none --entitlements out/udp-probe.entitlements out/udp-batch-probe
           codesign --verify --strict out/udp-batch-probe
-          (cd out && shasum -a 256 udp-batch-probe > udp-batch-probe.sha256)
+          mkdir -p out/pack/control out/pack/payload/usr/libexec
+          install -m 755 out/udp-batch-probe out/pack/payload/usr/libexec/mios-udp-batch-probe
+          printf '%s\n' 'Package: com.escapealtdelete.mios.udp-batch-probe' 'Version: 1.0' 'Architecture: iphoneos-arm64e' 'Maintainer: EscapeAltDelete' 'Description: Synthetic UDP loopback benchmark' > out/pack/control/control
+          printf '2.0\n' > out/pack/debian-binary
+          tar -cJf out/pack/control.tar.xz -C out/pack/control ./control
+          tar -cJf out/pack/data.tar.xz -C out/pack/payload ./usr
+          (cd out/pack && ar -rc ../udp-batch-probe.deb debian-binary control.tar.xz data.tar.xz)
+          (cd out && shasum -a 256 udp-batch-probe.deb > udp-batch-probe.deb.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ios-udp-batch-probe
           path: |
-            out/udp-batch-probe
-            out/udp-batch-probe.sha256
+            out/udp-batch-probe.deb
+            out/udp-batch-probe.deb.sha256
           if-no-files-found: error
           retention-days: 1
