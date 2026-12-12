@@ -120,7 +120,7 @@ static void measureReset() {
 
 static constexpr unsigned captureRate = 44100;
 static constexpr float loopbackGain = .02f;
-static constexpr float gapLoopbackGain = .002f;
+static constexpr float gapLoopbackGain = .005f;
 static constexpr std::array<unsigned, 2> frequencies{440, 660};
 
 static std::array<double, 4> validateTones(const std::vector<float> &recording, size_t expectedFrames) {
@@ -158,7 +158,8 @@ static std::array<double, 4> validateTones(const std::vector<float> &recording, 
             double leakage = 2 * std::hypot(sine[1 - channel], cosine[1 - channel]) / windowSize;
             double residual = energy / windowSize - (wanted * wanted + leakage * leakage) / 2;
             if (!std::isfinite(residual) || std::abs(wanted - .25) > .035 || leakage > .018 || residual > .03 * .03)
-                throw std::runtime_error("Loopback tone level, channel separation or continuity differs from the fixture");
+                throw std::runtime_error("Loopback tone differs from the fixture, amplitude " + std::to_string(wanted) +
+                    ", leakage " + std::to_string(leakage) + ", residual power " + std::to_string(residual));
             amplitudes[channel * 2 + channel] += wanted;
             amplitudes[channel * 2 + 1 - channel] += leakage;
         }
