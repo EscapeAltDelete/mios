@@ -64,6 +64,10 @@ static int worker() {
     });
     for(unsigned seq=0;seq<units;++seq) {
         {std::unique_lock guard(lock);changed.wait(guard,[&]{return seq<acked+2;});}
+        if(seq==8) {
+            MIOSWireFrame boundary{};boundary.magic=MIOS_BOUNDARY_MAGIC;boundary.sequence=seq;
+            exact(STDOUT_FILENO,&boundary,sizeof boundary,true);
+        }
         MIOSWireFrame frame{};
         frame.magic=MIOS_FRAME_MAGIC;frame.bytes=size;frame.sequence=seq;
         frame.codec=MIOS_CODEC_H264;frame.width=frame.visible_width=1620;
