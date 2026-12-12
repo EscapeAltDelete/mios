@@ -152,7 +152,7 @@ class Video {
 
 public:
     bool measure = false;
-    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; bool rendered = false; } timing;
+    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0, presentWait = 0; bool rendered = false; } timing;
     uint64_t presentationCalls = 0;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
     uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0, gpuQueryCreations = 0;
@@ -299,6 +299,7 @@ public:
     void redraw() { if (displayed->buf[0]) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
     HANDLE completionEvent() const { return completed.Get(); }
     HRESULT presentationStatistics(DXGI_FRAME_STATISTICS &statistics) const { return swap->GetFrameStatistics(&statistics); }
+    HRESULT lastPresentCount(UINT &count) const { return swap->GetLastPresentCount(&count); }
     uint64_t completionDeadline() const { return fenceDeadline; }
     bool gpuComplete() const {
         uint64_t value = fence->GetCompletedValue();
