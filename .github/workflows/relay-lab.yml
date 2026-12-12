@@ -1,0 +1,81 @@
+name: Hosted relay lifecycle and diagnostic validation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/relay-lab.yml']
+permissions:
+  contents: read
+jobs:
+  native-relay:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated actual-source variants
+        run: |
+          root="$HOME/Downloads/mios/relay-lab"
+          mkdir -p "$root"
+          python3 tests/relay_lab.py "$root"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: host-security
+        with:
+          path: ~/Downloads/mios/security/install
+          key: macos15-arm64-security-relay-openssl3.5.9-libsrtp2.8.1-v1
+      - name: Build pinned macOS OpenSSL and SRTP dependencies
+        run: python3 "$HOME/Downloads/mios/relay-lab/dependencies.py" macos
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.host-security.outputs.cache-hit != 'true'
+        with:
+          path: ~/Downloads/mios/security/install
+          key: macos15-arm64-security-relay-openssl3.5.9-libsrtp2.8.1-v1
+      - name: Compile actual-source relay variants
+        run: |
+          root="$HOME/Downloads/mios/relay-lab"
+          security="$HOME/Downloads/mios/security/install"
+          cp "$root/bridge.inc" "$root/baseline.inc"
+          for variant in baseline separated byte-full combined; do
+            if [ "$variant" = byte-full ]; then
+              python3 tests/rtp_candidate.py
+              python3 - <<'PY'
+          from pathlib import Path
+          p=Path('native/relay.h')
+          s=p.read_text();needle='    size_t frameSize() const {'
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,'    size_t available() const { return end-begin; }\n'+needle))
+          PY
+            fi
+            cp "$root/$variant.inc" "$root/bridge.inc"
+            xcrun --sdk macosx clang++ -arch arm64 -std=c++17 -O2 -Wno-deprecated-declarations -I"$root" -I"$security/include" tests/relay_lab.cpp -L"$security/lib" -lsrtp2 -lssl -lcrypto -o "$root/$variant"
+          done
+      - name: Compare native incremental transmission and TLS status independence
+        run: |
+          cd "$HOME/Downloads/mios/relay-lab"
+          python3 -u - <<'PY'
+          import math, re, statistics, subprocess
+          from pathlib import Path
+          import os, signal
+          for variant,case in [('baseline','diagnostics'),('separated','diagnostics'),('combined','diagnostics'),('combined','failure'),('combined','disconnect'),('combined','signal')]:
+              print('TRIAL',variant,case,flush=True)
+              p=subprocess.Popen([str(Path(variant).resolve()),case],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+              try:
+                  output,_=p.communicate(timeout=16)
+              except subprocess.TimeoutExpired:
+                  os.killpg(p.pid,signal.SIGKILL)
+                  output,_=p.communicate(timeout=2)
+                  print(output,flush=True)
+                  raise
+              print(output,flush=True)
+              assert p.returncode==0
+              if case in ('disconnect','signal'):
+                  assert 'CANCEL_WORKER_REAPED' in output and 'LAB_FIRST 0 ' in output
+                  assert 'LAB_SEND ' not in output and 'UNEXPECTED_PARTIAL_CREDIT' not in output
+              elif case=='diagnostics':
+                  assert 'STATUS_LINES 128' in output and 'LAB_CONTROL words=8 recovery=0 diagnostics=1' in output
+                  assert int(re.search(r'DIAGNOSTIC_LINES (\d+)',output)[1])>0
+              else:
+                  assert 'LAB_CONTROL words=8 recovery=1 diagnostics=0' in output
+          PY
