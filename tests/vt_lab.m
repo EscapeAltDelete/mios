@@ -166,14 +166,14 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
         }
         if(!s)s=VTCompressionSessionPrepareToEncodeFrames(session);
         if(s){printf("BLOCKED configuration=%d\n",s);return 2;}
-        CFTypeRef hardware=NULL,id=NULL;
+        CFTypeRef hardware=NULL,encoderID=NULL;
         s=VTSessionCopyProperty(session,kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,NULL,&hardware);
         bool hw=!s&&hardware&&CFEqual(hardware,kCFBooleanTrue);
         if(hardware)CFRelease(hardware);
         if(!hw&&(!low||s!=kVTPropertyNotSupportedErr)){printf("BLOCKED hardware=%d\n",s);return 2;}
-        VTSessionCopyProperty(session,kVTCompressionPropertyKey_EncoderID,NULL,&id);
-        NSLog(@"ENCODER %@ hardware_query=%d confirmed=%d",id?(__bridge id)id:@"unknown",s,hw);
-        if(id)CFRelease(id);
+        VTSessionCopyProperty(session,kVTCompressionPropertyKey_EncoderID,NULL,&encoderID);
+        NSLog(@"ENCODER %@ hardware_query=%d confirmed=%d",encoderID?(__bridge id)encoderID:@"unknown",s,hw);
+        if(encoderID)CFRelease(encoderID);
         CVPixelBufferPoolRef encoderPool=VTCompressionSessionGetPixelBufferPool(session);
         if(!encoderPool){puts("BLOCKED encoder pool");return 2;}
         CVPixelBufferRef inspect=NULL;
