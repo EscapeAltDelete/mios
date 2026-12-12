@@ -1,6 +1,5 @@
 #import "../native/capture.h"
 #import <VideoToolbox/VideoToolbox.h>
-#import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <errno.h>
@@ -8,6 +7,10 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+
+extern size_t IOSurfaceGetAllocSize(IOSurfaceRef);
+extern size_t IOSurfaceGetBytesPerRowOfPlane(IOSurfaceRef,size_t);
+extern size_t IOSurfaceGetBytesPerElementOfPlane(IOSurfaceRef,size_t);
 
 static bool trialCopy, trialScaled, trialLowLatency, trialPending;
 static struct Measurement {
