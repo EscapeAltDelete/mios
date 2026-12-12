@@ -5,6 +5,7 @@
 #include "control.h"
 #include "trace.h"
 #include <windowsx.h>
+#include <psapi.h>
 #include <ws2tcpip.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -371,6 +372,21 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(nativeCounter(values, L"delivered"), "delivered"));
                 }
             }
+            constexpr std::string_view nativeStartup = "MIOS_STARTUP_NATIVE ";
+            constexpr std::string_view encoderStartup = "MIOS_STARTUP_ENCODER ";
+            if (TraceLoggingProviderEnabled(trace,5,AVTimingKeyword)) {
+                if (text.starts_with(nativeStartup)) {
+                    auto values=JsonObject::Parse(widen(text.substr(nativeStartup.size())));
+                    TraceLoggingWrite(trace,"StartupNative",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(values,L"capability_ns"),"caps"),
+                        TraceLoggingUInt64(nativeCounter(values,L"cpu_us"),"cpu"),
+                        TraceLoggingUInt64(nativeCounter(values,L"peak_bytes"),"peak"),TraceLoggingUInt32(0,"marker"));
+                } else if (text.starts_with(encoderStartup)) {
+                    auto values=JsonObject::Parse(widen(text.substr(encoderStartup.size())));
+                    TraceLoggingWrite(trace,"StartupEncoder",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(values,L"prepare_ns"),"prepare"),TraceLoggingUInt32(1,"marker"));
+                }
+            }
             constexpr std::string_view clockPrefix = "MIOS_CLOCK {\"client_ns\":";
             if (text.starts_with(clockPrefix)) {
                 uint64_t echoed = 0;
@@ -420,13 +436,28 @@ void App::stream(Preferences prefs) {
                 (text.rfind("Encoder run failed:", 0) != 0 || lastError.empty())) lastError = text;
         };
         post(L"Connecting to native mios service…");
+        struct Startup { uint64_t start, ready, caps, gpu, validated, first; } timing{};
+        auto cpuNS = [] {
+            FILETIME created{}, exited{}, kernel{}, user{};
+            GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+            return 100 * (((uint64_t{kernel.dwHighDateTime} << 32) | kernel.dwLowDateTime) +
+                ((uint64_t{user.dwHighDateTime} << 32) | user.dwLowDateTime));
+        };
+        uint64_t initialCPU = cpuNS();
+        timing.start = clockNS();
+        wchar_t variant[2]{};
+        const unsigned trial = GetEnvironmentVariableW(L"MIOS_STARTUP_TRIAL",variant,2)==1 && variant[0]>=L'0' && variant[0]<=L'3' ?
+            static_cast<unsigned>(variant[0]-L'0') : 3;
         Transport stream(prefs.connection, prefs.usb, MIOS_VIDEO, cancel.get(), errorLine, window);
         stream.setTimeout(15000);
         try {
             if (line(stream, 64) != "READY") throw std::runtime_error("Unexpected native service startup response");
             { std::lock_guard lock(errorMutex); lastError.clear(); }
-            Video video(videoWindow, cancel.get(), &display);
+            timing.ready = clockNS();
+            std::optional<Video> holder;
+            if (trial & 1) { holder.emplace(videoWindow,cancel.get(),&display); timing.gpu=clockNS(); }
             auto capabilities = JsonObject::Parse(widen(line(stream)));
+            timing.caps = clockNS();
             stream.setTimeout(0);
             if (capabilities.GetNamedNumber(L"protocol_version", 0) != MIOS_CAPTURE_PROTOCOL)
                 throw std::runtime_error("Update the iOS mios package to match this application before streaming");
@@ -451,6 +482,8 @@ void App::stream(Preferences prefs) {
                     throw std::runtime_error("Device reported an invalid encoded geometry or codec");
                 available.push_back(mode);
             }
+            if (!holder) { holder.emplace(videoWindow,cancel.get(),&display); timing.gpu=clockNS(); }
+            Video &video = *holder;
             MIOSWireFrame initial{};
             try {
                 auto preference = [&](const Mode &mode) {
@@ -471,10 +504,10 @@ void App::stream(Preferences prefs) {
                 if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
                 auto preferred = std::max_element(available.begin(), available.end(), [&](const Mode &a, const Mode &b) { return preference(a) < preference(b); });
                 for (const auto &mode : available) {
-                    if (mode.codec != preferred->codec || mode.width != preferred->width || mode.height != preferred->height)
+                    if (!(trial & 2) || mode.codec != preferred->codec || mode.width != preferred->width || mode.height != preferred->height)
                         probeDecoder(mode);
                 }
-                probeDecoder(*preferred);
+                if (trial & 2) probeDecoder(*preferred);
                 std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.width, mode.height}); });
                 if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
                 video.drain();
@@ -484,6 +517,7 @@ void App::stream(Preferences prefs) {
                 if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
+                timing.validated = clockNS();
                 stream.write(modeMessage, sizeof modeMessage);
                 const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
                 video.measure = diagnostics;
@@ -549,6 +583,18 @@ void App::stream(Preferences prefs) {
                     if (!gpuPending) return;
                     video.waitForGPU();
                     const auto &source = pending[decoded % 2];
+                    if (!decoded && TraceLoggingProviderEnabled(trace,5,AVTimingKeyword)) {
+                        timing.first=clockNS();
+                        PROCESS_MEMORY_COUNTERS memory{};
+                        K32GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof memory);
+                        TraceLoggingWrite(trace,"StartupTrial",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                            TraceLoggingUInt64(timing.start,"start"),TraceLoggingUInt64(timing.ready,"ready"),
+                            TraceLoggingUInt64(timing.caps,"caps"),TraceLoggingUInt64(timing.gpu,"gpu"),
+                            TraceLoggingUInt64(timing.validated,"validated"),TraceLoggingUInt64(timing.first,"first"),
+                            TraceLoggingUInt64(cpuNS()-initialCPU,"cpu"),TraceLoggingUInt64(memory.WorkingSetSize,"working_set"),
+                            TraceLoggingUInt64(memory.PeakWorkingSetSize,"peak_working_set"),TraceLoggingUInt32(trial,"variant"),
+                            TraceLoggingUInt8(prefs.usb,"usb"));
+                    }
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
                         post(L"Connected");
