@@ -71,8 +71,7 @@ int exportCapabilities(NSString *cachePath) {
     MIOSWireCapabilities result = { .version=MIOS_CAPTURE_PROTOCOL, .width=display->width,
         .height=display->height, .maximum_fps=display->maximumFPS };
     bool complete = true;
-    OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    NSArray *heights = [[NSOrderedSet orderedSetWithArray:@[@(display->height), @(MAX(2u, display->height * 2 / 3) & ~1u), @(MAX(2u, display->height * 4 / 9) & ~1u)]] array];
+    NSOrderedSet *heights = [NSOrderedSet orderedSetWithArray:@[@(display->height), @(MAX(2u, display->height * 2 / 3) & ~1u), @(MAX(2u, display->height * 4 / 9) & ~1u)]];
     NSMutableOrderedSet *rates = [NSMutableOrderedSet orderedSetWithArray:@[@(display->maximumFPS), @(MAX(1u, display->maximumFPS / 2))]];
     if (display->maximumFPS > 30) [rates addObject:@30];
     NSMutableArray *bitrates = [NSMutableArray arrayWithArray:@[@10000000, @20000000, @40000000]];
@@ -80,18 +79,18 @@ int exportCapabilities(NSString *cachePath) {
     if (estimate > 40000000 && estimate <= UINT32_MAX) [bitrates addObject:@(estimate / 1000000 * 1000000)];
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
+    const CFStringRef *lowLatencyKey = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
     if (requireHardware && usingHardware) for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
-    for (NSNumber *height in heights) for (NSNumber *fps in rates.array) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
+    for (NSNumber *height in heights) for (NSNumber *fps in rates) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
         VTCompressionSessionRef session = NULL;
         bool lowLatency = codec.unsignedIntValue == kCMVideoCodecType_H264;
         NSMutableDictionary *specification = [@{(__bridge NSString *)*requireHardware:@YES} mutableCopy];
         if (lowLatency) {
-            const CFStringRef *key = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
-            if (!key) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
-            specification[(__bridge NSString *)*key] = @YES;
+            if (!lowLatencyKey) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
+            specification[(__bridge NSString *)*lowLatencyKey] = @YES;
         }
-        NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(sourceFormat),
-            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
         unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
         if (visibleWidth < 2) continue;
         int32_t outputHeight = (int32_t)MIOSCodedDimension(visibleHeight), outputWidth = (int32_t)MIOSCodedDimension(visibleWidth);
@@ -104,7 +103,7 @@ int exportCapabilities(NSString *cachePath) {
                 (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:fps,
                 (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:fps,
                 (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:bitrate,
-                (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(codec.unsignedIntValue == kCMVideoCodecType_H264 ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)} mutableCopy];
+                (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(lowLatency ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)} mutableCopy];
             NSDictionary *transfer = encoderTransferProperties(visibleWidth, visibleHeight);
             if (transfer) properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = transfer;
             status = VTSessionSetProperties(session, (__bridge CFDictionaryRef)properties);

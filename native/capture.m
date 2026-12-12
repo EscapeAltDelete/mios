@@ -108,7 +108,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     dispatch_queue_t outputQueue;
     VTCompressionSessionRef session;
     MIOSEncodeFrame frames[2];
-    unsigned outputWidth, outputHeight, visibleWidth, visibleHeight, inFlight, bitrate, expectedFPS;
+    unsigned outputWidth, outputHeight, visibleWidth, visibleHeight, inFlight, expectedFPS;
     const MIOSNativeDisplay *display;
     uint64_t submitted, completed, acknowledged, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
     MIOSCaptureSettings *settings;
@@ -188,14 +188,15 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         CFTypeRef primaries = description ? CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_ColorPrimaries) : NULL;
         CFTypeRef transfer = description ? CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_TransferFunction) : NULL;
         CFTypeRef matrix = description ? CMFormatDescriptionGetExtension(description, kCMFormatDescriptionExtension_YCbCrMatrix) : NULL;
+        bool srgb = transfer && CFEqual(transfer, kCVImageBufferTransferFunction_sRGB);
         if (!primaries || !transfer || !matrix || !CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_709_2) ||
             !CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ||
-            (!CFEqual(transfer, kCVImageBufferTransferFunction_sRGB) && !CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_709_2))) {
+            (!srgb && !CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_709_2))) {
             fprintf(stderr, "Unsupported display source colour metadata\n");
             colorStatus = kCMSampleBufferError_InvalidMediaFormat;
         } else {
             frame->wire.color_primaries = 1;
-            frame->wire.transfer_function = CFEqual(transfer, kCVImageBufferTransferFunction_sRGB) ? 13 : 1;
+            frame->wire.transfer_function = srgb ? 13 : 1;
             frame->wire.ycbcr_matrix = 1;
             if (frame->wire.sequence == sequenceBase) {
                 colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
@@ -296,7 +297,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 }
 // Control methods hold condition, releasing it only while a VT API call is active.
 - (void)applyBitrate:(unsigned)value {
-    if (value != bitrate) {
+    if (value != settings->bitrate) {
         while (submitting && !error) [condition wait];
         if (error) return;
         submitting = true;
@@ -306,13 +307,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         [condition lock];
         submitting = false;
         if (changed && !error) error = changed;
-        if (!changed) bitrate = value;
+        if (!changed) settings->bitrate = value;
         [condition broadcast];
         if (changed) return;
     }
-    settings->bitrate = bitrate;
-    unsigned applied = bitrate;
-    dispatch_async(outputQueue, ^{ fprintf(stderr, "MIOS_BITRATE {\"bitrate\":%u}\n", applied); });
+    dispatch_async(outputQueue, ^{ fprintf(stderr, "MIOS_BITRATE {\"bitrate\":%u}\n", value); });
 }
 - (void)applyMode:(MIOSWireMode)mode {
     if (error) return;
@@ -342,7 +341,6 @@ int captureSession(MIOSCaptureSettings *settings) {
         fprintf(stderr, "Requested mode exceeds native display capabilities\n"); return 1;
     }
     MIOSVideoEncoder *receiver = [MIOSVideoEncoder new];
-    receiver->bitrate = bitrate;
     receiver->expectedFPS = fps;
     receiver->settings = settings;
     receiver->sequenceBase = settings->sequence;
