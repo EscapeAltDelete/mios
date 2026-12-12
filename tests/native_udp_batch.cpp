@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -51,10 +52,12 @@ struct Sample {
 };
 }
 
-int main() {
+int main(int argc, char **argv) {
     try {
         auto sendBatch = reinterpret_cast<SendBatch>(dlsym(RTLD_DEFAULT, "sendmsg_x"));
         if (!sendBatch) { std::puts("sendmsg_x=unavailable"); return 0; }
+        const bool wifi = argc == 2;
+        check(argc <= 2, "Invalid probe arguments");
         Socket receiver, sender;
         sockaddr_in local{};
         local.sin_len = sizeof local;
@@ -62,10 +65,28 @@ int main() {
         local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socklen_t length = sizeof local;
         int buffer = 256 * 1024;
-        check(setsockopt(receiver.fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer) == 0, "Set fixture receive buffer");
-        check(bind(receiver.fd, reinterpret_cast<sockaddr *>(&local), length) == 0 &&
-            getsockname(receiver.fd, reinterpret_cast<sockaddr *>(&local), &length) == 0 &&
-            connect(sender.fd, reinterpret_cast<sockaddr *>(&local), length) == 0, "Connect benchmark UDP loopback");
+        if (wifi) {
+            in_addr expected{};
+            check(inet_pton(AF_INET, argv[1], &expected) == 1, "Invalid fixture peer address");
+            local.sin_addr.s_addr = htonl(INADDR_ANY);
+            timeval receiveTimeout{0, 400000};
+            check(setsockopt(sender.fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, sizeof receiveTimeout) == 0 &&
+                bind(sender.fd, reinterpret_cast<sockaddr *>(&local), length) == 0 &&
+                getsockname(sender.fd, reinterpret_cast<sockaddr *>(&local), &length) == 0, "Bind scoped UDP fixture");
+            std::printf("ready_port=%u\n", ntohs(local.sin_port));
+            std::fflush(stdout);
+            sockaddr_in peer{};
+            unsigned char marker = 0;
+            length = sizeof peer;
+            check(recvfrom(sender.fd, &marker, sizeof marker, 0, reinterpret_cast<sockaddr *>(&peer), &length) == 1 &&
+                marker == 1 && peer.sin_addr.s_addr == expected.s_addr &&
+                connect(sender.fd, reinterpret_cast<sockaddr *>(&peer), length) == 0, "Authenticate fixture source address");
+        } else {
+            check(setsockopt(receiver.fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof buffer) == 0, "Set fixture receive buffer");
+            check(bind(receiver.fd, reinterpret_cast<sockaddr *>(&local), length) == 0 &&
+                getsockname(receiver.fd, reinterpret_cast<sockaddr *>(&local), &length) == 0 &&
+                connect(sender.fd, reinterpret_cast<sockaddr *>(&local), length) == 0, "Connect benchmark UDP loopback");
+        }
         std::array<std::array<unsigned char, packetCapacity>, capacity> packets;
         std::array<iovec, capacity> vectors{};
         std::array<BatchMessage, capacity> messages{};
@@ -76,6 +97,11 @@ int main() {
             messages[i].vectorCount = 1;
         }
         auto receive = [&](unsigned count) {
+            if (wifi) {
+                unsigned char received = 0;
+                check(recv(sender.fd, &received, sizeof received, 0) == 1 && received == count, "Remote fixture did not verify every datagram");
+                return;
+            }
             std::array<unsigned char, packetCapacity> packet;
             for (unsigned i = 0; i < count; ++i) {
                 ssize_t size = recv(receiver.fd, packet.data(), packet.size(), MSG_DONTWAIT);
@@ -113,10 +139,11 @@ int main() {
             return total;
         };
         sample(32, 32, true);
+        const unsigned trials = wifi ? 12 : samples;
         for (unsigned fragments : {96u, 469u}) {
             for (unsigned batch : {8u, 16u, 32u}) {
                 std::array<Sample, samples> control{}, trial{};
-                for (unsigned i = 0; i < samples; ++i) {
+                for (unsigned i = 0; i < trials; ++i) {
                     if (i % 2) trial[i] = sample(fragments, batch, true);
                     control[i] = sample(fragments, batch, false);
                     if (!(i % 2)) trial[i] = sample(fragments, batch, true);
@@ -125,17 +152,18 @@ int main() {
                     auto &results = batched ? trial : control;
                     std::array<uint64_t, samples> cpu{}, wall{};
                     unsigned calls = 0;
-                    for (unsigned i = 0; i < samples; ++i) {
+                    for (unsigned i = 0; i < trials; ++i) {
                         cpu[i] = results[i].cpu;
                         wall[i] = results[i].wall;
                         calls += results[i].calls;
                     }
-                    std::sort(cpu.begin(), cpu.end());
-                    std::sort(wall.begin(), wall.end());
+                    std::sort(cpu.begin(), cpu.begin() + trials);
+                    std::sort(wall.begin(), wall.begin() + trials);
+                    unsigned median = (trials - 1) / 2, tail = (trials * 95 + 99) / 100 - 1;
                     std::printf("fragments=%u batch=%u mode=%s n=%u calls=%u cpu_p50_ns=%llu cpu_p95_ns=%llu wall_p50_ns=%llu wall_p95_ns=%llu\n",
-                        fragments, batch, batched ? "batch" : "send", samples, calls,
-                        static_cast<unsigned long long>(cpu[15]), static_cast<unsigned long long>(cpu[30]),
-                        static_cast<unsigned long long>(wall[15]), static_cast<unsigned long long>(wall[30]));
+                        fragments, batch, batched ? "batch" : "send", trials, calls,
+                        static_cast<unsigned long long>(cpu[median]), static_cast<unsigned long long>(cpu[tail]),
+                        static_cast<unsigned long long>(wall[median]), static_cast<unsigned long long>(wall[tail]));
                 }
             }
         }
