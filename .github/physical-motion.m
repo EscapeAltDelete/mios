@@ -12,12 +12,11 @@ static const char *inputEvent = "com.escapealtdelete.mios.physical-input";
 @implementation MIOSMotionView
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    int token;
-    uint64_t count=0;
-    if (notify_register_check(inputEvent,&token)==NOTIFY_STATUS_OK) {
-        if (notify_get_state(token,&count)==NOTIFY_STATUS_OK) notify_set_state(token,count+1);
-        notify_cancel(token);
-    }
+    static int token;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ notify_register_check(inputEvent,&token); });
+    static uint64_t count;
+    if (token) notify_set_state(token,++count);
     notify_post(inputEvent);
 }
 - (void)drawRect:(CGRect)dirty {
