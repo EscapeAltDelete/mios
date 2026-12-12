@@ -232,7 +232,7 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             payload.resize(header.bytes); check(static_cast<bool>(stream.read(reinterpret_cast<char *>(payload.data()), header.bytes)));
             std::vector<std::vector<unsigned char>> packets;
             auto begin = Clock::now();
-            unsigned previousBatch = datagrams.size();
+            size_t previousBatch = datagrams.size();
             check(rtp.send(&header, sizeof header, payload.data(), header.bytes, codec,
                 static_cast<uint32_t>(header.presentation_ns / 100000 * 9), datagrams,
                 [&](const RTPSender::Datagram *data, const int *lengths, unsigned count) {
