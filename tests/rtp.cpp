@@ -370,26 +370,40 @@ int main(int argc, char **argv) {
         RTPReceiver audio(receiver, true);
         std::vector<unsigned char> pendingAudio;
         const unsigned char *firstAudioStorage = nullptr;
-        for (uint64_t sequence = 0; sequence < 3; ++sequence) {
+        uint16_t nextAudioPacket = 0;
+        size_t lostPacketCount = 0;
+        for (uint64_t sequence : {0ull, 2ull, 3ull, 4ull}) {
             std::array<unsigned char, 4096> source;
             source.fill(static_cast<unsigned char>(sequence + 1));
             MIOSWireAudioBlock block{MIOS_AUDIO_BLOCK_MAGIC, static_cast<uint32_t>(source.size()), sequence, 0, sequence * 512};
-            unsigned completed = 0;
+            unsigned completed = 0, fragments = 0;
             check(rtp.send(&block, sizeof block, source.data(), block.bytes, 0, static_cast<uint32_t>(block.sample_position),
                 [&](const void *bytes, int length) {
+                    if (++fragments == 2 && sequence == 3) return true;
                     const auto *first = static_cast<const unsigned char *>(bytes);
                     std::vector<unsigned char> packet(first, first + length);
                     completed += audio.receive(packet.data(), length) ? 1u : 0u;
                     return true;
                 }));
-            check(completed == 1 && !audio.lost);
+            if (sequence == 3) {
+                check(completed == 0, "Audio with a missing fragment was delivered");
+                lostPacketCount = fragments;
+                continue;
+            }
+            check(completed == 1 && audio.lost == (sequence != 0));
+            if (sequence)
+                check(static_cast<uint16_t>(audio.firstPacket - nextAudioPacket) == lostPacketCount,
+                    "Distinguish source block omissions from missing RTP packets");
+            nextAudioPacket = static_cast<uint16_t>(audio.firstPacket + audio.fragments());
+            audio.lost = false;
             pendingAudio.swap(audio.frame);
             check(pendingAudio.size() == sizeof block + source.size() &&
                 !std::memcmp(pendingAudio.data(), &block, sizeof block) &&
                 !std::memcmp(pendingAudio.data() + sizeof block, source.data(), source.size()));
             if (!sequence) firstAudioStorage = pendingAudio.data();
-            if (sequence == 2) check(pendingAudio.data() == firstAudioStorage, "Reuse RTP audio storage");
+            if (sequence == 4) check(pendingAudio.data() == firstAudioStorage, "Reuse RTP audio storage");
         }
+        puts("Authenticated audio gap counters distinguished source omissions and RTP fragment loss");
         puts("Real DTLS-SRTP handshake, H264/HEVC reconstruction, reordering, authentication, replay and loss contracts passed");
 #ifdef _WIN32
         TransportRecoveryFixture::run(rtp, b, sa, sb);

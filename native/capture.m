@@ -13,13 +13,6 @@
 extern int writeAll(const void *, size_t);
 extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
-#ifdef MIOS_CAPTURE_WAKE_TEST
-#include <stdatomic.h>
-extern void captureProbeSuspended(void);
-extern void captureProbeResumed(void);
-extern void captureProbeExported(uint64_t sequence, unsigned keyframe);
-static atomic_bool captureProbeDropsCallbacks;
-#endif
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 
 typedef struct {
@@ -118,7 +111,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
     OSType sourceFormat;
-    bool submitting, stopping, forceKeyframe, refreshRequested;
+    bool submitting, stopping, forceKeyframe;
     int32_t error;
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame;
@@ -151,9 +144,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)screenCaptureController:(id)controller didReceiveSampleBuffer:(CMSampleBufferRef)sample transformFlags:(uint64_t)flags {
     (void)controller;
     @autoreleasepool {
-#ifdef MIOS_CAPTURE_WAKE_TEST
-        if (atomic_load(&captureProbeDropsCallbacks)) return;
-#endif
         uint64_t arrival = nowNS();
         [condition lock];
         if (error || stopping) { [condition unlock]; return; }
@@ -189,7 +179,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         ++inFlight;
         submitting = true;
         bool keyframeRequested = forceKeyframe;
-    forceKeyframe = refreshRequested = false;
+        forceKeyframe = false;
         [condition unlock];
         OSStatus colorStatus = noErr;
         CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sample);
@@ -272,16 +262,10 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         } else ++completed;
         uint64_t exportedSequence = frame->wire.sequence;
         uint32_t exportedBytes = frame->wire.bytes;
-#ifdef MIOS_CAPTURE_WAKE_TEST
-        unsigned exportedKeyframe = frame->wire.keyframe;
-#endif
         frame->finished = true;
         inFlight = submitted - MIN(completed, acknowledged);
         [condition signal];
         [condition unlock];
-#ifdef MIOS_CAPTURE_WAKE_TEST
-        if (!exportError) captureProbeExported(exportedSequence, exportedKeyframe);
-#endif
         if (exportBegin) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
             (unsigned long long)exportedSequence,
             (unsigned long long)exportBegin, (unsigned long long)exportEnd, exportedBytes);
@@ -471,20 +455,7 @@ int captureSession(MIOSCaptureSettings *settings) {
                     else if (sequence == MIOS_CONSUMER_MODE) control->pending = MIOSReadMode;
                     else if (sequence == MIOS_CONSUMER_CLOCK) control->pending = MIOSReadClock;
                     else if (sequence == MIOS_CONSUMER_DIAGNOSTICS) settings->diagnostics = true;
-                    else if (sequence == MIOS_CONSUMER_KEYFRAME) {
-                        if (!receiver->forceKeyframe) {
-                            uint64_t submitted = receiver->submitted;
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC / fps), inputQueue, ^{
-                                [receiver->condition lock];
-                                if (!receiver->error && !receiver->stopping && receiver->forceKeyframe && receiver->submitted == submitted) {
-                                    receiver->refreshRequested = true;
-                                    [receiver->condition signal];
-                                }
-                                [receiver->condition unlock];
-                            });
-                        }
-                        receiver->forceKeyframe = true;
-                    }
+                    else if (sequence == MIOS_CONSUMER_KEYFRAME) receiver->forceKeyframe = true;
                     else if (sequence == MIOS_CONSUMER_STOP) {
                         receiver->stopping = true;
                         settings->reconfigure = false;
@@ -530,43 +501,8 @@ int captureSession(MIOSCaptureSettings *settings) {
     fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
         (unsigned long long)receiver->sequenceBase, receiver->codec, receiver->outputWidth, receiver->outputHeight, fps, bitrate);
     [controller startCapture];
-#ifdef MIOS_CAPTURE_WAKE_TEST
-    bool probePaused = false;
-#endif
     [receiver->condition lock];
-    while (receiver->submitting || (!receiver->error && !receiver->stopping)) {
-#ifdef MIOS_CAPTURE_WAKE_TEST
-        if (!probePaused && receiver->completed && !receiver->inFlight && !receiver->submitting && !receiver->error && !receiver->stopping) {
-            probePaused = true;
-            atomic_store(&captureProbeDropsCallbacks, true);
-            captureProbeSuspended();
-        }
-#endif
-        if (!receiver->error && !receiver->stopping && !receiver->submitting && !receiver->inFlight &&
-            receiver->refreshRequested && receiver->forceKeyframe) {
-            receiver->refreshRequested = false;
-            receiver->submitting = true;
-            [receiver->condition unlock];
-            FigScreenCaptureController *fresh = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
-            if (fresh) {
-                controller.delegate = nil;
-                [controller stopCapture];
-                controller = fresh;
-            } else fprintf(stderr, "Native display recovery could not create a capture controller\n");
-            [receiver->condition lock];
-            receiver->submitting = false;
-            [receiver->condition broadcast];
-            if (!fresh || receiver->error || receiver->stopping) continue;
-            [receiver->condition unlock];
-#ifdef MIOS_CAPTURE_WAKE_TEST
-            atomic_store(&captureProbeDropsCallbacks, false);
-            captureProbeResumed();
-#endif
-            controller.delegate = receiver;
-            [controller startCapture];
-            [receiver->condition lock];
-        } else [receiver->condition wait];
-    }
+    while (receiver->submitting || (!receiver->error && !receiver->stopping)) [receiver->condition wait];
     [receiver->condition unlock];
     if (receiver->error) cancelOutput();
     controller.delegate = nil;
