@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <numbers>
+#include <span>
 
 using Microsoft::WRL::ComPtr;
 
@@ -123,7 +124,7 @@ static constexpr float loopbackGain = .02f;
 static constexpr float gapLoopbackGain = .005f;
 static constexpr std::array<unsigned, 2> frequencies{440, 660};
 
-static std::array<double, 4> validateTones(const std::vector<float> &recording, size_t expectedFrames) {
+static std::array<double, 4> validateTones(std::span<const float> recording, size_t expectedFrames) {
     size_t first = 0, end = recording.size() / 2;
     auto active = [&](size_t i) { return std::abs(recording[2 * i]) > .02f || std::abs(recording[2 * i + 1]) > .02f; };
     while (first < end && !active(first)) ++first;
@@ -362,6 +363,7 @@ int wmain(int argc, wchar_t **argv) {
             output.stop();
             std::array<double, 4> tones{};
             std::vector<size_t> gapRuns;
+            std::vector<size_t> failedWindows;
             std::array<double, 4> gapTones{};
             bool gapFidelity = false;
             if (gapLoopback) {
@@ -381,13 +383,20 @@ int wmain(int argc, wchar_t **argv) {
                 }
                 if (gapRuns.empty()) throw std::runtime_error("No synthetic tone reached the loopback");
                 gapRuns.back() = lastActive + 1 - startFrame;
-                // Verify the stable tone following the final discontinuity independently.
-                std::vector<float> tail(recording.begin() + startFrame * 2, recording.begin() + (lastActive + 1) * 2);
+                auto tail = std::span<const float>(recording).subspan(startFrame * 2, gapRuns.back() * 2);
                 try {
                     gapTones = validateTones(tail, gapRuns.back());
                     gapFidelity = true;
                 } catch (const std::runtime_error &error) {
                     std::fprintf(stderr, "%s\n", error.what());
+                }
+                constexpr size_t window = captureRate / 20, step = captureRate / 100;
+                for (size_t frame = 0; frame + window <= gapRuns.back(); frame += step) {
+                    try {
+                        validateTones(tail.subspan(frame * 2, window * 2), window);
+                    } catch (const std::runtime_error &) {
+                        failedWindows.push_back(frame / step * 10);
+                    }
                 }
             } else if (loopback) {
                 if (captureDiscontinuities || output.discontinuities || output.submittedFrames != fixtureFrames)
@@ -417,6 +426,8 @@ int wmain(int argc, wchar_t **argv) {
                 for (size_t i = 0; i < gapRuns.size(); ++i) report << (i ? "," : "") << gapRuns[i];
                 report << "],\"queue_frames\":[";
                 for (size_t i = 0; i < queueDepths.size(); ++i) report << (i ? "," : "") << queueDepths[i];
+                report << "],\"failed_tone_windows_ms_from_final_run\":[";
+                for (size_t i = 0; i < failedWindows.size(); ++i) report << (i ? "," : "") << failedWindows[i];
                 report << "],\"final_tone_fidelity\":" << (gapFidelity ? "true" : "false")
                     << ",\"final_loopback_tones\":[" << gapTones[0] << ',' << gapTones[1] << ',' << gapTones[2] << ',' << gapTones[3] << ']';
             }
