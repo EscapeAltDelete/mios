@@ -50,12 +50,21 @@ class RTPSender {
     uint32_t ssrc;
     std::vector<Fragment> fragments;
 public:
+    using Datagram = std::array<unsigned char, 1400>;
     explicit RTPSender(SecureRTP &context):security(context) {
         if (RAND_bytes(reinterpret_cast<unsigned char *>(&sequence), sizeof sequence) != 1 ||
             RAND_bytes(reinterpret_cast<unsigned char *>(&ssrc), sizeof ssrc) != 1) throw std::runtime_error("Create RTP identity failed");
     }
     bool send(const void *metadata, unsigned metadataSize, const unsigned char *data, unsigned size,
               unsigned codec, uint32_t timestamp, const std::function<bool(const void *, int)> &write) {
+        std::array<Datagram, 1> packets;
+        return send(metadata, metadataSize, data, size, codec, timestamp, packets,
+            [&](const Datagram *ready, const int *lengths, unsigned) { return write(ready[0].data(), lengths[0]); });
+    }
+    template<size_t N, typename Write>
+    bool send(const void *metadata, unsigned metadataSize, const unsigned char *data, unsigned size,
+              unsigned codec, uint32_t timestamp, std::array<Datagram, N> &packets, Write write) {
+        static_assert(N > 0);
         fragments.clear();
         if (!codec) {
             for (unsigned at = 0; at < size; at += 1000) fragments.push_back({at, std::min(1000u, size - at), 0, 0, false, false});
@@ -81,10 +90,12 @@ public:
             }
         }
         if (fragments.empty() || fragments.size() > 65535) throw std::runtime_error("Invalid RTP fragment count");
+        std::array<int, N> lengths;
+        unsigned queued = 0;
         for (size_t index = 0; index < fragments.size(); ++index) {
             const auto &f = fragments[index];
             // Every transmitted byte is populated below; zeroing the unused tail wastes work per packet.
-            std::array<unsigned char, 1400> packet;
+            auto &packet = packets[queued];
             packet[0] = 0x90; packet[1] = static_cast<unsigned char>((codec == MIOS_CODEC_HEVC ? 98 : codec ? 96 : 97) | (index + 1 == fragments.size() ? 128 : 0));
             rtp16(packet.data() + 2, sequence++); rtp32(packet.data() + 4, timestamp); rtp32(packet.data() + 8, ssrc);
             rtp16(packet.data() + 12, 0x4d49); rtp16(packet.data() + 14, (metadataSize + 8) / 4);
@@ -109,8 +120,12 @@ public:
                 unsigned fu = f.nalHeader + 1;
                 std::memcpy(payload + fu, data + position, bytes); bytes += fu;
             }
-            int length = static_cast<int>(24 + metadataSize + bytes);
-            if (!security.protect(packet.data(), length) || !write(packet.data(), length)) return false;
+            lengths[queued] = static_cast<int>(24 + metadataSize + bytes);
+            if (!security.protect(packet.data(), lengths[queued])) return false;
+            if (++queued == N || index + 1 == fragments.size()) {
+                if (!write(packets.data(), lengths.data(), queued)) return false;
+                queued = 0;
+            }
         }
         return true;
     }

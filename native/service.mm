@@ -4,6 +4,7 @@
 #include "../common/rtp.h"
 #include "relay.h"
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -282,6 +283,43 @@ static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const u
     return tls;
 }
 
+// The private Darwin socket ABI describes one connected UDP datagram per entry.
+struct UDPMessage {
+    void *name;
+    socklen_t nameLength;
+    iovec *vectors;
+    int vectorCount;
+    void *control;
+    socklen_t controlLength;
+    int flags;
+    size_t dataLength;
+};
+static_assert(sizeof(UDPMessage) == 56);
+using SendUDPBatch = ssize_t (*)(int, const UDPMessage *, unsigned, int);
+constexpr unsigned udpBatchSize = 16;
+
+struct VideoDatagrams {
+    std::array<RTPSender::Datagram, udpBatchSize> packets;
+    std::array<iovec, udpBatchSize> vectors;
+    std::array<UDPMessage, udpBatchSize> messages{};
+    VideoDatagrams() {
+        for (unsigned i = 0; i < udpBatchSize; ++i) {
+            vectors[i].iov_base = packets[i].data();
+            messages[i].vectors = &vectors[i];
+            messages[i].vectorCount = 1;
+        }
+    }
+    bool send(int udp, SendUDPBatch sendBatch, const int *lengths, unsigned count) {
+        for (unsigned i = 0; i < count; ++i) vectors[i].iov_len = static_cast<size_t>(lengths[i]);
+        for (unsigned next = 0; next < count;) {
+            const ssize_t sent = sendBatch(udp, messages.data() + next, count - next, 0);
+            if (sent <= 0 || sent > static_cast<ssize_t>(count - next)) return false;
+            next += static_cast<unsigned>(sent);
+        }
+        return true;
+    }
+};
+
 static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls) {
     int pipes[3][2];
     for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
@@ -311,6 +349,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     std::unique_ptr<SecureRTP> security;
     std::unique_ptr<RTPSender> sender;
     if (dtls) { security = std::make_unique<SecureRTP>(dtls, true); sender = std::make_unique<RTPSender>(*security); }
+    const auto sendBatch = dtls && channel == MIOS_VIDEO ?
+        reinterpret_cast<SendUDPBatch>(dlsym(RTLD_DEFAULT, "sendmsg_x")) : nullptr;
+    std::unique_ptr<VideoDatagrams> datagrams(sendBatch ? new VideoDatagrams : nullptr);
     nonblocking(network); nonblocking(input); nonblocking(output); nonblocking(errors);
     auto command = [&](uint64_t value) {
         auto *p = reinterpret_cast<unsigned char *>(&value); incoming.insert(incoming.end(), p, p + sizeof value);
@@ -357,8 +398,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             uint64_t value; std::memcpy(&value, workerControl.data(), 8);
                             size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK ? 16 : 8;
                             if (workerControl.size() < length) break;
+                            if (value == UINT64_MAX - 15) datagrams.reset();
                             if (value == MIOS_CONSUMER_DIAGNOSTICS) relayDiagnostics = true;
-                            if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
+                            if (value != UINT64_MAX - 15 && value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
                             workerControl.erase(workerControl.begin(), workerControl.begin() + length);
                         }
                     }
@@ -417,26 +459,38 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
                         uint64_t sendBegin = relayDiagnostics && channel == MIOS_VIDEO ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                        uint64_t sendCPU = sendBegin ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
                         int socketError = 0;
-                        bool delivered = sender->send(frameData, static_cast<unsigned>(mediaHeader), frameData + mediaHeader,
-                            static_cast<unsigned>(frameSize - mediaHeader), codec, timestamp,
-                            [&](const void *p, int n) {
+                        const auto metadataSize = static_cast<unsigned>(mediaHeader);
+                        const auto payloadSize = static_cast<unsigned>(frameSize - mediaHeader);
+                        const auto *payload = frameData + mediaHeader;
+                        bool delivered;
+                        if (datagrams) {
+                            delivered = sender->send(frameData, metadataSize, payload, payloadSize, codec, timestamp, datagrams->packets,
+                                [&](RTPSender::Datagram *, const int *lengths, unsigned count) {
+                                    return datagrams->send(udp, sendBatch, lengths, count);
+                                });
+                        } else {
+                            delivered = sender->send(frameData, metadataSize, payload, payloadSize, codec, timestamp, [&](const void *p, int n) {
                                 ssize_t result = send(udp, p, static_cast<size_t>(n), 0);
                                 if (result == n) return true;
                                 socketError = result < 0 ? errno : EIO;
                                 return false;
                             });
+                        }
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                            if (sendBegin) sendCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - sendCPU;
                             command(seq);
                             if (!delivered) command(MIOS_CONSUMER_KEYFRAME);
                             // Relay lines must not split an in-progress worker status line.
                             if (relayDiagnostics && !statusLineOpen) {
                                 char timing[relayTimingLineSize];
                                 int length = std::snprintf(timing, sizeof timing,
-                                    "MIOS_RELAY {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"delivered\":%u}\n",
+                                    "MIOS_RELAY {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"delivered\":%u,\"cpu_ns\":%llu,\"batch\":%u}\n",
                                     static_cast<unsigned long long>(seq), static_cast<unsigned long long>(sendBegin),
-                                    static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered));
+                                    static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered),
+                                    static_cast<unsigned long long>(sendCPU), datagrams ? 16u : 1u);
                                 require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format media relay timing failed");
                                 outgoing.appendStatus(timing, static_cast<unsigned>(length));
                             }

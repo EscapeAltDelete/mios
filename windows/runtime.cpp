@@ -210,6 +210,9 @@ std::pair<const void *, DWORD> resource(unsigned id) {
 }
 const std::filesystem::path &applicationDirectory() {
     static const auto path = [] {
+        wchar_t trial[MAX_PATH];
+        const DWORD length = GetEnvironmentVariableW(L"MIOS_TEST_DIRECTORY", trial, MAX_PATH);
+        if (length && length < MAX_PATH) return std::filesystem::path(trial);
         PWSTR downloads = nullptr;
         HRESULT status = SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads);
         if (FAILED(status)) throw std::runtime_error("Locate per-user application storage failed");

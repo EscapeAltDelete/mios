@@ -219,6 +219,7 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             check(av_new_packet(packet, static_cast<int>(size)) == 0, "Allocate reference-counted RTP input");
             return packet->data;
         });
+        std::array<RTPSender::Datagram, 16> datagrams;
         std::vector<unsigned char> payload, expected(width * height * 3 / 2), source(expected.size());
         std::vector<double> packetize, reassemble, decode;
         uint64_t frames = 0, totalBytes = 0, totalPackets = 0, squareError = 0;
@@ -231,9 +232,15 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             payload.resize(header.bytes); check(static_cast<bool>(stream.read(reinterpret_cast<char *>(payload.data()), header.bytes)));
             std::vector<std::vector<unsigned char>> packets;
             auto begin = Clock::now();
+            unsigned previousBatch = datagrams.size();
             check(rtp.send(&header, sizeof header, payload.data(), header.bytes, codec,
-                static_cast<uint32_t>(header.presentation_ns / 100000 * 9), [&](const void *data, int count) {
-                    const auto *bytes = static_cast<const unsigned char *>(data); packets.emplace_back(bytes, bytes + count); return true;
+                static_cast<uint32_t>(header.presentation_ns / 100000 * 9), datagrams,
+                [&](const RTPSender::Datagram *data, const int *lengths, unsigned count) {
+                    check(previousBatch == datagrams.size() && count && count <= datagrams.size());
+                    for (unsigned i = 0; i < count; ++i)
+                        packets.emplace_back(data[i].data(), data[i].data() + lengths[i]);
+                    previousBatch = count;
+                    return true;
                 }));
             auto packed = Clock::now();
             if (frames % 2) for (size_t i = 0; i < packets.size(); i += 8)
