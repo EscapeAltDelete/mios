@@ -1,0 +1,206 @@
+name: Build physical transport variants
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Materialize reviewed physical variants
+        run: python3 .github/physical-transport.py
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Downloads/mios/security/install
+          key: ios17-arm64-security-v1-${{ hashFiles('.github/dependencies.py') }}
+      - name: Build pinned TLS and SRTP libraries
+        run: python3 .github/dependencies.py ios
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Downloads/mios/security/install
+          key: ios17-arm64-security-v1-${{ hashFiles('.github/dependencies.py') }}
+      - name: Build iPad runtime
+        run: |
+          mkdir -p "$HOME/Downloads/mios/build"
+          security="$HOME/Downloads/mios/security/install"
+          xcrun --sdk iphoneos clang++ -arch arm64 -std=c++17 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fobjc-arc -I"$security/include" -c native/service.mm -o "$HOME/Downloads/mios/build/service.o"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox native/app.m native/io.m native/capabilities.m native/capture.m native/audio.m native/input.m "$HOME/Downloads/mios/build/service.o" -L"$security/lib" -lsrtp2 -lssl -lcrypto -lc++ -o "$HOME/Downloads/mios/build/mios-capture"
+          codesign --force --sign - --timestamp=none --entitlements native/capture.entitlements "$HOME/Downloads/mios/build/mios-capture"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework UIKit -framework Foundation native/pairing.m -o "$HOME/Downloads/mios/build/MiosPair"
+          codesign --force --sign - --timestamp=none --entitlements native/pairing.entitlements "$HOME/Downloads/mios/build/MiosPair"
+          codesign --verify --strict "$HOME/Downloads/mios/build/mios-capture"
+          codesign --verify --strict "$HOME/Downloads/mios/build/MiosPair"
+          plutil -lint package/MiosPair-Info.plist
+          python3 .github/package.py
+          printf '%s' "$GITHUB_SHA" > "$HOME/Downloads/mios/build/version.txt"
+          shasum -a 256 "$HOME/Downloads/mios/build/mios-capture" | cut -d ' ' -f1 > "$HOME/Downloads/mios/build/capture.sha256"
+          xcrun --sdk iphoneos lipo "$HOME/Downloads/mios/build/mios-capture" -verify_arch arm64
+          xcrun --sdk iphoneos otool -L "$HOME/Downloads/mios/build/mios-capture"
+      - name: Package deterministic motion app
+        run: |
+          mkdir -p out/staging/DEBIAN
+          fixture=out/staging/Applications/MIOSMotion.app
+          mkdir -p "$fixture"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework UIKit -framework QuartzCore .github/physical-motion.m -o "$fixture/MIOSMotion"
+          python3 - "$fixture/Info.plist" <<'PY'
+          import plistlib,sys
+          with open(sys.argv[1],"wb") as stream:
+              plistlib.dump({"CFBundleIdentifier":"com.escapealtdelete.mios.physical-motion","CFBundleExecutable":"MIOSMotion",
+                             "CFBundleName":"MIOS Motion Test","CFBundlePackageType":"APPL","CFBundleVersion":"1",
+                             "UIDeviceFamily":[1,2],"UILaunchScreen":{},"UIRequiresFullScreen":True},stream)
+          PY
+          codesign --force --sign - --timestamp=none "$fixture"
+          printf '%s\n' '#!/bin/sh' 'set -eu' 'uicache -p "$(jbroot /Applications/MIOSMotion.app)"' > out/staging/DEBIAN/postinst
+          printf '%s\n' '#!/bin/sh' 'set -eu' 'killall MIOSMotion 2>/dev/null || true' 'uicache -u com.escapealtdelete.mios.physical-motion' > out/staging/DEBIAN/prerm
+          chmod 755 out/staging/DEBIAN/postinst out/staging/DEBIAN/prerm
+          printf '%s\n' 'Package: com.escapealtdelete.mios.physical-motion' 'Version: 1.0' 'Architecture: iphoneos-arm64e' 'Maintainer: EscapeAltDelete' 'Description: Temporary device encoder diagnostics' > out/staging/DEBIAN/control
+          tar -C out/staging/DEBIAN --format ustar --exclude='._*' -cJf out/control.tar.xz .
+          tar -C out/staging --format ustar --exclude='./DEBIAN' --exclude='._*' -cJf out/data.tar.xz .
+          printf '2.0\n' > out/debian-binary
+          (cd out && ar -cr physical-motion.deb debian-binary control.tar.xz data.tar.xz)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: physical-native
+          path: |
+            ~/Downloads/mios/build/mios-roothide.deb
+            out/physical-motion.deb
+          compression-level: 0
+          retention-days: 1
+  windows:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Materialize reviewed physical variants
+        run: python .github/physical-transport.py
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: ffmpeg-cache
+        with:
+          path: ~/Downloads/mios/ffmpeg/install
+          key: ffmpeg-9.0.2-msvc14.44-sdk26100-nasm3.01-${{ hashFiles('windows/ffmpeg.*') }}-install-v2
+      - name: Build pinned hardware decoder dependency
+        shell: pwsh
+        run: |
+          $env:MIOS_VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 Microsoft.VisualStudio.Component.Windows11SDK.26100 -property installationPath
+          if (-not $env:MIOS_VS) { throw 'Required MSVC 14.44 and Windows SDK 26100 installation is absent' }
+          & ./windows/ffmpeg.ps1 -VisualStudio $env:MIOS_VS
+          "MIOS_VS=$env:MIOS_VS" >> $env:GITHUB_ENV
+          "MIOS_FFMPEG=$env:MIOS_FFMPEG" >> $env:GITHUB_ENV
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/Downloads/mios/ffmpeg/install
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - name: Initialize compiler environment once
+        shell: pwsh
+        run: |
+          & cmd.exe /d /c 'call "%MIOS_VS%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 10.0.26100.0 >nul && set' | ForEach-Object {
+            if ($_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=(.*)$') { "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV }
+          }
+          if ($LASTEXITCODE) { throw 'Compiler environment initialization failed' }
+          $build = Join-Path $env:USERPROFILE 'Downloads/mios/build'
+          New-Item -ItemType Directory -Force $build | Out-Null
+          "MIOS_BUILD=$build" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Downloads/mios/security/install
+          key: windows-msvc14.44-security-v1-${{ hashFiles('.github/dependencies.py') }}
+      - name: Build pinned TLS and SRTP libraries
+        shell: pwsh
+        run: |
+          python .github/dependencies.py windows
+          if ($LASTEXITCODE) { throw 'Security dependency build failed' }
+          "MIOS_SECURITY=$(Join-Path $env:USERPROFILE 'Downloads/mios/security/install')" >> $env:GITHUB_ENV
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Downloads/mios/security/install
+          key: windows-msvc14.44-security-v1-${{ hashFiles('.github/dependencies.py') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: objects
+        with:
+          path: |
+            ~/Downloads/mios/build/*.obj
+            ~/Downloads/mios/build/objects.json
+          key: windows-msvc14.44-sdk26100-objects-v2-${{ hashFiles('windows/*.h', 'windows/*.cpp', 'windows/compile.ps1', 'windows/ffmpeg.*', 'common/**', 'tests/*.cpp', 'tests/*.h') }}
+          restore-keys: windows-msvc14.44-sdk26100-objects-v2-
+      - name: Compile independent Windows sources in parallel
+        shell: pwsh
+        run: ./windows/compile.ps1
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.objects.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/Downloads/mios/build/*.obj
+            ~/Downloads/mios/build/objects.json
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Build Windows hardware client
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^0\.[1-9][0-9]*(\.(0|[1-9][0-9]*))?$') { throw 'Invalid application version' }
+          $numericVersion = ($version.Split('.') + @('0', '0'))[0..3] -join '.'
+          $resourceVersion = $numericVersion.Replace('.', ',')
+          (Get-Content windows/mios.manifest -Raw).Replace('@MIOS_VERSION@', $numericVersion) | Set-Content -Encoding utf8 (Join-Path $env:MIOS_BUILD 'mios.manifest')
+          & ./windows/assets.ps1 -OutputDirectory $env:MIOS_BUILD
+          $assetPath = $env:MIOS_BUILD.Replace('\', '/')
+          $libraryPath = $env:MIOS_FFMPEG.Replace('\', '/') + '/bin'
+          $noticePath = (Resolve-Path THIRD-PARTY-NOTICES.txt).Path.Replace('\', '/')
+          $licencePath = (Resolve-Path licenses/FFmpeg-LGPL-2.1.txt).Path.Replace('\', '/')
+          $applicationLicencePath = (Resolve-Path LICENSE).Path.Replace('\', '/')
+          $utilHash = (Get-FileHash (Join-Path $env:MIOS_FFMPEG 'bin/avutil-61.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $codecHash = (Get-FileHash (Join-Path $env:MIOS_FFMPEG 'bin/avcodec-63.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+          @"
+          #define MIOS_AVUTIL_SHA256 "$utilHash"
+          #define MIOS_AVCODEC_SHA256 "$codecHash"
+          "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'dependency-hashes.h')
+          $env:GITHUB_SHA | Set-Content -Encoding ascii -NoNewline (Join-Path $env:MIOS_BUILD 'version.txt')
+          @"
+          103 RCDATA "$assetPath/version.txt"
+          104 ICON "$assetPath/mios.ico"
+          201 RCDATA "$libraryPath/avutil-61.dll"
+          202 RCDATA "$libraryPath/avcodec-63.dll"
+          203 RCDATA "$noticePath"
+          204 RCDATA "$licencePath"
+          205 RCDATA "$applicationLicencePath"
+          1 VERSIONINFO
+          FILEVERSION $resourceVersion
+          PRODUCTVERSION $resourceVersion
+          FILEFLAGS 0x0L
+          FILEOS 0x40004L
+          FILETYPE 0x1L
+          BEGIN
+            BLOCK "StringFileInfo"
+            BEGIN
+              BLOCK "040904B0"
+              BEGIN
+                VALUE "CompanyName", "escapealtdelete"
+                VALUE "FileDescription", "mios native iPad mirroring"
+                VALUE "FileVersion", "$version"
+                VALUE "ProductName", "mios"
+                VALUE "ProductVersion", "$version"
+                VALUE "OriginalFilename", "mios.exe"
+              END
+            END
+            BLOCK "VarFileInfo"
+            BEGIN
+              VALUE "Translation", 0x0409, 1200
+            END
+          END
+          "@ | Set-Content -Encoding ascii (Join-Path $env:MIOS_BUILD 'mios.rc')
+          & cmd.exe /d /c 'rc /nologo /fo "%MIOS_BUILD%\mios.res" "%MIOS_BUILD%\mios.rc" && cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX /external:I"%MIOS_FFMPEG%\include" /external:W0 /I"%MIOS_BUILD%" /external:I"%MIOS_SECURITY%\include" windows\runtime.cpp "%MIOS_BUILD%\mios.obj" "%MIOS_BUILD%\transport.obj" "%MIOS_BUILD%\usb.obj" "%MIOS_BUILD%\audio.obj" "%MIOS_BUILD%\control.obj" "%MIOS_BUILD%\mios.res" /Fo"%MIOS_BUILD%\\" /Fe"%MIOS_BUILD%\mios.exe" /link /SUBSYSTEM:WINDOWS /DEPENDENTLOADFLAG:0x800 /DELAYLOAD:avutil-61.dll /DELAYLOAD:avcodec-63.dll /MANIFEST:EMBED /MANIFESTINPUT:"%MIOS_BUILD%\mios.manifest" d3d11.lib dxgi.lib dxguid.lib /LIBPATH:"%MIOS_FFMPEG%\bin" avcodec.lib avutil.lib ole32.lib user32.lib gdi32.lib comctl32.lib comdlg32.lib dwmapi.lib shell32.lib uxtheme.lib shlwapi.lib xmllite.lib ws2_32.lib windowsapp.lib advapi32.lib bcrypt.lib delayimp.lib uuid.lib crypt32.lib /LIBPATH:"%MIOS_SECURITY%\lib" libssl.lib libcrypto.lib srtp2.lib'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: physical-windows
+          path: ~/Downloads/mios/build/mios.exe
+          compression-level: 0
+          retention-days: 1
