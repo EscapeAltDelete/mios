@@ -6,6 +6,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -78,6 +79,11 @@ int main() {
             std::array<unsigned char, packetCapacity> packet;
             for (unsigned i = 0; i < count; ++i) {
                 ssize_t size = recv(receiver.fd, packet.data(), packet.size(), MSG_DONTWAIT);
+                if (size < 0 && errno == EAGAIN) {
+                    pollfd ready{receiver.fd, POLLIN, 0};
+                    check(poll(&ready, 1, 150) == 1, "Wait for benchmark UDP datagram");
+                    size = recv(receiver.fd, packet.data(), packet.size(), MSG_DONTWAIT);
+                }
                 check(size == static_cast<ssize_t>(vectors[i].iov_len) &&
                     !std::memcmp(packet.data(), packets[i].data(), static_cast<size_t>(size)), "Datagram size, order or payload changed");
             }
