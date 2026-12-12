@@ -368,9 +368,7 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(nativeCounter(values, L"sequence"), "source_sequence"),
                         TraceLoggingUInt64(nativeCounter(values, L"begin_ns"), "begin_ns"),
                         TraceLoggingUInt64(nativeCounter(values, L"end_ns"), "end_ns"),
-                        TraceLoggingUInt64(nativeCounter(values, L"delivered"), "delivered"),
-                        TraceLoggingUInt64(nativeCounter(values, L"cpu_ns"), "cpu_ns"),
-                        TraceLoggingUInt64(nativeCounter(values, L"batch"), "batch"));
+                        TraceLoggingUInt64(nativeCounter(values, L"delivered"), "delivered"));
                 }
             }
             constexpr std::string_view clockPrefix = "MIOS_CLOCK {\"client_ns\":";
@@ -479,12 +477,8 @@ void App::stream(Preferences prefs) {
                 if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
-                if (!prefs.usb && GetEnvironmentVariableW(L"MIOS_TRIAL_SCALAR", nullptr, 0)) {
-                    const uint64_t scalar = UINT64_MAX - 15;
-                    stream.write(&scalar, sizeof scalar);
-                }
                 stream.write(modeMessage, sizeof modeMessage);
-                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, CaptureCreditTimingKeyword);
+                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
                 video.measure = diagnostics;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
@@ -498,7 +492,7 @@ void App::stream(Preferences prefs) {
                         uint64_t nextResources = 0;
                         for (;;) {
                             uint64_t now = GetTickCount64();
-                            const uint64_t deadline = !stopped && (diagnostics || performanceVisible.load())
+                            const uint64_t deadline = !stopped && performanceVisible.load()
                                 ? (std::min)(nextHeartbeat, nextResources) : nextHeartbeat;
                             DWORD result = WaitForMultipleObjects(2, waits, FALSE,
                                 deadline > now ? static_cast<DWORD>(deadline - now) : 0);
@@ -517,7 +511,7 @@ void App::stream(Preferences prefs) {
                                 stream.write(packet, sizeof packet);
                             }
                             now = GetTickCount64();
-                            const bool showResources = diagnostics || performanceVisible.load();
+                            const bool showResources = performanceVisible.load();
                             if (!showResources) nextResources = 0;
                             if ((showResources && now >= nextResources) ||
                                 (now >= nextHeartbeat && TraceLoggingProviderEnabled(trace, 5, CaptureResourcesKeyword))) {
@@ -1916,7 +1910,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             std::filesystem::path path(rawArguments[2]);
             if (!path.is_absolute() || path.extension() != L".etl" || std::filesystem::exists(path))
                 throw std::runtime_error("Choose a new absolute .etl path for A/V timing");
-            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword | CaptureCreditTimingKeyword | CaptureResourcesKeyword);
+            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword);
         } else if (traceRequested) {
             GUID id;
             if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");

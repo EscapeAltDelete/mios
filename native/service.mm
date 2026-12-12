@@ -398,9 +398,8 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             uint64_t value; std::memcpy(&value, workerControl.data(), 8);
                             size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK ? 16 : 8;
                             if (workerControl.size() < length) break;
-                            if (value == UINT64_MAX - 15) datagrams.reset();
                             if (value == MIOS_CONSUMER_DIAGNOSTICS) relayDiagnostics = true;
-                            if (value != UINT64_MAX - 15 && value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
+                            if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
                             workerControl.erase(workerControl.begin(), workerControl.begin() + length);
                         }
                     }
@@ -459,7 +458,6 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
                         uint64_t sendBegin = relayDiagnostics && channel == MIOS_VIDEO ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                        uint64_t sendCPU = sendBegin ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
                         int socketError = 0;
                         const auto metadataSize = static_cast<unsigned>(mediaHeader);
                         const auto payloadSize = static_cast<unsigned>(frameSize - mediaHeader);
@@ -480,17 +478,15 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         }
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                            if (sendBegin) sendCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - sendCPU;
                             command(seq);
                             if (!delivered) command(MIOS_CONSUMER_KEYFRAME);
                             // Relay lines must not split an in-progress worker status line.
                             if (relayDiagnostics && !statusLineOpen) {
                                 char timing[relayTimingLineSize];
                                 int length = std::snprintf(timing, sizeof timing,
-                                    "MIOS_RELAY {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"delivered\":%u,\"cpu_ns\":%llu,\"batch\":%u}\n",
+                                    "MIOS_RELAY {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"delivered\":%u}\n",
                                     static_cast<unsigned long long>(seq), static_cast<unsigned long long>(sendBegin),
-                                    static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered),
-                                    static_cast<unsigned long long>(sendCPU), datagrams ? 16u : 1u);
+                                    static_cast<unsigned long long>(sendEnd), static_cast<unsigned>(delivered));
                                 require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format media relay timing failed");
                                 outgoing.appendStatus(timing, static_cast<unsigned>(length));
                             }
