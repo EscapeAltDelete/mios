@@ -89,6 +89,14 @@ int serveInput(void) {
     };
     int result = ready(touch);
     if (result) { fprintf(stderr, "Publish native digitizer: %d\n", result); CFRelease(touch); return 1; }
+    CFTypeRef (^optionalDevice)(NSDictionary *, const char *) = ^CFTypeRef(NSDictionary *properties, const char *name) {
+        CFTypeRef device = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)properties);
+        if (!device) { fprintf(stderr, "Create native %s unavailable\n", name); return NULL; }
+        int status = ready(device);
+        if (!status) return device;
+        fprintf(stderr, "Publish native %s: %d\n", name, status);
+        CFRelease(device); return NULL;
+    };
     // Standard USB HID six-key keyboard. The keyboard is optional so a missing
     // iOS HID service cannot disable otherwise working remote touch.
     const uint8_t keyboardDescriptor[] = {
@@ -103,14 +111,7 @@ int serveInput(void) {
         @"Product":@"mios remote keyboard", @"Transport":@"Virtual",
         @"Built-In":@YES, @"PrimaryUsagePage":@1, @"PrimaryUsage":@6
     };
-    CFTypeRef keyboard = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)keyboardProperties);
-    if (keyboard) {
-        int status = ready(keyboard);
-        if (status) {
-            fprintf(stderr, "Publish native keyboard: %d\n", status);
-            CFRelease(keyboard); keyboard = NULL;
-        }
-    } else fprintf(stderr, "Create native keyboard unavailable\n");
+    CFTypeRef keyboard = optionalDevice(keyboardProperties, "keyboard");
     const uint8_t homeDescriptor[] = {
         0x05,0x0c,0x09,0x01,0xa1,0x01,0x09,0x40,
         0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02,
@@ -121,14 +122,7 @@ int serveInput(void) {
         @"Product":@"mios Home button", @"Transport":@"Virtual",
         @"Built-In":@YES, @"PrimaryUsagePage":@12, @"PrimaryUsage":@1
     };
-    CFTypeRef home = create(kCFAllocatorDefault, (__bridge CFDictionaryRef)homeProperties);
-    if (home) {
-        int status = ready(home);
-        if (status) {
-            fprintf(stderr, "Publish native Home button: %d\n", status);
-            CFRelease(home); home = NULL;
-        }
-    } else fprintf(stderr, "Create native Home button unavailable\n");
+    CFTypeRef home = optionalDevice(homeProperties, "Home button");
     uint8_t homeState = 0;
     int events = kqueue();
     struct kevent inputEvent;
