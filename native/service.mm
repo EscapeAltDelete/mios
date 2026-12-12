@@ -358,7 +358,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                     if (dtls && channel == MIOS_VIDEO) {
                         while (workerControl.size() >= 8) {
                             uint64_t value; std::memcpy(&value, workerControl.data(), 8);
-                            size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK || value == MIOS_CONSUMER_BITRATE ? 16 : 8;
+                            size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK ? 16 : 8;
                             if (workerControl.size() < length) break;
                             if (value == MIOS_CONSUMER_DIAGNOSTICS) relayDiagnostics = true;
                             if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);

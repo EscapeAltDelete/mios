@@ -453,7 +453,6 @@ void App::stream(Preferences prefs) {
             MIOSWireFrame initial{};
             Video video(videoWindow, cancel.get(), &display);
             try {
-                stream.setActivity(redraw.get(), [&video] { video.redraw(); });
                 std::set<std::tuple<uint32_t, unsigned, unsigned>> supported, rejected;
                 for (const auto &mode : available) {
                     auto pair = std::make_tuple(mode.codec, mode.width, mode.height);
@@ -1234,13 +1233,6 @@ static HBRUSH controlColors(const App &app, UINT message, HDC dc) {
     return app.background;
 }
 
-static void setChildFont(HWND window, HFONT font) {
-    EnumChildWindows(window, [](HWND child, LPARAM value) -> BOOL {
-        SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(value), FALSE);
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(font));
-}
-
 static HWND control(HWND parent, int id, const wchar_t *type, const wchar_t *label, DWORD style, HFONT font) {
     HWND window = CreateWindowExW(0, type, label, WS_CHILD | WS_VISIBLE | style, 0, 0, 1, 1,
         parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
@@ -1428,7 +1420,6 @@ static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
             HFONT old = app->settingsFont; app->settingsFont = windowFont(window);
-            setChildFont(window, app->settingsFont);
             DeleteObject(old);
             app->layoutSettings(); RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); return 0;
         }
@@ -1588,7 +1579,6 @@ static LRESULT CALLBACK performanceProc(HWND window, UINT message, WPARAM w, LPA
             SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE);
             HFONT old = app->performanceFont; app->performanceFont = windowFont(window);
-            setChildFont(window, app->performanceFont);
             DeleteObject(old);
             app->layoutPerformance();
             RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -1749,7 +1739,6 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             RECT *rect = reinterpret_cast<RECT *>(l);
             SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
             HFONT old = app->font; app->font = windowFont(window);
-            setChildFont(window, app->font);
             DeleteObject(old);
             HFONT oldTitle = app->titleFont;
             app->titleFont = headingFont(window, app->font);

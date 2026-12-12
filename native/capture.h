@@ -10,7 +10,7 @@ const MIOSNativeDisplay *nativeDisplay(void);
 NSDictionary *encoderTransferProperties(unsigned, unsigned);
 #endif
 
-typedef enum { MIOSReadCommand, MIOSReadBitrate, MIOSReadMode, MIOSReadClock } MIOSControlKind;
+typedef enum { MIOSReadCommand, MIOSReadMode, MIOSReadClock } MIOSControlKind;
 typedef union { uint64_t word; MIOSWireMode mode; } MIOSControlData;
 typedef struct {
     MIOSControlData incoming;

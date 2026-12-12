@@ -1,15 +1,7 @@
 #include "../common/tls.h"
 #include "../common/rtp.h"
-#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#else
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
-using SOCKET = int;
-static void closesocket(int socket) { close(socket); }
-#endif
 #include <thread>
 #include <cstdio>
 #include <chrono>
@@ -19,15 +11,12 @@ static void closesocket(int socket) { close(socket); }
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
-#ifdef _WIN32
 #include <psapi.h>
 #include "../windows/transport.h"
 #include "../windows/trace.h"
-#endif
 
 static void check(bool valid, const char *operation = "DTLS-SRTP contract failed") { if (!valid) throw std::runtime_error(operation); }
 
-#ifdef _WIN32
 TRACELOGGING_DEFINE_PROVIDER(trace, "mios.transport.acceptance", (0x6f663886, 0xc162, 0x4e29, 0xbd, 0x96, 0xa2, 0xe9, 0x8e, 0x36, 0x5e, 0xf3));
 const std::filesystem::path &applicationDirectory() { throw std::runtime_error("Recovery fixture cannot use stored credentials"); }
 Transport::Transport(HANDLE cancellation): stop(cancellation), channel(MIOS_VIDEO) {}
@@ -132,74 +121,65 @@ struct TransportRecoveryFixture {
         puts("Production transport passed partial loss, whole loss, repeated loss, idle retry, timeout and cancellation");
     }
 };
-#endif
 
 static void recovery(RTPSender &sender, SecureRTP &receiver) {
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         bool stationary = scenario == 1, wholeKeyframeLost = scenario == 2;
-        std::array<unsigned, 3> resumed{}, requests{};
-        for (unsigned policy = 0; policy < resumed.size(); ++policy) {
-            RTPReceiver assembly(receiver, false);
-            KeyframeRetry retry;
-            bool force = false, recovering = false;
-            uint64_t legacyDeadline = 0;
-            unsigned last = 0;
-            for (unsigned sequence = 0; sequence < 20; ++sequence) {
-                uint64_t now = sequence * 17;
-                bool paused = stationary && sequence >= 4 && sequence < 15;
-                if (paused) {
-                    if (policy == 2 && retry.idleDeadline() && now >= retry.idleDeadline()) {
-                        retry.requested(now, true);
-                        check(!retry.idleDeadline(), "Idle keyframe retry rearmed without an arriving frame");
-                        force = true; ++requests[policy];
-                    }
-                    continue;
+        unsigned resumed = 0, requests = 0;
+        RTPReceiver assembly(receiver, false);
+        KeyframeRetry retry;
+        bool force = false, recovering = false;
+        unsigned last = 0;
+        for (unsigned sequence = 0; sequence < 20; ++sequence) {
+            uint64_t now = sequence * 17;
+            bool paused = stationary && sequence >= 4 && sequence < 15;
+            if (paused) {
+                if (retry.idleDeadline() && now >= retry.idleDeadline()) {
+                    retry.requested(now, true);
+                    check(!retry.idleDeadline(), "Idle keyframe retry rearmed without an arriving frame");
+                    force = true; ++requests;
                 }
-                bool keyframe = !sequence || std::exchange(force, false);
-                std::vector<unsigned char> source(3500, 0x55);
-                source[0] = source[1] = source[2] = 0; source[3] = 1; source[4] = keyframe ? 0x65 : 0x41;
-                MIOSWireFrame frame{};
-                frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(source.size());
-                frame.sequence = sequence; frame.codec = MIOS_CODEC_H264; frame.keyframe = keyframe;
-                unsigned fragment = 0;
-                bool complete = false;
-                check(sender.send(&frame, sizeof frame, source.data(), frame.bytes, frame.codec, 0, [&](const void *bytes, int length) {
-                    ++fragment;
-                    if (sequence == 1 || (sequence == 3 && (wholeKeyframeLost || fragment == 2))) return true;
-                    const auto *first = static_cast<const unsigned char *>(bytes);
-                    std::vector<unsigned char> packet(first, first + length);
-                    complete = assembly.receive(packet.data(), length) || complete;
-                    return true;
-                }));
-                check(complete == (sequence != 1 && sequence != 3), "Unexpected completion during controlled media loss");
-                if (!complete) continue;
-                bool sequenceGap = sequence && sequence != last + 1;
-                last = sequence;
-                if (assembly.lost) recovering = true;
-                if (sequence == 4 && !stationary)
-                    check(assembly.lostKeyframe != wholeKeyframeLost, "Incorrect keyframe loss classification");
-                if (recovering && keyframe) {
-                    resumed[policy] = static_cast<unsigned>(now);
-                    retry.reset();
-                    check(!retry.idleDeadline() && retry.due(now));
-                    break;
-                }
-                if (recovering && (policy == 0 || (policy == 1 && now >= legacyDeadline) ||
-                    (policy == 2 && retry.due(now, assembly.lostKeyframe || sequenceGap)))) {
-                    legacyDeadline = now + 100;
-                    retry.requested(now);
-                    assembly.lostKeyframe = false;
-                    force = true; ++requests[policy];
-                }
+                continue;
+            }
+            bool keyframe = !sequence || std::exchange(force, false);
+            std::vector<unsigned char> source(3500, 0x55);
+            source[0] = source[1] = source[2] = 0; source[3] = 1; source[4] = keyframe ? 0x65 : 0x41;
+            MIOSWireFrame frame{};
+            frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(source.size());
+            frame.sequence = sequence; frame.codec = MIOS_CODEC_H264; frame.keyframe = keyframe;
+            unsigned fragment = 0;
+            bool complete = false;
+            check(sender.send(&frame, sizeof frame, source.data(), frame.bytes, frame.codec, 0, [&](const void *bytes, int length) {
+                ++fragment;
+                if (sequence == 1 || (sequence == 3 && (wholeKeyframeLost || fragment == 2))) return true;
+                const auto *first = static_cast<const unsigned char *>(bytes);
+                std::vector<unsigned char> packet(first, first + length);
+                complete = assembly.receive(packet.data(), length) || complete;
+                return true;
+            }));
+            check(complete == (sequence != 1 && sequence != 3), "Unexpected completion during controlled media loss");
+            if (!complete) continue;
+            bool sequenceGap = sequence && sequence != last + 1;
+            last = sequence;
+            if (assembly.lost) recovering = true;
+            if (sequence == 4 && !stationary)
+                check(assembly.lostKeyframe != wholeKeyframeLost, "Incorrect keyframe loss classification");
+            if (recovering && keyframe) {
+                resumed = static_cast<unsigned>(now);
+                retry.reset();
+                check(!retry.idleDeadline() && retry.due(now));
+                break;
+            }
+            if (recovering && retry.due(now, assembly.lostKeyframe || sequenceGap)) {
+                retry.requested(now);
+                assembly.lostKeyframe = false;
+                force = true; ++requests;
             }
         }
-        check(requests == std::array<unsigned, 3>{2, 2, 2}, "Recovery sent an unexpected number of requests");
-        check(resumed == (stationary ? std::array<unsigned, 3>{272, 272, 255} :
-            std::array<unsigned, 3>{85, 153, 85}),
-            "Keyframe recovery exceeded the expected fixture interval");
-        std::printf("RTP recovery %s: last-good-to-recovered ms unthrottled=%u throttled=%u current=%u\n",
-            stationary ? "stationary source" : wholeKeyframeLost ? "all keyframe packets lost" : "missing keyframe fragment",
-            resumed[0], resumed[1], resumed[2]);
+        check(requests == 2, "Recovery sent an unexpected number of requests");
+        check(resumed == (stationary ? 255u : 85u), "Keyframe recovery exceeded the expected fixture interval");
+        std::printf("RTP recovery %s: last-good-to-recovered ms=%u\n",
+            stationary ? "stationary source" : wholeKeyframeLost ? "all keyframe packets lost" : "missing keyframe fragment", resumed);
     }
 }
 
@@ -298,10 +278,8 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
         std::printf("generated_clip_psnr_db=%.4f (software fixture encoding; not device quality)\n", squareError ? 10 * std::log10(255.0 * 255 * samples / static_cast<double>(squareError)) : INFINITY);
     } catch (...) { av_packet_free(&packet); av_frame_free(&image); avcodec_free_context(&decoder); throw; }
     av_packet_free(&packet); av_frame_free(&image); avcodec_free_context(&decoder);
-#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX memory{}; check(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&memory), sizeof memory) != FALSE);
     std::printf("software_test_process_private_bytes=%llu peak_working_set_bytes=%llu\n", static_cast<unsigned long long>(memory.PrivateUsage), static_cast<unsigned long long>(memory.PeakWorkingSetSize));
-#endif
 }
 
 int main(int argc, char **argv) {
@@ -309,9 +287,7 @@ int main(int argc, char **argv) {
     SSL *a = nullptr, *b = nullptr;
     SOCKET sa = static_cast<SOCKET>(-1), sb = static_cast<SOCKET>(-1);
     try {
-#ifdef _WIN32
         WSADATA data; check(WSAStartup(MAKEWORD(2, 2), &data) == 0);
-#endif
         check(srtp_init() == srtp_err_status_ok);
         BIO *identity = miosNewIdentity(); check(identity != nullptr); char *pem = nullptr; long size = BIO_get_mem_data(identity, &pem);
         server = miosDatagramContext(1); client = miosDatagramContext(0);
@@ -320,11 +296,7 @@ int main(int argc, char **argv) {
         sa = socket(AF_INET, SOCK_DGRAM, 0); sb = socket(AF_INET, SOCK_DGRAM, 0);
         sockaddr_in aa{}, bb{}; aa.sin_family = bb.sin_family = AF_INET; aa.sin_addr.s_addr = bb.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         check(bind(sa, reinterpret_cast<sockaddr *>(&aa), sizeof aa) == 0 && bind(sb, reinterpret_cast<sockaddr *>(&bb), sizeof bb) == 0);
-#ifdef _WIN32
         int length = sizeof aa; DWORD timeout = 1500;
-#else
-        socklen_t length = sizeof aa; timeval timeout{1, 500000};
-#endif
         check(getsockname(sa, reinterpret_cast<sockaddr *>(&aa), &length) == 0 && getsockname(sb, reinterpret_cast<sockaddr *>(&bb), &length) == 0);
         check(connect(sa, reinterpret_cast<sockaddr *>(&bb), sizeof bb) == 0 && connect(sb, reinterpret_cast<sockaddr *>(&aa), sizeof aa) == 0);
         setsockopt(sa, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof timeout);
@@ -443,9 +415,7 @@ int main(int argc, char **argv) {
         }
         puts("Audio RTP sequence gap spans the incomplete block and stays zero for a source block omission");
         puts("Real DTLS-SRTP handshake, H264/HEVC reconstruction, reordering, authentication, replay and loss contracts passed");
-#ifdef _WIN32
         TransportRecoveryFixture::run(rtp, b, sa, sb);
-#endif
         }
         SSL_free(a); SSL_free(b); SSL_CTX_free(server); SSL_CTX_free(client); closesocket(sa); closesocket(sb);
         return 0;

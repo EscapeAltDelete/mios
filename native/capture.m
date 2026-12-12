@@ -15,6 +15,8 @@ extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 
+static const OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
 typedef struct {
     MIOSWireFrame wire;
     CMSampleBufferRef source;
@@ -110,7 +112,6 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     uint64_t submitted, completed, acknowledged, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
-    OSType sourceFormat;
     bool submitting, stopping, forceKeyframe;
     int32_t error;
 }
@@ -295,11 +296,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 // Control methods hold condition, releasing it only while a VT API call is active.
 - (void)applyBitrate:(unsigned)value {
     if (error) return;
-    if (stopping) {
-        if (settings->reconfigure) settings->bitrate = value;
-        else error = EPROTO;
-        return;
-    }
     if (value != bitrate) {
         while (submitting && !error) [condition wait];
         if (error) return;
@@ -357,7 +353,6 @@ int captureSession(MIOSCaptureSettings *settings) {
     receiver->outputWidth = MIOSCodedDimension(receiver->visibleWidth);
     receiver->outputHeight = MIOSCodedDimension(height);
     receiver->codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-    receiver->sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
     const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
     if (!requireHardware || !usingHardware) { fprintf(stderr, "Required native hardware encoder controls absent\n"); return 1; }
@@ -367,7 +362,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         if (!lowLatencyKey) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
         specification[(__bridge NSString *)*lowLatencyKey] = @YES;
     }
-    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(receiver->sourceFormat),
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(sourceFormat),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)receiver->outputHeight,
         receiver->codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, encoded, (__bridge void *)receiver, &receiver->session);
@@ -390,7 +385,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
     if (status) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
-    configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = receiver->sourceFormat;
+    configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
     configuration.imagePoolSize = 3; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
@@ -439,11 +434,6 @@ int captureSession(MIOSCaptureSettings *settings) {
                         control->pending = MIOSReadCommand;
                         [receiver applyMode:mode];
                     }
-                    else if (control->pending == MIOSReadBitrate) {
-                        control->pending = MIOSReadCommand;
-                        if (!sequence || sequence > UINT32_MAX) receiver->error = EPROTO;
-                        else [receiver applyBitrate:(unsigned)sequence];
-                    }
                     else if (control->pending == MIOSReadClock) {
                         control->pending = MIOSReadCommand;
                         dispatch_async(receiver->outputQueue, ^{
@@ -451,7 +441,6 @@ int captureSession(MIOSCaptureSettings *settings) {
                                 (unsigned long long)sequence, (unsigned long long)received, (unsigned long long)nowNS());
                         });
                     }
-                    else if (sequence == MIOS_CONSUMER_BITRATE) control->pending = MIOSReadBitrate;
                     else if (sequence == MIOS_CONSUMER_MODE) control->pending = MIOSReadMode;
                     else if (sequence == MIOS_CONSUMER_CLOCK) control->pending = MIOSReadClock;
                     else if (sequence == MIOS_CONSUMER_DIAGNOSTICS) settings->diagnostics = true;

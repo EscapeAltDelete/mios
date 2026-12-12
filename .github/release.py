@@ -45,16 +45,6 @@ assert re.fullmatch(r'[0-9]+', os.environ['BUILD_RUN']), 'Invalid CI provenance'
 notes = notes.removeprefix('# ' + title + '\n').lstrip()
 
 releases = request(prefix + 'releases?per_page=100')
-tidy_tag = os.environ.get('TIDY_RELEASE_NOTES', '')
-if tidy_tag:
-    previous = next(r for r in releases if r['tag_name'] == tidy_tag)
-    body = previous['body'] or ''
-    body = body.removeprefix('# ' + previous['name'] + '\n').lstrip()
-    sections = [m.start() for m in re.finditer(r'^## (?:SHA-256|Build provenance|Source, licences and relinking)\s*$', body, re.MULTILINE)]
-    if sections:
-        body = body[:min(sections)].rstrip()
-    if body != previous['body']:
-        request(prefix + 'releases/' + str(previous['id']), {'body': body}, method='PATCH')
 release = next((r for r in releases if r['tag_name'] == tag_name), None)
 assert release is None or release['draft'], 'Published releases and tags are immutable'
 try:
