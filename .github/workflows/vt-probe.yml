@@ -53,7 +53,7 @@ jobs:
 
           enum { Width = 1620, Height = 2160, Rate = 60, Frames = 120 };
           typedef struct {
-              uint64_t start, returned, end;
+              uint64_t arrival, start, returned, end;
               size_t bytes;
               OSStatus status;
               VTEncodeInfoFlags flags;
@@ -93,7 +93,8 @@ jobs:
           }
           static int probe(bool hevc, const char *trial) {
               NSMutableDictionary *spec = [@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
-              if (!hevc) {
+              bool lowLatency = (!hevc && strcmp(trial, "standard")) || !strcmp(trial, "low-latency");
+              if (lowLatency) {
                   CFStringRef ll = symbol("kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
                   if (!ll) { puts("BLOCKED: low-latency key absent"); return 2; }
                   spec[(__bridge NSString *)ll] = @YES;
@@ -136,7 +137,8 @@ jobs:
                   else if (!strcmp(trial, "delay-2")) { index = 1; requested = @2; }
                   else if (!strcmp(trial, "power-off")) { index = 2; requested = @NO; }
                   else if (!strcmp(trial, "lookahead-0")) { index = 3; requested = @0; }
-                  else if (strcmp(trial, "baseline")) return 1;
+                  else if (strcmp(trial, "baseline") && strcmp(trial, "external") && strcmp(trial, "external-aligned") &&
+                      strcmp(trial, "standard") && strcmp(trial, "low-latency")) return 1;
                   if (index >= 0) {
                       CFStringRef key = symbol(names[index]);
                       if (!key) { puts("UNSUPPORTED: property symbol absent"); return 3; }
@@ -152,12 +154,21 @@ jobs:
                   status = VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &hardware);
                   bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
                   if (hardware) CFRelease(hardware);
-                  if (!accelerated && (hevc || status != kVTPropertyNotSupportedErr)) {
+                  if (!accelerated && (!lowLatency || status != kVTPropertyNotSupportedErr)) {
                       printf("BLOCKED: hardware status not established (%d)\n", status); return 2;
                   }
                   CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
                   if (!pool) { puts("BLOCKED: no encoder source pool"); return 2; }
-                  NSLog(@"POOL attributes=%@", (__bridge id)CVPixelBufferPoolGetPixelBufferAttributes(pool));
+                  NSDictionary *poolAttrs = (__bridge NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(pool);
+                  NSLog(@"POOL attributes=%@", poolAttrs);
+                  bool external = !strcmp(trial, "external") || !strcmp(trial, "external-aligned");
+                  NSMutableDictionary *externalAttrs = [attrs mutableCopy];
+                  if (!strcmp(trial, "external-aligned")) {
+                      for (NSString *key in @[( __bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey, (__bridge NSString *)kCVPixelBufferPlaneAlignmentKey]) {
+                          if (!poolAttrs[key]) { puts("BLOCKED: preferred alignment absent"); return 2; }
+                          externalAttrs[key] = poolAttrs[key];
+                      }
+                  }
                   unsigned submitted = 0, skipped = 0;
                   uint64_t begin = clockNS();
                   for (unsigned i = 0; i < Frames; ++i) {
@@ -168,8 +179,10 @@ jobs:
                           nanosleep(&wait, NULL);
                       }
                       if (atomic_load_explicit(&pending, memory_order_acquire) >= 2) { ++skipped; continue; }
+                      uint64_t arrival = clockNS();
                       CVPixelBufferRef buffer = NULL;
-                      CVReturn created = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &buffer);
+                      CVReturn created = external ? CVPixelBufferCreate(NULL, Width, Height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                          (__bridge CFDictionaryRef)externalAttrs, &buffer) : CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &buffer);
                       if (created || !buffer) { printf("PIXEL BUFFER status=%d\n", created); return 1; }
                       if (CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                           CVPixelBufferGetWidth(buffer) != Width || CVPixelBufferGetHeight(buffer) != Height ||
@@ -179,6 +192,7 @@ jobs:
                       if (CVPixelBufferLockBaseAddress(buffer, 0)) { CVPixelBufferRelease(buffer); return 1; }
                       size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
                       uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
+                      if (!submitted) printf("SOURCE stride_y=%zu stride_uv=%zu iosurface=%d\n", stride, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1), CVPixelBufferGetIOSurface(buffer) != NULL);
                       for (unsigned row = 0; row < Height; ++row)
                           for (unsigned x = 0; x < Width; x += 16)
                               memset(y + row * stride + x, 16 + ((row / 16 * 17 + x / 16 * 29 + i * 7) % 220), Width - x < 16 ? Width - x : 16);
@@ -188,7 +202,7 @@ jobs:
                       Frame *frame = &frames[i];
                       atomic_init(&frame->done, false);
                       atomic_fetch_add_explicit(&pending, 1, memory_order_acq_rel);
-                      frame->start = clockNS();
+                      frame->arrival = arrival; frame->start = clockNS();
                       VTEncodeInfoFlags flags = 0;
                       status = VTCompressionSessionEncodeFrame(session, buffer, CMTimeMake(i, Rate), kCMTimeInvalid, NULL, frame, &flags);
                       frame->returned = clockNS();
@@ -198,7 +212,9 @@ jobs:
                   }
                   status = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
                   if (status) { printf("COMPLETE status=%d\n", status); return 1; }
-                  double call[Frames], full[Frames], post[Frames];
+                  double call[Frames], full[Frames], post[Frames], prep[Frames], interval[Frames];
+                  uint64_t previous = 0;
+                  unsigned intervals = 0;
                   unsigned n = 0, delivered = 0, dropped = 0, synchronous = 0;
                   uint64_t bytes = 0;
                   for (unsigned i = 0; i < Frames; ++i) {
@@ -207,7 +223,10 @@ jobs:
                       if (!atomic_load_explicit(&f->done, memory_order_acquire) || f->status || (f->flags & kVTEncodeInfo_FrameDropped) || !f->bytes) { ++dropped; continue; }
                       ++delivered; bytes += f->bytes;
                       if (f->end < f->returned) ++synchronous;
-                      if (i < 10) continue;
+                      if (previous && i >= 10) interval[intervals++] = (f->start - previous) / 1e6;
+                      previous = f->start;
+                      if (i < 10 || i >= Frames - 2) continue;
+                      prep[n] = (f->start - f->arrival) / 1e6;
                       call[n] = (f->returned - f->start) / 1e6;
                       full[n] = (f->end - f->start) / 1e6;
                       post[n] = ((double)f->end - f->returned) / 1e6;
@@ -215,6 +234,7 @@ jobs:
                   }
                   printf("SYNTHETIC MAC ONLY source=%u submitted=%u skipped=%u delivered=%u dropped=%u synchronous=%u bytes=%llu wall_ms=%.3f\n",
                       Frames, submitted, skipped, delivered, dropped, synchronous, (unsigned long long)bytes, (clockNS()-begin)/1e6);
+                  stats("prepare_source", prep, n); stats("accepted_interval", interval, intervals);
                   stats("submit", call, n); stats("encode", full, n); stats("after_return", post, n);
                   result = delivered && delivered + dropped == submitted ? 0 : 1;
               } @finally {
@@ -235,8 +255,9 @@ jobs:
           cd "$HOME/Downloads/mios/vt-probe"
           python3 -u - <<'PY'
           import subprocess
-          cases = [(codec, trial) for codec in ('h264', 'hevc') for trial in ('baseline', 'max-rate', 'delay-1', 'delay-2', 'power-off')]
-          cases += [('hevc', 'lookahead-0')]
+          orders = [('baseline', 'external', 'external-aligned'), ('external-aligned', 'external', 'baseline'), ('external', 'baseline', 'external-aligned')]
+          cases = [(codec, trial) for order in orders for codec in ('h264', 'hevc') for trial in order]
+          cases += [('h264', 'standard'), ('hevc', 'low-latency')]
           for codec, trial in cases:
               print(f'\nTRIAL {codec} {trial}', flush=True)
               try:
