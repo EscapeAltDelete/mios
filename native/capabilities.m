@@ -28,16 +28,23 @@ const MIOSNativeDisplay *nativeDisplay(void) {
     return display.width ? &display : NULL;
 }
 
-NSDictionary *encoderTransferProperties(unsigned width, unsigned height) {
+NSDictionary *encoderProperties(unsigned width, unsigned height, NSNumber *fps, NSNumber *bitrate, bool hevc) {
+    NSMutableDictionary *properties = [@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
+        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
+        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:fps,
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:fps,
+        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:bitrate,
+        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)} mutableCopy];
     unsigned codedWidth = MIOSCodedDimension(width), codedHeight = MIOSCodedDimension(height);
-    if (codedWidth == width && codedHeight == height) return nil;
+    if (codedWidth == width && codedHeight == height) return properties;
     // Pad odd dimensions instead of stretching or dropping native edge pixels.
-    return @{(__bridge NSString *)kVTPixelTransferPropertyKey_ScalingMode:(__bridge NSString *)kVTScalingMode_Letterbox,
+    properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = @{(__bridge NSString *)kVTPixelTransferPropertyKey_ScalingMode:(__bridge NSString *)kVTScalingMode_Letterbox,
         (__bridge NSString *)kVTPixelTransferPropertyKey_DestinationCleanAperture:@{
             (__bridge NSString *)kCVImageBufferCleanApertureWidthKey:@(width),
             (__bridge NSString *)kCVImageBufferCleanApertureHeightKey:@(height),
             (__bridge NSString *)kCVImageBufferCleanApertureHorizontalOffsetKey:@(-((double)codedWidth - width) / 2),
             (__bridge NSString *)kCVImageBufferCleanApertureVerticalOffsetKey:@(-((double)codedHeight - height) / 2)}};
+    return properties;
 }
 
 int exportCapabilities(NSString *cachePath) {
@@ -98,14 +105,7 @@ int exportCapabilities(NSString *cachePath) {
             (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, NULL, NULL, &session);
         bool available = false;
         if (!status) {
-            NSMutableDictionary *properties = [@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
-                (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
-                (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:fps,
-                (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:fps,
-                (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:bitrate,
-                (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(lowLatency ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)} mutableCopy];
-            NSDictionary *transfer = encoderTransferProperties(visibleWidth, visibleHeight);
-            if (transfer) properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = transfer;
+            NSDictionary *properties = encoderProperties(visibleWidth, visibleHeight, fps, bitrate, !lowLatency);
             status = VTSessionSetProperties(session, (__bridge CFDictionaryRef)properties);
             if (!status) status = VTCompressionSessionPrepareToEncodeFrames(session);
             CFTypeRef hardware = NULL;

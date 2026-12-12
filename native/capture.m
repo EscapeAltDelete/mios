@@ -365,14 +365,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)receiver->outputHeight,
         receiver->codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, encoded, (__bridge void *)receiver, &receiver->session);
     if (status) { fprintf(stderr, "Native hardware encoder creation: %d\n", status); return 1; }
-    NSMutableDictionary *properties = [@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
-        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
-        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:@(fps),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(fps),
-        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate),
-        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)} mutableCopy];
-    NSDictionary *transfer = encoderTransferProperties(receiver->visibleWidth, receiver->visibleHeight);
-    if (transfer) properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = transfer;
+    NSDictionary *properties = encoderProperties(receiver->visibleWidth, receiver->visibleHeight, @(fps), @(bitrate), hevc);
     status = VTSessionSetProperties(receiver->session, (__bridge CFDictionaryRef)properties);
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(receiver->session);
     if (status) { fprintf(stderr, "Native hardware encoder configuration: %d\n", status); return 1; }

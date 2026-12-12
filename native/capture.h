@@ -6,8 +6,8 @@
 typedef struct { unsigned width, height, maximumFPS; } MIOSNativeDisplay;
 const MIOSNativeDisplay *nativeDisplay(void);
 #ifdef __OBJC__
-@class NSDictionary;
-NSDictionary *encoderTransferProperties(unsigned, unsigned);
+@class NSDictionary, NSNumber;
+NSDictionary *encoderProperties(unsigned, unsigned, NSNumber *, NSNumber *, bool);
 #endif
 
 typedef enum { MIOSReadCommand, MIOSReadMode, MIOSReadClock } MIOSControlKind;
