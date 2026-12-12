@@ -1,6 +1,6 @@
-# mios 0.5.5
+# mios 0.5.6
 
-- Batch native Wi-Fi video datagrams to reduce sender CPU work and transmission time while preserving SRTP protection and packet boundaries.
-- Remove redundant capture operations and compile test-only presentation accounting out of the application. USB and Wi-Fi audio transport behavior remains unchanged.
+- Cache verified iOS hardware encoder modes and initialize the Windows GPU while the iPad reports its capabilities. The selected encoder is validated afresh on each connection.
+- Replace the JSON capability response with a bounded binary table. The response was 86% smaller on the tested iPad.
 
-Install the matching Windows executable and RootHide package. Existing current-format pairing records are retained.
+Update the Windows executable and RootHide package together. Existing pairing records are retained.
