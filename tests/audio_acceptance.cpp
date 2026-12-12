@@ -1,8 +1,10 @@
 #include "../windows/audio.h"
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <audiopolicy.h>
 #include <audioclientactivationparams.h>
 #include <wrl/implements.h>
@@ -55,9 +57,22 @@ static ComPtr<IAudioClient> openProcessLoopback() {
     return capture;
 }
 
-static void verifyVolume(IMMDevice *device, AudioOutput &output, const GUID &session, const MIOSWireAudioFormat &format) {
-    ComPtr<IAudioSessionManager> manager; ComPtr<ISimpleAudioVolume> volume;
+static ComPtr<IMMDevice> testEndpoint() {
+    ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open test endpoint");
+    check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device), "Read test render endpoint");
+    return device;
+}
+
+static ComPtr<IAudioSessionManager> testSessionManager(IMMDevice *device) {
+    ComPtr<IAudioSessionManager> manager;
     check(device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(manager.GetAddressOf())), "Open test audio session");
+    return manager;
+}
+
+static void verifyVolume(IMMDevice *device, AudioOutput &output, const GUID &session, const MIOSWireAudioFormat &format) {
+    auto manager = testSessionManager(device);
+    ComPtr<ISimpleAudioVolume> volume;
     check(manager->GetSimpleAudioVolume(&session, 0, &volume), "Read mios session volume");
     GUID otherSession{};
     check(CoCreateGuid(&otherSession), "Create second audio session");
@@ -72,6 +87,35 @@ static void verifyVolume(IMMDevice *device, AudioOutput &output, const GUID &ses
     check(volume->GetMute(&muted), "Read second stream mute");
     if (std::abs(gain - .64f) > .0001f || muted) throw std::runtime_error("Audio settings leaked between streams");
     output.setVolume(1, false);
+}
+
+static void measureReset() {
+    auto device = testEndpoint();
+    LPWSTR rawId = nullptr;
+    check(device->GetId(&rawId), "Read test endpoint ID");
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(rawId, CoTaskMemFree);
+    GUID session{};
+    check(CoCreateGuid(&session), "Create muted reset probe session");
+    MIOSWireAudioFormat format{MIOS_AUDIO_MAGIC, 48000, 2, 32, 512, 1};
+    AudioOutput output(format, id.get(), session);
+    output.setVolume(0, true);
+    ComPtr<ISimpleAudioVolume> volume;
+    check(testSessionManager(device.Get())->GetSimpleAudioVolume(&session, 0, &volume), "Open reset probe volume");
+    float gain = 1; BOOL muted = FALSE;
+    check(volume->GetMasterVolume(&gain), "Read back reset probe gain");
+    check(volume->GetMute(&muted), "Read back reset probe mute");
+    if (gain != 0 || !muted) throw std::runtime_error("Reset probe requires mute and zero gain");
+    AudioGap gap;
+    for (uint64_t sequence : {0ull, 1ull, 2ull, 4ull}) {
+        std::fill_n(output.buffer(), 1024, 0.0f);
+        MIOSWireAudioBlock block{MIOS_AUDIO_BLOCK_MAGIC, 4096, sequence, 0, sequence * 512};
+        gap = output.submit(block, true);
+    }
+    if (gap.blocks != 1 || gap.samples != 512 || output.discontinuities != 1 || gap.discarded.total() > 1536)
+        throw std::runtime_error("Reset probe counted an unexpected discontinuity");
+    printf("muted=1 gain=0 missing_frames=%llu discarded_endpoint_frames=%u discarded_pending_frames=%u endpoint_capacity_frames=%u\n",
+        static_cast<unsigned long long>(gap.samples), gap.discarded.endpoint, gap.discarded.pending, output.bufferFrames);
+    output.stop();
 }
 
 static constexpr unsigned captureRate = 44100;
@@ -167,15 +211,18 @@ int wmain(int argc, wchar_t **argv) {
             checkFidelityContract();
             puts("Audio format and full-recording fidelity contracts passed"); return 0;
         }
+        bool resetProbe = argc == 2 && std::wstring_view(argv[1]) == L"--reset-probe";
         std::wstring mode = argc == 4 ? argv[3] : L"";
         unsigned startupBlocks = mode == L"--single-block-loopback" ? 1u :
             mode == L"--paced-loopback" || mode == L"--late-loopback" ? 3u : 0u;
         bool paced = startupBlocks != 0;
         bool loopback = mode == L"--loopback" || paced;
-        if (argc != 3 && !loopback) throw std::runtime_error("Usage: mios-audio-test stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback]");
+        if (argc != 3 && !loopback && !resetProbe)
+            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
+        if (resetProbe) { measureReset(); CoUninitialize(); return 0; }
         {
             std::ifstream source(argv[1], std::ios::binary);
             auto read = [&](void *data, size_t bytes) {
@@ -195,9 +242,7 @@ int wmain(int argc, wchar_t **argv) {
             REFERENCE_TIME capturePeriod = 0;
             std::vector<float> recording;
             if (loopback) {
-                ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
-                check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open loopback endpoint");
-                check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device), "Read loopback render endpoint");
+                auto device = testEndpoint();
                 verifyVolume(device.Get(), output, session, format);
                 output.setVolume(loopbackGain, false);
                 ComPtr<IAudioClient3> engine;
