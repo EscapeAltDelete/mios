@@ -22,7 +22,7 @@ class AudioOutput {
     std::array<Block, 4> blocks;
     unsigned head = 0, tail = 0;
     uint64_t lastSequence = 0, nextSample = 0;
-    bool haveSequence = false, started = false, starved = false;
+    bool haveSequence = false, started = false, starved = false, primingAfterReset = false;
     unsigned pendingFrames() const;
 public:
     uint64_t submittedFrames = 0, discontinuities = 0, emptyBufferObservations = 0;
