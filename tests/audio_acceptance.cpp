@@ -125,19 +125,19 @@ static constexpr float loopbackGain = .02f;
 static constexpr float gapLoopbackGain = .005f;
 static constexpr std::array<unsigned, 2> frequencies{440, 660};
 
-static std::array<double, 4> validateTones(std::span<const float> recording, size_t expectedFrames) {
+static std::array<double, 4> validateTones(std::span<const float> recording, size_t expectedFrames, unsigned rate = captureRate) {
     size_t first = 0, end = recording.size() / 2;
     auto active = [&](size_t i) { return std::abs(recording[2 * i]) > .02f || std::abs(recording[2 * i + 1]) > .02f; };
     while (first < end && !active(first)) ++first;
     while (first < end && !active(end - 1)) --end;
-    size_t frames = end - first, tolerance = captureRate * 8 / 1000;
+    size_t frames = end - first, tolerance = rate * 8 / 1000;
     for (size_t i = first, silent = 0; i < end; ++i) {
         silent = active(i) ? 0 : silent + 1;
-        if (silent >= (captureRate * 3 + 999) / 1000)
+        if (silent >= (rate * 3 + 999) / 1000)
             throw std::runtime_error("Loopback playback contains a signal gap of at least 3 ms");
     }
-    constexpr size_t window = captureRate / 20;
-    constexpr double windowSize = static_cast<double>(window);
+    const size_t window = rate / 20;
+    const double windowSize = static_cast<double>(window);
     if (frames < window || frames + tolerance < expectedFrames || frames > expectedFrames + tolerance)
         throw std::runtime_error("Loopback tone duration differs from the fixture (observed " + std::to_string(frames) +
             " frames, expected " + std::to_string(expectedFrames) + ")");
@@ -152,7 +152,7 @@ static std::array<double, 4> validateTones(std::span<const float> recording, siz
                 double value = recording[(block + i) * 2 + channel];
                 energy += value * value;
                 for (unsigned tone = 0; tone < 2; ++tone) {
-                    double phase = 2 * std::numbers::pi * frequencies[tone] * static_cast<double>(i) / captureRate;
+                    double phase = 2 * std::numbers::pi * frequencies[tone] * static_cast<double>(i) / rate;
                     sine[tone] += value * std::sin(phase); cosine[tone] += value * std::cos(phase);
                 }
             }
@@ -217,7 +217,8 @@ int wmain(int argc, wchar_t **argv) {
         }
         bool resetProbe = argc == 2 && std::wstring_view(argv[1]) == L"--reset-probe";
         std::wstring mode = argc == 4 ? argv[3] : L"";
-        bool gapLoopback = mode == L"--gap-loopback";
+        const unsigned loopbackRate = mode == L"--gap-loopback-48k" ? 48000 : captureRate;
+        bool gapLoopback = mode == L"--gap-loopback" || mode == L"--gap-loopback-48k";
         bool gapRender = mode == L"--gap-render";
         bool gapProbe = gapLoopback || gapRender;
         unsigned startupBlocks = mode == L"--single-block-loopback" ? 1u :
@@ -225,7 +226,7 @@ int wmain(int argc, wchar_t **argv) {
         bool paced = startupBlocks != 0;
         bool loopback = mode == L"--loopback" || (paced && !gapRender);
         if (argc != 3 && !loopback && !gapRender && !resetProbe)
-            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback | --gap-loopback | --gap-render]");
+            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback | --gap-loopback | --gap-loopback-48k | --gap-render]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
@@ -272,7 +273,7 @@ int wmain(int argc, wchar_t **argv) {
                     sharedPeriodStatus = engine->GetSharedModeEnginePeriod(&playback.Format, &sharedDefault, &sharedFundamental, &sharedMin, &sharedMax);
                 }
                 capture = openProcessLoopback();
-                WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, captureRate, captureRate * 4, 4, 16, 0};
+                WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, loopbackRate, loopbackRate * 4, 4, 16, 0};
                 check(capture->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 0, 0, &pcm, nullptr), "Initialize process-only stereo loopback");
                 capturePeriod = static_cast<REFERENCE_TIME>(output.defaultPeriodFrames) * 10000000 / 48000;
@@ -280,7 +281,7 @@ int wmain(int argc, wchar_t **argv) {
                 if (!captured.get()) throw std::runtime_error("Create loopback event failed");
                 check(capture->SetEventHandle(captured.get()), "Set loopback event");
                 check(capture->GetService(IID_PPV_ARGS(&samples)), "Open loopback buffers");
-                recording.reserve(static_cast<size_t>(captureRate) * 4);
+                recording.reserve(static_cast<size_t>(loopbackRate) * 4);
                 check(capture->Start(), "Start loopback capture");
             }
             if (paced) {
@@ -295,7 +296,7 @@ int wmain(int argc, wchar_t **argv) {
                     uint64_t position = 0, qpc = 0;
                     check(samples->GetBuffer(&data, &count, &flags, &position, &qpc), "Acquire loopback samples");
                     if (gapLoopback) captureTiming.push_back({position, qpc, count, flags});
-                    bool tooLong = recording.size() + static_cast<size_t>(count) * 2 > static_cast<size_t>(captureRate) * 4;
+                    bool tooLong = recording.size() + static_cast<size_t>(count) * 2 > static_cast<size_t>(loopbackRate) * 4;
                     if (!tooLong) {
                         size_t offset = recording.size(); recording.resize(offset + static_cast<size_t>(count) * 2);
                         if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
@@ -396,7 +397,7 @@ int wmain(int argc, wchar_t **argv) {
                 size_t startFrame = 0, lastActive = 0;
                 for (size_t frame = 0; frame < recording.size() / 2; ++frame) {
                     if (std::abs(recording[frame * 2]) <= .03f && std::abs(recording[frame * 2 + 1]) <= .03f) continue;
-                    if (gapRuns.empty() || frame - lastActive >= captureRate * 3 / 1000) {
+                    if (gapRuns.empty() || frame - lastActive >= loopbackRate * 3 / 1000) {
                         if (!gapRuns.empty()) {
                             gapRuns.back() = lastActive + 1 - startFrame;
                             gapRuns.push_back(frame - lastActive - 1);
@@ -411,15 +412,15 @@ int wmain(int argc, wchar_t **argv) {
                 finalRunStart = startFrame;
                 auto tail = std::span<const float>(recording).subspan(startFrame * 2, gapRuns.back() * 2);
                 try {
-                    gapTones = validateTones(tail, gapRuns.back());
+                    gapTones = validateTones(tail, gapRuns.back(), loopbackRate);
                     gapFidelity = true;
                 } catch (const std::runtime_error &error) {
                     std::fprintf(stderr, "%s\n", error.what());
                 }
-                constexpr size_t window = captureRate * 6 / 100, step = captureRate / 100;
+                const size_t window = loopbackRate * 6 / 100, step = loopbackRate / 100;
                 for (size_t frame = 0; frame + window <= gapRuns.back(); frame += step) {
                     try {
-                        validateTones(tail.subspan(frame * 2, window * 2), window);
+                        validateTones(tail.subspan(frame * 2, window * 2), window, loopbackRate);
                     } catch (const std::runtime_error &) {
                         failedWindows.push_back(frame / step * 10);
                     }
@@ -434,7 +435,7 @@ int wmain(int argc, wchar_t **argv) {
                 << ",\"discontinuities\":" << output.discontinuities << ",\"empty_buffer_observations\":" << output.emptyBufferObservations
                 << ",\"device_default_period_frames\":" << output.defaultPeriodFrames << ",\"buffer_capacity_frames\":" << output.bufferFrames
                 << ",\"reported_stream_latency_100ns\":" << output.streamLatency;
-            if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << captureRate
+            if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << loopbackRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
                 << ",\"playback_gain\":" << gain << ",\"paced_delivery\":" << (paced ? "true" : "false")
                 << ",\"initial_burst_blocks\":" << startupBlocks
