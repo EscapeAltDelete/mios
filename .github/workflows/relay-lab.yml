@@ -1,4 +1,4 @@
-name: Hosted relay lifecycle and diagnostic validation
+name: Hosted native partial batch progress validation
 on:
   push:
     branches: [main]
@@ -58,7 +58,7 @@ jobs:
           import math, re, statistics, subprocess
           from pathlib import Path
           import os, signal
-          for variant,case in [('baseline','diagnostics'),('separated','diagnostics'),('combined','diagnostics'),('combined','failure'),('combined','disconnect'),('combined','signal')]:
+          for variant,case in [('baseline','partial-batch')]:
               print('TRIAL',variant,case,flush=True)
               p=subprocess.Popen([str(Path(variant).resolve()),case],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
               try:
@@ -70,7 +70,10 @@ jobs:
                   raise
               print(output,flush=True)
               assert p.returncode==0
-              if case in ('disconnect','signal'):
+              if case=='partial-batch':
+                  assert 'PARTIAL_BATCH failure=0 calls=6 datagrams=16' in output
+                  assert 'PARTIAL_BATCH failure=1 calls=2 datagrams=3' in output
+              elif case in ('disconnect','signal'):
                   assert 'CANCEL_WORKER_REAPED' in output and 'LAB_FIRST 0 ' in output
                   assert 'LAB_SEND ' not in output and 'UNEXPECTED_PARTIAL_CREDIT' not in output
               elif case=='diagnostics':

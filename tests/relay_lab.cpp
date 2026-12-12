@@ -136,13 +136,47 @@ static void sendControls(SSL *ssl) {
         require(SSL_write(ssl,&record,sizeof record)==sizeof record&&SSL_write(ssl,&command,sizeof command)==sizeof command,"Enable diagnostic mode");
     }
 }
+static SendUDPBatch nativeBatch=nullptr;
+static unsigned batchCalls=0;
+static bool failSecond=false;
+static ssize_t limitedBatch(int fd,const UDPMessage *messages,unsigned count,int flags) {
+    ++batchCalls;
+    if(failSecond&&batchCalls==2){errno=ENOBUFS;return -1;}
+    // Submit real datagrams, but limit each call to three entries to exercise
+    // the actual production wrapper's short-success and error handling.
+    return nativeBatch(fd,messages,std::min(count,3u),flags);
+}
+static void partialBatch(int tx,int rx) {
+    nativeBatch=reinterpret_cast<SendUDPBatch>(dlsym(RTLD_DEFAULT,"sendmsg_x"));
+    require(nativeBatch!=nullptr,"Darwin batch syscall required for fixture");
+    VideoDatagrams batch;
+    int lengths[udpBatchSize];
+    for(unsigned i=0;i<udpBatchSize;++i){
+        lengths[i]=static_cast<int>(1000+i);
+        std::fill_n(batch.packets[i].data(),lengths[i],static_cast<unsigned char>(i+1));
+    }
+    for(bool failure:{false,true}){
+        failSecond=failure;batchCalls=0;
+        require(batch.send(tx,limitedBatch,lengths,udpBatchSize)!=failure,"Partial batch outcome");
+        unsigned count=failure?3:udpBatchSize;
+        for(unsigned i=0;i<count;++i){
+            std::array<unsigned char,1400> bytes{};
+            auto n=recv(rx,bytes.data(),bytes.size(),0);
+            require(n==lengths[i]&&std::all_of(bytes.begin(),bytes.begin()+n,[&](unsigned char value){return value==i+1;}),"Exact datagram prefix, order and length");
+        }
+        pollfd ready{rx,POLLIN,0};require(poll(&ready,1,0)==0,"No duplicated or extra datagrams");
+        require(batchCalls==(failure?2u:6u),"Partial syscall progress");
+        std::printf("PARTIAL_BATCH failure=%u calls=%u datagrams=%u\n",failure?1u:0u,batchCalls,count);
+    }
+}
 int main(int argc,char **argv) {
     if(argc==2&&!std::strcmp(argv[1],"--stream"))return worker();
     if(argc!=2)return 1;
     try {
         bool diagnostics=!std::strcmp(argv[1],"diagnostics"),pressure=diagnostics||!std::strcmp(argv[1],"pressure"),failure=!std::strcmp(argv[1],"failure");
         bool cancel=!std::strcmp(argv[1],"disconnect")||!std::strcmp(argv[1],"signal");
-        require(pressure||failure||cancel||!std::strcmp(argv[1],"normal"),"Test case");
+        bool partial=!std::strcmp(argv[1],"partial-batch");
+        require(pressure||failure||cancel||partial||!std::strcmp(argv[1],"normal"),"Test case");
         setenv("MIOS_LAB_PRESSURE",pressure?"1":"0",1);setenv("MIOS_LAB_FAILURE",failure?"1":"0",1);
         setenv("MIOS_LAB_DIAGNOSTICS",diagnostics?"1":"0",1);setenv("MIOS_LAB_CANCEL",cancel?"1":"0",1);
         signal(SIGPIPE,SIG_IGN);
@@ -160,6 +194,7 @@ int main(int argc,char **argv) {
         }
         for(unsigned i=0;i<2;++i)require(connect(udp[i],reinterpret_cast<sockaddr *>(&addr[1-i]),sizeof addr[i])==0,"UDP connect");
         require(setsockopt(udp[1],SOL_SOCKET,SO_RCVBUF,&large,sizeof large)==0,"UDP buffer");
+        if(partial){partialBatch(udp[0],udp[1]);for(unsigned i=0;i<2;++i){close(udp[i]);close(tlsfd[i]);}closeSignals();return 0;}
         BIO *identity=miosNewIdentity();require(identity!=nullptr,"Temporary identity");
         char *pem=nullptr;int length=static_cast<int>(BIO_get_mem_data(identity,&pem));
         SSL_CTX *ctx[4]={miosContext(1),miosContext(0),miosDatagramContext(1),miosDatagramContext(0)};
