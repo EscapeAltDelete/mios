@@ -22,7 +22,9 @@ jobs:
           xcrun --sdk macosx clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/native_udp_batch.cpp -o out/host-probe
           python3 -c 'import subprocess; subprocess.run(["out/host-probe"], timeout=15, check=True)'
           xcrun --sdk iphoneos clang++ -arch arm64 -std=c++17 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror tests/native_udp_batch.cpp -o out/udp-batch-probe
-          codesign --force --sign - --timestamp=none out/udp-batch-probe
+          plutil -create xml1 out/udp-probe.entitlements
+          plutil -insert platform-application -bool YES out/udp-probe.entitlements
+          codesign --force --sign - --timestamp=none --entitlements out/udp-probe.entitlements out/udp-batch-probe
           codesign --verify --strict out/udp-batch-probe
           (cd out && shasum -a 256 udp-batch-probe > udp-batch-probe.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
