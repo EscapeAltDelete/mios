@@ -236,7 +236,7 @@ int wmain(int argc, wchar_t **argv) {
             check(CoCreateGuid(&session), "Create audio session");
             AudioOutput output(format, L"", session); output.setVolume(1, false);
             ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
-            ComPtr<IAudioClock> playback;
+            ComPtr<IAudioClock> playbackClock;
             Handle captured, delivery;
             unsigned captureDiscontinuities = 0;
             UINT32 sharedDefault = 0, sharedFundamental = 0, sharedMin = 0, sharedMax = 0;
@@ -249,7 +249,7 @@ int wmain(int argc, wchar_t **argv) {
                 auto device = testEndpoint();
                 verifyVolume(device.Get(), output, session, format);
                 output.setVolume(gain, false);
-                if (gapLoopback) check(output.playbackClock(&playback), "Open playback clock for gap measurement");
+                if (gapLoopback) check(output.playbackClock(&playbackClock), "Open playback clock for gap measurement");
                 ComPtr<IAudioClient3> engine;
                 sharedPeriodStatus = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(engine.GetAddressOf()));
                 if (SUCCEEDED(sharedPeriodStatus)) {
@@ -339,10 +339,10 @@ int wmain(int argc, wchar_t **argv) {
                 }
                 read(output.buffer(), block.bytes);
                 uint64_t before = 0, after = 0;
-                if (playback) check(playback->GetPosition(&before, nullptr), "Read playback position before submit");
+                if (playbackClock) check(playbackClock->GetPosition(&before, nullptr), "Read playback position before submit");
                 auto gap = output.submit(block, gapLoopback);
-                if (playback) {
-                    check(playback->GetPosition(&after, nullptr), "Read playback position after submit");
+                if (playbackClock) {
+                    check(playbackClock->GetPosition(&after, nullptr), "Read playback position after submit");
                     if (gap.blocks || gap.samples)
                         gapEvents.push_back({gap.samples, gap.discarded.total(), before, after});
                     queueDepths.push_back(output.queueDepth().total());
