@@ -371,7 +371,7 @@ int main(int argc, char **argv) {
         std::vector<unsigned char> pendingAudio;
         const unsigned char *firstAudioStorage = nullptr;
         uint16_t nextAudioPacket = 0;
-        size_t lostPacketCount = 0;
+        size_t incompleteBlockSpan = 0;
         for (uint64_t sequence : {0ull, 2ull, 3ull, 4ull}) {
             std::array<unsigned char, 4096> source;
             source.fill(static_cast<unsigned char>(sequence + 1));
@@ -387,13 +387,14 @@ int main(int argc, char **argv) {
                 }));
             if (sequence == 3) {
                 check(completed == 0, "Audio with a missing fragment was delivered");
-                lostPacketCount = fragments;
+                check(fragments > 1, "The fixture must deliver the other fragments of the incomplete block");
+                incompleteBlockSpan = fragments;
                 continue;
             }
             check(completed == 1 && audio.lost == (sequence != 0));
             if (sequence)
-                check(static_cast<uint16_t>(audio.firstPacket - nextAudioPacket) == lostPacketCount,
-                    "Distinguish source block omissions from missing RTP packets");
+                check(static_cast<uint16_t>(audio.firstPacket - nextAudioPacket) == incompleteBlockSpan,
+                    "The RTP sequence gap spans the entire undelivered block even if just one fragment was withheld");
             nextAudioPacket = static_cast<uint16_t>(audio.firstPacket + audio.fragments());
             audio.lost = false;
             pendingAudio.swap(audio.frame);
@@ -403,7 +404,7 @@ int main(int argc, char **argv) {
             if (!sequence) firstAudioStorage = pendingAudio.data();
             if (sequence == 4) check(pendingAudio.data() == firstAudioStorage, "Reuse RTP audio storage");
         }
-        puts("Authenticated audio gap counters distinguished source omissions and RTP fragment loss");
+        puts("Audio RTP sequence gap spans the incomplete block and stays zero for a source block omission");
         puts("Real DTLS-SRTP handshake, H264/HEVC reconstruction, reordering, authentication, replay and loss contracts passed");
 #ifdef _WIN32
         TransportRecoveryFixture::run(rtp, b, sa, sb);

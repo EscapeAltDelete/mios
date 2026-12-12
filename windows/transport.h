@@ -51,7 +51,7 @@ class Transport {
     unsigned channel;
     bool ended = false, needKeyframe = true;
     bool haveAudioPacket = false;
-    uint16_t nextAudioPacket = 0, missingAudioPackets = 0;
+    uint16_t nextAudioPacket = 0, audioSequenceGap = 0;
     std::vector<unsigned char> pending;
     size_t offset = 0;
     DWORD recordRemaining = 0;
@@ -71,7 +71,7 @@ public:
     bool read(void *, DWORD, bool allowEnd = false);
     void write(const void *, DWORD);
     void finishInput();
-    unsigned audioPacketGap() const { return missingAudioPackets; }
+    unsigned audioRtpSequenceGap() const { return audioSequenceGap; }
     DWORD wait();
     void setVideoStorage(std::function<unsigned char *(unsigned)> storage);
     void setTimeout(DWORD milliseconds) { responseTimeout = milliseconds; }
