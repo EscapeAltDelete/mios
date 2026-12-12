@@ -49,7 +49,9 @@ class CaptureContracts(unittest.TestCase):
         self.assertIn("MIOSScaledWidth(display->width, display->height, height)", CAPTURE)
         self.assertIn("MIOSCodedDimension(receiver->visibleWidth)", CAPTURE)
         self.assertIn("MIOSCodedDimension(height)", CAPTURE)
-        self.assertIn("configuration.size = (CGSize){display->width, display->height}", CAPTURE)
+        self.assertRegex(CAPTURE, r"configuration\.size = receiver->visibleWidth == receiver->outputWidth && "
+                         r"height == receiver->outputHeight \?\s*\(CGSize\)\{receiver->visibleWidth, height\} : "
+                         r"\(CGSize\)\{display->width, display->height\};")
 
     def test_windows_preserves_specific_source_error_over_summary(self):
         self.assertIn('text.rfind("Encoder run failed:", 0) != 0 || lastError.empty()', WINDOWS)
