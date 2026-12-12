@@ -178,7 +178,7 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
         if(!encoderPool){puts("BLOCKED encoder pool");return 2;}
         CVPixelBufferRef inspect=NULL;
         if(CVPixelBufferPoolCreatePixelBuffer(NULL,encoderPool,&inspect))return 1;
-        if(!layout(inspect,w,h,fmt)){CVPixelBufferRelease(inspect);puts("Unexpected encoder pool format");return 1;}
+        if(!layout(inspect,w,h,fmt)){CVPixelBufferRelease(inspect);puts("BLOCKED encoder pool does not supply requested layout");return 2;}
         padding(inspect,"ENCODER_POOL"); CVPixelBufferRelease(inspect);
         if(external) {
             NSMutableDictionary *a=[attrs(sw,sh,fmt) mutableCopy];
@@ -201,12 +201,13 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
         uint64_t mismatches=0,checked=0;
         double transferMS[Frames];
         unsigned count=fidelity?12:Frames;
-        uint64_t begin=ns();
+        uint64_t begin=ns(),previousSubmit=0;
         for(unsigned i=0;i<count;++i) {
-            if(!fidelity&&!quality) {
+            if(!fidelity) {
                 uint64_t target=begin+(uint64_t)i*1000000000/Rate,now=ns();
+                if(quality&&previousSubmit){uint64_t earliest=previousSubmit+1000000000/Rate;if(earliest>target)target=earliest;}
                 if(target>now){struct timespec t={.tv_sec=(time_t)((target-now)/1000000000),.tv_nsec=(long)((target-now)%1000000000)};nanosleep(&t,NULL);}
-                if(atomic_load_explicit(&e.pending,memory_order_acquire)>=2){++skipped;continue;}
+                if(!quality&&atomic_load_explicit(&e.pending,memory_order_acquire)>=2){++skipped;continue;}
             }
             if(quality)while(atomic_load_explicit(&e.pending,memory_order_acquire)>=2)
                 if(dispatch_semaphore_wait(e.completed,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC))){puts("BLOCKED encoder requires more than two pending frames");return 2;}
@@ -236,7 +237,7 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
             Frame *f=&frames[i];atomic_init(&f->done,false);f->ready=ready;
             unsigned pending=atomic_fetch_add_explicit(&e.pending,1,memory_order_acq_rel)+1;
             if(pending>peakPending)peakPending=pending;
-            f->start=ns();VTEncodeInfoFlags flags=0;
+            f->start=ns();previousSubmit=f->start;VTEncodeInfoFlags flags=0;
             s=VTCompressionSessionEncodeFrame(session,b,CMTimeMake(i,Rate),kCMTimeInvalid,NULL,f,&flags);
             f->returned=ns();CVPixelBufferRelease(b);
             if(s){printf("ENCODE status=%d\n",s);return 1;}++submitted;
@@ -268,7 +269,8 @@ static int run(const char *mode,unsigned w,unsigned h,unsigned sw,unsigned sh,un
         printf("RESULT mode=%s source=%ux%u output=%ux%u target_bps=%u submitted=%u delivered=%u skipped=%u dropped=%u synchronous=%u peak_pending=%u bytes=%llu wall_ms=%.3f\n",
             mode,sw,sh,w,h,bitrate,submitted,delivered,skipped,dropped,synchronous,peakPending,(unsigned long long)bytes,wall/1e6);
         if(!quality){stats("encode",encodeMS,n);stats("submission",callMS,n);stats("source_ready_to_output",totalMS,n);stats("transfer_to_submit",copyMS,n);}
-        result=delivered&&delivered+dropped==submitted&&(!quality||(delivered==Frames&&!dropped))?0:1;
+        result=delivered&&delivered+dropped==submitted?0:1;
+        if(quality&&result==0&&(delivered!=Frames||dropped)){puts("INCOMPLETE: no matched quality fixture");result=4;}
     } @finally {
         VTCompressionSessionInvalidate(session);CFRelease(session);
         if(pixelTransfer){VTPixelTransferSessionInvalidate(pixelTransfer);CFRelease(pixelTransfer);}
