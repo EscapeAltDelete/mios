@@ -37,7 +37,7 @@ jobs:
           root="$HOME/Downloads/mios/relay-lab"
           security="$HOME/Downloads/mios/security/install"
           cp "$root/bridge.inc" "$root/baseline.inc"
-          for variant in baseline separated byte-full byte-stream; do
+          for variant in baseline separated byte-full byte-stream combined; do
             if [ "$variant" = byte-full ]; then
               python3 tests/rtp_candidate.py
               python3 - <<'PY'
@@ -57,8 +57,8 @@ jobs:
           python3 -u - <<'PY'
           import math, re, statistics, subprocess
           from pathlib import Path
-          for case in ('normal','pressure'):
-              order=('baseline','separated','byte-full','byte-stream')
+          for case in ('normal','pressure','failure'):
+              order=('baseline','separated','byte-full','byte-stream','combined') if case!='failure' else ('combined',)
               for variant in order+tuple(reversed(order)):
                   print('TRIAL',variant,case,flush=True)
                   p=subprocess.run([str(Path(variant).resolve()),case],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=16)

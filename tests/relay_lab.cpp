@@ -43,6 +43,8 @@ static void payload(std::vector<unsigned char>& b) {
     }
 }
 static constexpr unsigned units=16, size=469000;
+static const uint64_t controls[]={MIOS_CONSUMER_MODE,MIOS_CODEC_H264,2160,60,41000000,MIOS_CONSUMER_CLOCK,1234,MIOS_CONSUMER_RESOURCES};
+static bool failureMode() {const char *v=getenv("MIOS_LAB_FAILURE");return v&&!std::strcmp(v,"1");}
 static int worker() {
     bool pressure=getenv("MIOS_LAB_PRESSURE")&&std::strcmp(getenv("MIOS_LAB_PRESSURE"),"1")==0;
     std::vector<unsigned char> data(size);payload(data);
@@ -53,12 +55,22 @@ static int worker() {
         std::array<char,4096> line;line.fill('S');line.back()='\n';
         for(unsigned i=0;i<128;++i)exact(STDERR_FILENO,line.data(),line.size(),true);
     });
-    std::mutex lock;std::condition_variable changed;unsigned acked=0;
+    std::mutex lock;std::condition_variable changed;unsigned acked=0,controlWords=0,keyframes=0;
     uint64_t exported[units]{},ack[units]{};
     std::thread credits([&]{
-        for(unsigned i=0;i<units;++i){
+        while(acked<units||controlWords<sizeof controls/sizeof *controls||keyframes<(failureMode()?1u:0u)){
             uint64_t word=UINT64_MAX;exact(STDIN_FILENO,&word,sizeof word,false);
-            require(word==i,"Credit order");ack[i]=ns();
+            if(word==MIOS_CONSUMER_KEYFRAME){require(failureMode()&&!keyframes&&acked>=6,"Recovery command ordering");++keyframes;continue;}
+            if(word>UINT64_MAX-16){
+                unsigned n=word==MIOS_CONSUMER_MODE?5:word==MIOS_CONSUMER_CLOCK?2:1;
+                for(unsigned j=0;j<n;++j){
+                    if(j)exact(STDIN_FILENO,&word,sizeof word,false);
+                    require(controlWords<sizeof controls/sizeof *controls&&word==controls[controlWords],"Control command order or data");
+                    ++controlWords;
+                }
+                continue;
+            }
+            require(word==acked&&acked<units,"Credit order");ack[acked]=ns();
             {std::lock_guard guard(lock);++acked;}changed.notify_one();
         }
     });
@@ -78,6 +90,7 @@ static int worker() {
         exported[seq]=ns();
     }
     credits.join();if(status.joinable())status.join();
+    std::fprintf(stderr,"LAB_CONTROL words=%u recovery=%u\n",controlWords,keyframes);
     for(unsigned i=0;i<units;++i)std::fprintf(stderr,"LAB_EXPORT %u %llu\nLAB_ACK %u %llu\n",i,(unsigned long long)exported[i],i,(unsigned long long)ack[i]);
     return 0;
 }
@@ -90,13 +103,26 @@ static void blockingRead(SSL *ssl,void *out,size_t count) {
     auto *p=static_cast<unsigned char *>(out);
     while(count){int n=SSL_read(ssl,p,static_cast<int>(count));require(n>0,"Client TLS read");p+=n;count-=static_cast<size_t>(n);}
 }
+static void sendControls(SSL *ssl) {
+    const auto *p=reinterpret_cast<const unsigned char *>(controls);
+    size_t left=sizeof controls;
+    // Fragment complete control words across multiple authenticated records.
+    for(unsigned chunk:{3u,11u,9u,41u}){
+        require(chunk<=left,"Control fixture length");
+        MIOSRecord record{MIOS_DATA,chunk};
+        require(SSL_write(ssl,&record,sizeof record)==sizeof record,"Client control record");
+        require(SSL_write(ssl,p,static_cast<int>(chunk))==static_cast<int>(chunk),"Client control bytes");
+        p+=chunk;left-=chunk;
+    }
+    require(!left,"Complete control fixture");
+}
 int main(int argc,char **argv) {
     if(argc==2&&!std::strcmp(argv[1],"--stream"))return worker();
     if(argc!=2)return 1;
     try {
-        bool pressure=!std::strcmp(argv[1],"pressure");
-        require(pressure||!std::strcmp(argv[1],"normal"),"Test case");
-        setenv("MIOS_LAB_PRESSURE",pressure?"1":"0",1);
+        bool pressure=!std::strcmp(argv[1],"pressure"),failure=!std::strcmp(argv[1],"failure");
+        require(pressure||failure||!std::strcmp(argv[1],"normal"),"Test case");
+        setenv("MIOS_LAB_PRESSURE",pressure?"1":"0",1);setenv("MIOS_LAB_FAILURE",failure?"1":"0",1);
         signal(SIGPIPE,SIG_IGN);
         require(prepareSignals()&&srtp_init()==srtp_err_status_ok,"Fixture setup");
         int tlsfd[2],udp[2];require(socketpair(AF_UNIX,SOCK_STREAM,0,tlsfd)==0,"TLS socketpair");
@@ -142,35 +168,40 @@ int main(int argc,char **argv) {
                 SecureRTP security(ssl[3],false);RTPReceiver receiver(security,false);
                 std::array<unsigned char,1400> packet;
                 std::vector<unsigned char> expected(size);payload(expected);
-                while(received<units) {
+                while(received<units-(failure?1u:0u)) {
                     ssize_t n=recv(udp[1],packet.data(),packet.size(),0);
                     require(n>0,"UDP receive");
                     if(!receiver.receive(packet.data(),static_cast<int>(n)))continue;
                     MIOSWireFrame frame;std::memcpy(&frame,receiver.data(),sizeof frame);
-                    require(frame.sequence==received&&!receiver.lost&&frame.bytes==size&&
+                    unsigned next=received+(failure&&received>=5?1u:0u);
+                    require(frame.sequence==next&&receiver.lost==(failure&&next==6)&&frame.bytes==size&&
                         !std::memcmp(receiver.data()+sizeof frame,expected.data(),expected.size()),"Native relay reconstruction");
-                    ++received;
+                    receiver.lost=receiver.lostKeyframe=false;++received;
                 }
                 mediaOK=true;
             }catch(const std::exception&e){std::fprintf(stderr,"MEDIA_ERROR %s\n",e.what());}
         });
         std::thread status([&]{
             try{
-                unsigned lines=0;std::string statusLine;
+                unsigned lines=0,statusCount=0;bool controlsSent=false,controlSeen=false;std::string statusLine;
                 while(true){
                     MIOSRecord rec{};blockingRead(ssl[1],&rec,sizeof rec);
                     require(rec.size<=workerReadSize,"TLS record bounds");
                     std::vector<char> b(rec.size);blockingRead(ssl[1],b.data(),b.size());
                     if(rec.type==MIOS_EXIT){
                         uint32_t code=1;require(b.size()==sizeof code,"Exit record");std::memcpy(&code,b.data(),sizeof code);
-                        require(code==0,"Worker exit");statusOK=true;break;
+                        require(code==0&&statusCount==(pressure?128u:0u)&&controlSeen&&statusLine.empty(),"Worker exit, exact status and control delivery");
+                        std::printf("STATUS_LINES %u\n",statusCount);statusOK=true;break;
                     }
                     if(rec.type==MIOS_DATA){
                         for(char c:b)if(c=='\n')++lines;
-                        if(pressure&&lines>=2){pressure=false;std::this_thread::sleep_for(std::chrono::milliseconds(100));}
+                        if(!controlsSent&&lines>=2){sendControls(ssl[1]);controlsSent=true;if(pressure)std::this_thread::sleep_for(std::chrono::milliseconds(100));}
                     } else if(rec.type==MIOS_STATUS){
                         for(char c:b)if(c=='\n'){
-                            if(statusLine.rfind("LAB_",0)==0)std::printf("%s\n",statusLine.c_str());
+                            if(statusLine.rfind("LAB_",0)==0){
+                                if(statusLine.rfind("LAB_CONTROL ",0)==0){require(statusLine==(failure?"LAB_CONTROL words=8 recovery=1":"LAB_CONTROL words=8 recovery=0"),"Control result");controlSeen=true;}
+                                std::printf("%s\n",statusLine.c_str());
+                            }else {require(statusLine.size()==4095&&statusLine.find_first_not_of('S')==std::string::npos,"Exact status record bytes");++statusCount;}
                             statusLine.clear();
                         }else statusLine+=c;
                     }
@@ -187,7 +218,7 @@ int main(int argc,char **argv) {
         for(unsigned i=0;i<4;++i){SSL_free(ssl[i]);SSL_CTX_free(ctx[i]);}
         for(unsigned i=0;i<2;++i){close(udp[i]);close(tlsfd[i]);}
         closeSignals();
-        require(mediaOK&&statusOK&&received==units,"Native relay test");
+        require(mediaOK&&statusOK&&received==units-(failure?1u:0u),"Native relay test");
         return 0;
     }catch(const std::exception&e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

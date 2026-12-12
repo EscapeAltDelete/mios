@@ -130,3 +130,19 @@ stream=stream.replace(needle,needle+'''                    if (channel == MIOS_V
                     }
 ''')
 (root/"byte-stream.inc").write_text(stream)
+
+combined=stream.replace("static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0},\n                {errorsOpen",f"static_cast<short>(sent == outgoing.size || {independent} ? POLLIN : 0), 0}},\n                {{errorsOpen",1)
+assert combined!=stream
+combined=combined.replace("for (unsigned index = 2; index < 4 && sent == outgoing.size; ++index) {",f'''for (unsigned index = 2; index < 4; ++index) {{
+                bool preserveOutgoing = sent < outgoing.size;
+                if (preserveOutgoing && !(index == 2 && {independent})) continue;''')
+combined=combined.replace("outgoing.reset(); sent = 0;","if (!preserveOutgoing) { outgoing.reset(); sent = 0; }")
+# Test-only forced batch failure before protection of the second batch of frame 5.
+# Retain the first batch and drain the unsent tail, then request one recovery keyframe.
+old='''                        if (frameDelivered) {
+                            if (datagrams)'''
+assert combined.count(old)==1
+combined=combined.replace(old,'''                        if (frameDelivered && activeFrame.sequence == 5 && nextFragment == udpBatchSize &&
+                            getenv("MIOS_LAB_FAILURE") && !std::strcmp(getenv("MIOS_LAB_FAILURE"),"1")) frameDelivered = false;
+'''+old)
+(root/"combined.inc").write_text(combined)
