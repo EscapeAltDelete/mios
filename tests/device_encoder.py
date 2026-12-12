@@ -40,6 +40,8 @@ replace("    bool cancelled = frame->finished;","""    CVPixelBufferRef trialIma
         measurements[trialIndex].output=frame->wire.encode_end_ns;
     bool cancelled = frame->finished;""")
 replace("    if (source) CFRelease(source);","    if (source) CFRelease(source);\n    if (trialImage) CVPixelBufferRelease(trialImage);")
+replace("        int exportError = exportAccessUnit(sample, &frame->wire);",
+    "        if (trialQuality) verifyFixture(sample);\\n        int exportError = exportAccessUnit(sample, &frame->wire);")
 replace("        } else ++completed;","        } else { ++completed; acknowledged=completed; }")
 replace("bool hevc = settings->hevc, lowLatency = !hevc;","bool hevc = settings->hevc, lowLatency = !hevc || trialLowLatency;")
 replace("    configuration.size = (CGSize){display->width, display->height}; configuration.pixelFormat = sourceFormat;",'''    configuration.size = trialScaled ? (CGSize){receiver->visibleWidth, receiver->visibleHeight} : (CGSize){display->width, display->height};

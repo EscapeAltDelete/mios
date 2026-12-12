@@ -3,12 +3,20 @@
 
 @interface MIOSMotionView : UIView
 @property(nonatomic) CGFloat elapsed;
+@property(nonatomic) BOOL checker;
 @end
 
 @implementation MIOSMotionView
 - (void)drawRect:(CGRect)dirty {
     (void)dirty;
     CGFloat w=self.bounds.size.width, h=self.bounds.size.height;
+    if (self.checker) {
+        for (unsigned r=0;r<4;++r) for (unsigned c=0;c<4;++c) {
+            [((r+c)&1 ? UIColor.whiteColor : UIColor.blackColor) setFill];
+            UIRectFill(CGRectMake(floor(w*c/4),floor(h*r/4),ceil(w/4),ceil(h/4)));
+        }
+        return;
+    }
     CGFloat step=self.elapsed*5;
     for (unsigned y=0;y<16;++y) for (unsigned x=0;x<12;++x) {
         CGFloat hue=(CGFloat)((x*13+y*17)%64)/64;
@@ -47,6 +55,12 @@
     (void)application;
     [self.clock invalidate];
     self.clock=nil;
+}
+- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary *)options {
+    (void)application; (void)options;
+    self.pattern.checker=[url.host isEqualToString:@"fidelity"];
+    [self.pattern setNeedsDisplay];
+    return YES;
 }
 - (void)draw:(CADisplayLink *)clock {
     self.pattern.elapsed+=clock.targetTimestamp-clock.timestamp;

@@ -114,6 +114,49 @@ static int pending(VTCompressionSessionRef session) {
     return result ? result : count;
 }
 
+
+static bool trialQuality;
+static unsigned geometryChecks, geometryErrors, lumaError, chromaError;
+static void checkDecoded(void *context, void *frame, OSStatus status, VTDecodeInfoFlags flags,
+    CVImageBufferRef pixels, CMTime pts, CMTime duration) {
+    (void)context; (void)frame; (void)flags; (void)pts; (void)duration;
+    if (status || !pixels || CVPixelBufferGetPlaneCount(pixels)!=2 ||
+        CVPixelBufferLockBaseAddress(pixels,kCVPixelBufferLock_ReadOnly)) return;
+    size_t w=CVPixelBufferGetWidth(pixels), h=CVPixelBufferGetHeight(pixels);
+    size_t ys=CVPixelBufferGetBytesPerRowOfPlane(pixels,0), cs=CVPixelBufferGetBytesPerRowOfPlane(pixels,1);
+    const uint8_t *y=CVPixelBufferGetBaseAddressOfPlane(pixels,0), *uv=CVPixelBufferGetBaseAddressOfPlane(pixels,1);
+    if (y && uv && w==1080 && h==1440) {
+        bool invert=y[h/8*ys+w/8]>125;
+        for (size_t r=0;r<4;++r) for (size_t c=0;c<4;++c)
+            for (size_t j=1;j<=3;++j) for (size_t i=1;i<=3;++i) {
+                size_t x=w*(4*c+i)/16, line=h*(4*r+j)/16;
+                unsigned v=y[line*ys+x], expect=((r+c+invert)&1) ? 235 : 16;
+                ++geometryChecks;
+                geometryErrors+=(v>125)!=(expect>125);
+                lumaError+=abs((int)v-(int)expect);
+                const uint8_t *chroma=uv+(line/2)*cs+(x&~(size_t)1);
+                chromaError+=abs(chroma[0]-128)+abs(chroma[1]-128);
+            }
+    }
+    CVPixelBufferUnlockBaseAddress(pixels,kCVPixelBufferLock_ReadOnly);
+}
+
+static void verifyFixture(CMSampleBufferRef sample) {
+    if (geometryChecks && !geometryErrors) return;
+    geometryChecks=geometryErrors=lumaError=chromaError=0;
+    VTDecompressionOutputCallbackRecord callback={checkDecoded,NULL};
+    NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
+    VTDecompressionSessionRef decoder=NULL;
+    OSStatus status=VTDecompressionSessionCreate(NULL,CMSampleBufferGetFormatDescription(sample),NULL,
+        (__bridge CFDictionaryRef)attrs,&callback,&decoder);
+    if (!status) {
+        status=VTDecompressionSessionDecodeFrame(decoder,sample,0,NULL,NULL);
+        if (!status) status=VTDecompressionSessionWaitForAsynchronousFrames(decoder);
+        VTDecompressionSessionInvalidate(decoder);
+        CFRelease(decoder);
+    }
+    if (status) geometryChecks=geometryErrors=lumaError=chromaError=0;
+}
 #include "device_encoder_capture.inc"
 
 int main(int argc, char **argv) {
@@ -121,10 +164,11 @@ int main(int argc, char **argv) {
         if (argc!=3) return 2;
         const char *mode=argv[1];
         trialCopy=!strcmp(mode,"copy");
-        trialScaled=!strcmp(mode,"scaled-direct");
+        trialScaled=!strcmp(mode,"scaled-direct") || !strcmp(mode,"quality-direct");
+        trialQuality=!strncmp(mode,"quality-",8);
         trialLowLatency=!strcmp(mode,"hevc-ll");
         trialPending=!strcmp(mode,"pending") || !strcmp(mode,"hevc-pending");
-        bool scaled=trialScaled || !strcmp(mode,"scaled");
+        bool scaled=trialScaled || trialQuality || !strcmp(mode,"scaled");
         bool hevc=trialLowLatency || !strcmp(mode,"hevc") || !strcmp(mode,"hevc-pending");
         if (!(trialCopy||trialScaled||trialLowLatency||trialPending||scaled||hevc||!strcmp(mode,"baseline"))) return 2;
         char *end=NULL;
@@ -146,6 +190,11 @@ int main(int argc, char **argv) {
         });
         int result=captureSession(&settings);
         close(control[1]);
+        if (trialQuality) {
+            fprintf(stderr,"QUALITY checks=%u geometry_errors=%u luma_abs=%u chroma_abs=%u\n",
+                geometryChecks,geometryErrors,lumaError,chromaError);
+            if (!geometryChecks || geometryErrors) result=1;
+        }
         for (unsigned i=0;i<sizeof measurements/sizeof *measurements && measurements[i].arrival;++i) {
             const struct Measurement *m=&measurements[i];
             unsigned long long total=m->output>=m->arrival ? m->output-m->arrival : 0;
