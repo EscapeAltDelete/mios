@@ -14,7 +14,7 @@ struct AudioQueueDepth {
 struct AudioGap { uint64_t blocks = 0, samples = 0; AudioQueueDepth discarded; };
 
 class AudioOutput {
-    struct Block { std::array<float, 1024> samples{}; unsigned frames = 0, offset = 0; };
+    struct Block { std::array<float, 1024> samples{}; unsigned frames = 0, offset = 0, silence = 0; };
     Microsoft::WRL::ComPtr<IAudioClient> client;
     Microsoft::WRL::ComPtr<IAudioRenderClient> render;
     Microsoft::WRL::ComPtr<ISimpleAudioVolume> volume;
