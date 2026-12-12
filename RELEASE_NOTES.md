@@ -1,9 +1,6 @@
-# mios 0.5.4
+# mios 0.5.5
 
-- Open independent USB and Wi-Fi mirror sessions, with per-session audio controls, native pinch and scroll gestures, and a live Performance window.
-- Reduce redundant media-buffer copies and playback work, including direct Wi-Fi video packet assembly and native pipe reads.
-- Preserve queued audio across bounded isolated gaps and improve Wi-Fi keyframe recovery. Remove obsolete bitrate-command handling and duplicate operations.
+- Batch native Wi-Fi video datagrams to reduce sender CPU work and transmission time while preserving SRTP protection and packet boundaries.
+- Keep USB and Wi-Fi audio transport behavior unchanged.
 
-This preview retires legacy pairing and settings migration. Start with a clean installation and approve pairing on both devices. Subsequent updates retain current per-device trust records.
-
-Install the matching Windows executable and RootHide package.
+Install the matching Windows executable and RootHide package. Existing current-format pairing records are retained.
