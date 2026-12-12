@@ -1,13 +1,9 @@
 name: Publish CI-validated preview
 on:
-  workflow_dispatch:
-    inputs:
-      build_run:
-        description: Successful Build mios run
-        required: true
-      source_commit:
-        description: Exact CI-validated main commit
-        required: true
+  workflow_run:
+    workflows: [Build mios]
+    branches: [main]
+    types: [completed]
 permissions:
   contents: read
   actions: read
@@ -16,18 +12,23 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_commit.message == 'Publish mios preview'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
       - name: Verify selected build
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_RUN: ${{ inputs.build_run }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          BUILD_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > "$RUNNER_TEMP/build-run.json"
           python3 - <<'PY'
@@ -35,25 +36,26 @@ jobs:
           r = json.load(open(os.environ['RUNNER_TEMP'] + '/build-run.json'))
           assert r['conclusion'] == 'success' and r['head_branch'] == 'main'
           assert r['head_sha'] == os.environ['SOURCE_COMMIT'] and r['path'] == '.github/workflows/build.yml'
-          assert r['repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
+          assert r['repository']['full_name'] == r['head_repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
+          assert r['event'] == 'push' and r['head_commit']['message'] == 'Publish mios preview'
           PY
       - name: Retrieve verified executable directly (no ZIP)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: mios.exe
-          run-id: ${{ inputs.build_run }}
+          run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           path: release-assets
       - name: Retrieve verified RootHide package directly (no ZIP)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: mios-roothide.deb
-          run-id: ${{ inputs.build_run }}
+          run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           path: release-assets
       - name: Publish exact CI assets as EscapeAltDelete
         env:
           MIOS_RELEASE_TOKEN: ${{ secrets.MIOS_RELEASE_TOKEN }}
-          BUILD_RUN: ${{ inputs.build_run }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          BUILD_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: python3 .github/release.py

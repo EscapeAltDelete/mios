@@ -2,16 +2,6 @@ name: Build mios
 on:
   push:
     branches: [main]
-    paths:
-      - 'native/**'
-      - 'common/**'
-      - 'windows/**'
-      - 'package/**'
-      - 'tests/**'
-      - '.github/dependencies.py'
-      - '.github/package.py'
-      - '.github/workflows/build.yml'
-      - 'VERSION'
   workflow_dispatch:
 permissions:
   contents: read
