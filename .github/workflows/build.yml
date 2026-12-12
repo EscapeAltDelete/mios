@@ -291,23 +291,14 @@ jobs:
         shell: pwsh
         run: |
           foreach ($name in @('mios-decoder-test', 'mios-audio-test', 'mios-transport-test')) {
-            $exe = Join-Path $env:MIOS_BUILD "$name.exe"
-            $output = Join-Path $env:MIOS_BUILD "$name-contract.txt"
-            $errors = Join-Path $env:MIOS_BUILD "$name-contract-errors.txt"
-            $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -PassThru -RedirectStandardOutput $output -RedirectStandardError $errors
-            if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw "$name contract test exceeded its 10-second execution budget" }
-            Get-Content $output, $errors
-            if ($process.ExitCode -ne 0) { throw "$name contract tests failed: $($process.ExitCode)" }
+            ./tests/run.ps1 -File (Join-Path $env:MIOS_BUILD "$name.exe") -Arguments '--self-test' -Name "$name-contract" -Timeout 10000
           }
       - name: Test generated motion media through real SRTP and bundled software decoders
         shell: pwsh
         run: |
           foreach ($codec in @('h264', 'hevc')) {
             $fixture = (Resolve-Path "test-media/$codec").Path
-            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/media.ps1', '-Fixture', $fixture -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD "media-$codec.txt") -RedirectStandardError (Join-Path $env:MIOS_BUILD "media-$codec-errors.txt")
-            if (-not $process.WaitForExit(18000)) { $process.Kill($true); $process.WaitForExit(1000) | Out-Null; throw "Software $codec test exceeded its external deadline" }
-            Get-Content (Join-Path $env:MIOS_BUILD "media-$codec.txt"), (Join-Path $env:MIOS_BUILD "media-$codec-errors.txt")
-            if ($process.ExitCode -ne 0) { throw "Software $codec media regression failed" }
+            ./tests/run.ps1 -File pwsh -Arguments '-NoProfile', '-File', 'tests/media.ps1', '-Fixture', $fixture -Name "media-$codec" -Timeout 18000
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -319,26 +310,17 @@ jobs:
         shell: pwsh
         run: |
           foreach ($case in @('startup', 'reuse', 'repair', 'replacement', 'concurrency', 'links', 'permissions')) {
-            $process = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile', '-File', 'tests/runtime.ps1', '-Case', $case -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD "runtime-$case.txt") -RedirectStandardError (Join-Path $env:MIOS_BUILD "runtime-$case-errors.txt")
-            if (-not $process.WaitForExit(18000)) { $process.Kill($true); throw "Portable runtime $case exceeded its 18-second process deadline" }
-            Get-Content (Join-Path $env:MIOS_BUILD "runtime-$case.txt"), (Join-Path $env:MIOS_BUILD "runtime-$case-errors.txt")
-            if ($process.ExitCode -ne 0) { throw "Portable runtime $case failed" }
+            ./tests/run.ps1 -File pwsh -Arguments '-NoProfile', '-File', 'tests/runtime.ps1', '-Case', $case -Name "runtime-$case" -Timeout 18000
           }
       - name: Test private in-process trace integrity
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath (Join-Path $env:MIOS_BUILD 'mios-trace-test.exe') -ArgumentList (Join-Path $env:MIOS_BUILD 'trace-acceptance.etl') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD 'trace-acceptance.txt') -RedirectStandardError (Join-Path $env:MIOS_BUILD 'trace-acceptance-errors.txt')
-          if (-not $process.WaitForExit(10000)) { $process.Kill($true); throw 'Private trace acceptance exceeded its execution budget' }
-          Get-Content (Join-Path $env:MIOS_BUILD 'trace-acceptance.txt'), (Join-Path $env:MIOS_BUILD 'trace-acceptance-errors.txt')
-          if ($process.ExitCode -ne 0) { throw 'Private trace event integrity failed' }
+          ./tests/run.ps1 -File (Join-Path $env:MIOS_BUILD 'mios-trace-test.exe') -Arguments (Join-Path $env:MIOS_BUILD 'trace-acceptance.etl') -Name trace-acceptance -Timeout 10000
       - name: Verify independent Windows sessions and USB selection
         shell: pwsh
         run: |
           $exe = Join-Path $env:MIOS_BUILD 'mios.exe'
-          $process = Start-Process -FilePath python -ArgumentList 'tests/windows_sessions.py', ('"{0}"' -f $exe) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MIOS_BUILD 'sessions.txt') -RedirectStandardError (Join-Path $env:MIOS_BUILD 'sessions-errors.txt')
-          if (-not $process.WaitForExit(17000)) { $process.Kill($true); throw 'Windows session test exceeded its deadline' }
-          Get-Content (Join-Path $env:MIOS_BUILD 'sessions.txt'), (Join-Path $env:MIOS_BUILD 'sessions-errors.txt')
-          if ($process.ExitCode -ne 0) { throw 'Windows session test failed' }
+          ./tests/run.ps1 -File python -Arguments 'tests/windows_sessions.py', ('"{0}"' -f $exe) -Name sessions -Timeout 17000
       - name: Validate embedded source version
         shell: pwsh
         run: |
