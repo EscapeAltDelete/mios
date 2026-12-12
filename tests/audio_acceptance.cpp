@@ -120,6 +120,7 @@ static void measureReset() {
 
 static constexpr unsigned captureRate = 44100;
 static constexpr float loopbackGain = .02f;
+static constexpr float gapLoopbackGain = .002f;
 static constexpr std::array<unsigned, 2> frequencies{440, 660};
 
 static std::array<double, 4> validateTones(const std::vector<float> &recording, size_t expectedFrames) {
@@ -213,12 +214,13 @@ int wmain(int argc, wchar_t **argv) {
         }
         bool resetProbe = argc == 2 && std::wstring_view(argv[1]) == L"--reset-probe";
         std::wstring mode = argc == 4 ? argv[3] : L"";
+        bool gapLoopback = mode == L"--gap-loopback";
         unsigned startupBlocks = mode == L"--single-block-loopback" ? 1u :
-            mode == L"--paced-loopback" || mode == L"--late-loopback" ? 3u : 0u;
+            mode == L"--paced-loopback" || mode == L"--late-loopback" || gapLoopback ? 3u : 0u;
         bool paced = startupBlocks != 0;
         bool loopback = mode == L"--loopback" || paced;
         if (argc != 3 && !loopback && !resetProbe)
-            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback]");
+            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback | --gap-loopback]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
@@ -234,6 +236,7 @@ int wmain(int argc, wchar_t **argv) {
             check(CoCreateGuid(&session), "Create audio session");
             AudioOutput output(format, L"", session); output.setVolume(1, false);
             ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
+            ComPtr<IAudioClock> playback;
             Handle captured, delivery;
             unsigned captureDiscontinuities = 0;
             UINT32 sharedDefault = 0, sharedFundamental = 0, sharedMin = 0, sharedMax = 0;
@@ -241,10 +244,12 @@ int wmain(int argc, wchar_t **argv) {
             uint64_t capturePackets = 0;
             REFERENCE_TIME capturePeriod = 0;
             std::vector<float> recording;
+            float gain = gapLoopback ? gapLoopbackGain : loopbackGain;
             if (loopback) {
                 auto device = testEndpoint();
                 verifyVolume(device.Get(), output, session, format);
-                output.setVolume(loopbackGain, false);
+                output.setVolume(gain, false);
+                if (gapLoopback) check(output.playbackClock(&playback), "Open playback clock for gap measurement");
                 ComPtr<IAudioClient3> engine;
                 sharedPeriodStatus = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(engine.GetAddressOf()));
                 if (SUCCEEDED(sharedPeriodStatus)) {
@@ -282,7 +287,7 @@ int wmain(int argc, wchar_t **argv) {
                         size_t offset = recording.size(); recording.resize(offset + static_cast<size_t>(count) * 2);
                         if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
                             const auto *pcm = reinterpret_cast<const int16_t *>(data);
-                            for (size_t i = 0; i < static_cast<size_t>(count) * 2; ++i) recording[offset + i] = pcm[i] / (32768.0f * loopbackGain);
+                            for (size_t i = 0; i < static_cast<size_t>(count) * 2; ++i) recording[offset + i] = pcm[i] / (32768.0f * gain);
                         }
                     }
                     if (capturePackets++ && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) ++captureDiscontinuities;
@@ -308,15 +313,19 @@ int wmain(int argc, wchar_t **argv) {
             using Clock = std::chrono::steady_clock;
             auto start = Clock::now();
             uint64_t blocks = 0, fixtureFrames = 0;
+            std::vector<std::array<uint64_t, 4>> gapEvents;
+            std::vector<unsigned> queueDepths;
             while (source.peek() != EOF) {
                 MIOSWireAudioBlock block{}; read(&block, sizeof block);
                 if (block.bytes > format.frames_per_block * 8 || !block.bytes || block.bytes % 8) throw std::runtime_error("Invalid audio payload length");
                 if (paced && block.bytes != format.frames_per_block * 8) throw std::runtime_error("Paced fixture requires full audio blocks");
                 if (paced && blocks >= startupBlocks) {
-                    uint64_t scheduledFrames = fixtureFrames - (startupBlocks - 1) * format.frames_per_block;
+                    uint64_t scheduledFrames = (gapLoopback ? block.sample_position : fixtureFrames) -
+                        (startupBlocks - 1) * format.frames_per_block;
                     auto jitter = std::chrono::milliseconds(blocks % 13 == 0 ? 6 : static_cast<int>(blocks % 3));
                     if (mode == L"--late-loopback" && blocks == 40) jitter += std::chrono::milliseconds(65);
-                    auto due = start + std::chrono::nanoseconds(static_cast<int64_t>(scheduledFrames * 1000000000 / format.sample_rate)) + jitter;
+                    auto due = start + std::chrono::nanoseconds(static_cast<int64_t>(scheduledFrames * 1000000000 / format.sample_rate +
+                        (gapLoopback ? block.host_time_ns : 0))) + jitter;
                     auto until = std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
                     if (until > 0) {
                         LARGE_INTEGER delay; delay.QuadPart = -((until + 99) / 100);
@@ -328,7 +337,17 @@ int wmain(int argc, wchar_t **argv) {
                 while (!output.available()) {
                     wait();
                 }
-                read(output.buffer(), block.bytes); output.submit(block); ++blocks; fixtureFrames += block.bytes / 8; record();
+                read(output.buffer(), block.bytes);
+                uint64_t before = 0, after = 0;
+                if (playback) check(playback->GetPosition(&before, nullptr), "Read playback position before submit");
+                auto gap = output.submit(block, gapLoopback);
+                if (playback) {
+                    check(playback->GetPosition(&after, nullptr), "Read playback position after submit");
+                    if (gap.blocks || gap.samples)
+                        gapEvents.push_back({gap.samples, gap.discarded.total(), before, after});
+                    queueDepths.push_back(output.queueDepth().total());
+                }
+                ++blocks; fixtureFrames += block.bytes / 8; record();
             }
             while (!output.drained()) wait();
             if (loopback) {
@@ -341,7 +360,29 @@ int wmain(int argc, wchar_t **argv) {
             }
             output.stop();
             std::array<double, 4> tones{};
-            if (loopback) {
+            std::vector<size_t> gapRuns;
+            std::array<double, 4> gapTones{};
+            if (gapLoopback) {
+                // A tone can cross zero, but it cannot remain there for 3 ms.
+                size_t startFrame = 0, lastActive = 0;
+                for (size_t frame = 0; frame < recording.size() / 2; ++frame) {
+                    if (std::abs(recording[frame * 2]) <= .03f && std::abs(recording[frame * 2 + 1]) <= .03f) continue;
+                    if (gapRuns.empty() || frame - lastActive >= captureRate * 3 / 1000) {
+                        if (!gapRuns.empty()) {
+                            gapRuns.back() = lastActive + 1 - startFrame;
+                            gapRuns.push_back(frame - lastActive - 1);
+                        }
+                        startFrame = frame;
+                        gapRuns.push_back(0);
+                    }
+                    lastActive = frame;
+                }
+                if (gapRuns.empty()) throw std::runtime_error("No synthetic tone reached the loopback");
+                gapRuns.back() = lastActive + 1 - startFrame;
+                // Verify the stable tone following the final discontinuity independently.
+                std::vector<float> tail(recording.begin() + startFrame * 2, recording.begin() + (lastActive + 1) * 2);
+                gapTones = validateTones(tail, gapRuns.back());
+            } else if (loopback) {
                 if (captureDiscontinuities || output.discontinuities || output.submittedFrames != fixtureFrames)
                     throw std::runtime_error("Loopback capture or playback sequence is discontinuous");
                 tones = validateTones(recording, static_cast<size_t>((fixtureFrames * captureRate + format.sample_rate / 2) / format.sample_rate));
@@ -353,12 +394,24 @@ int wmain(int argc, wchar_t **argv) {
                 << ",\"reported_stream_latency_100ns\":" << output.streamLatency;
             if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << captureRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
-                << ",\"playback_gain\":" << loopbackGain << ",\"paced_delivery\":" << (paced ? "true" : "false")
+                << ",\"playback_gain\":" << gain << ",\"paced_delivery\":" << (paced ? "true" : "false")
                 << ",\"initial_burst_blocks\":" << startupBlocks
                 << ",\"shared_period_query_hresult\":" << sharedPeriodStatus << ",\"shared_default_frames\":" << sharedDefault
                 << ",\"shared_fundamental_frames\":" << sharedFundamental << ",\"shared_min_frames\":" << sharedMin
                 << ",\"shared_max_frames\":" << sharedMax
                 << ",\"loopback_tone_amplitudes_left440_left660_right440_right660\":[" << tones[0] << ',' << tones[1] << ',' << tones[2] << ',' << tones[3] << ']';
+            if (gapLoopback) {
+                report << ",\"fixture_frames\":" << fixtureFrames << ",\"gap_events\":[";
+                for (size_t i = 0; i < gapEvents.size(); ++i) {
+                    const auto &event = gapEvents[i];
+                    report << (i ? "," : "") << '[' << event[0] << ',' << event[1] << ',' << event[2] << ',' << event[3] << ']';
+                }
+                report << "],\"loopback_runs\":[";
+                for (size_t i = 0; i < gapRuns.size(); ++i) report << (i ? "," : "") << gapRuns[i];
+                report << "],\"queue_frames\":[";
+                for (size_t i = 0; i < queueDepths.size(); ++i) report << (i ? "," : "") << queueDepths[i];
+                report << "],\"final_loopback_tones\":[" << gapTones[0] << ',' << gapTones[1] << ',' << gapTones[2] << ',' << gapTones[3] << ']';
+            }
             report << "}";
             if (!report) throw std::runtime_error("Write audio report failed");
         }
