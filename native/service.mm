@@ -320,7 +320,7 @@ struct VideoDatagrams {
     }
 };
 
-static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls, NSString *state, uint64_t connectionLaunch) {
+static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls, NSString *state) {
     int pipes[3][2];
     for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
     posix_spawn_file_actions_t actions;
@@ -331,13 +331,8 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
         error = posix_spawn_file_actions_adddup2(&actions, pipes[index][index ? 1 : 0], index);
     const char *mode = channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input";
     __attribute__((objc_precise_lifetime)) NSString *cache = channel == MIOS_VIDEO ? [state stringByAppendingPathComponent:@"encoder-capabilities.plist"] : nil;
-    if (channel==MIOS_AUDIO && access([state stringByAppendingPathComponent:@"flow-short-audio"].fileSystemRepresentation,F_OK)==0)
-        cache = @"short-audio";
-    char launch[32], connectionTime[32];
-    std::snprintf(launch,sizeof launch,"%llu",(unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-    std::snprintf(connectionTime,sizeof connectionTime,"%llu",(unsigned long long)connectionLaunch);
     char *arguments[] = {const_cast<char *>(executable), const_cast<char *>(mode),
-        const_cast<char *>(cache.fileSystemRepresentation), launch, connectionTime, NULL};
+        const_cast<char *>(cache.fileSystemRepresentation), NULL};
     pid_t child = 0;
     if (!error) error = posix_spawn(&child, executable, &actions, &attributes, arguments, environ);
     posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
@@ -524,7 +519,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     }
 }
 
-static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString *state, const char *executable, uint64_t connectionLaunch) {
+static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString *state, const char *executable) {
     SSL *tls = SSL_new(context), *dtls = nullptr; int udp = -1;
     try {
         require(tls != nullptr && SSL_set_fd(tls, socket), "Create secure service connection");
@@ -550,14 +545,14 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
                 unsigned char result = 1; tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);
             } else {
                 if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }
-                bridge(tls, socket, executable, request[1], udp, dtls, state, connectionLaunch);
+                bridge(tls, socket, executable, request[1], udp, dtls, state);
             }
         }
     } catch (const std::exception &) { /* No private peer data or credentials enter persistent logs. */ }
     SSL_free(dtls); SSL_free(tls); if (udp >= 0) close(udp); close(socket);
 }
 
-extern "C" int serveConnection(const char *directory, const char *executable, uint64_t connectionLaunch) {
+extern "C" int serveConnection(const char *directory, const char *executable) {
     @autoreleasepool {
         SSL_CTX *context = miosContext(1), *datagram = miosDatagramContext(1);
         NSData *identity = [NSData dataWithContentsOfFile:[[NSString stringWithUTF8String:directory] stringByAppendingPathComponent:@"identity.pem"]];
@@ -565,7 +560,7 @@ extern "C" int serveConnection(const char *directory, const char *executable, ui
             miosIdentity(datagram, identity.bytes, static_cast<int>(identity.length)) && srtp_init() == srtp_err_status_ok;
         if (valid) {
             valid = prepareSignals();
-            if (valid) connection(3, context, datagram, [NSString stringWithUTF8String:directory], executable, connectionLaunch);
+            if (valid) connection(3, context, datagram, [NSString stringWithUTF8String:directory], executable);
         }
         closeSignals(); SSL_CTX_free(datagram); SSL_CTX_free(context);
         return valid ? 0 : 1;
@@ -629,9 +624,7 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
                 int error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
                 if (!error) error = posix_spawn_file_actions_adddup2(&actions, socket, 3);
                 for (int fd = 0; fd < 3 && !error; ++fd) error = posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0);
-                char launch[32];
-                std::snprintf(launch,sizeof launch,"%llu",(unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-                char *arguments[] = {const_cast<char *>(executable), const_cast<char *>("--connection"), const_cast<char *>(directory), launch, NULL};
+                char *arguments[] = {const_cast<char *>(executable), const_cast<char *>("--connection"), const_cast<char *>(directory), NULL};
                 pid_t child = 0;
                 if (!error) error = posix_spawn(&child, executable, &actions, &attributes, arguments, environ);
                 posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);

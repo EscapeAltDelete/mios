@@ -14,8 +14,6 @@ extern int writeAll(const void *, size_t);
 extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
-extern uint32_t IOSurfaceGetSeed(IOSurfaceRef);
-extern uint32_t IOSurfaceGetID(IOSurfaceRef);
 
 static const OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
@@ -117,9 +115,6 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     CMVideoCodecType codec;
     bool submitting, stopping, forceKeyframe;
     int32_t error;
-    uint32_t surfaceIDs[8], surfaceSeeds[8];
-    unsigned observedSeeds, sameSeeds;
-    int64_t clockDelta;
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame;
 - (void)drainOutput;
@@ -167,16 +162,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
                 image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0,
                 sample ? CMSampleBufferDataIsReady(sample) : 0, pts.flags, (long long)pts.epoch);
             [condition signal]; [condition unlock]; return;
-        }
-        if (callbacks == 1) {
-            CMTime host=CMClockGetTime(CMClockGetHostTimeClock());
-            clockDelta=CMTimeConvertScale(host,1000000000,kCMTimeRoundingMethod_Default).value-(int64_t)nowNS();
-        }
-        uint32_t surfaceID=IOSurfaceGetID(surface), seed=IOSurfaceGetSeed(surface);
-        for (unsigned i=0;i<8;++i) {
-            if (surfaceIDs[i]!=surfaceID && surfaceIDs[i]) continue;
-            if (surfaceIDs[i]==surfaceID) { ++observedSeeds; sameSeeds+=surfaceSeeds[i]==seed; }
-            surfaceIDs[i]=surfaceID; surfaceSeeds[i]=seed; break;
         }
         if (inFlight == 2 || submitting) {
             if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
@@ -379,10 +364,8 @@ int captureSession(MIOSCaptureSettings *settings) {
     }
     NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(sourceFormat),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
-    const uint64_t createBegin=nowNS();
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)receiver->outputHeight,
         receiver->codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, encoded, (__bridge void *)receiver, &receiver->session);
-    const uint64_t createEnd=nowNS();
     if (status) { fprintf(stderr, "Native hardware encoder creation: %d\n", status); return 1; }
     NSMutableDictionary *properties = [@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
@@ -392,18 +375,14 @@ int captureSession(MIOSCaptureSettings *settings) {
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)} mutableCopy];
     NSDictionary *transfer = encoderTransferProperties(receiver->visibleWidth, receiver->visibleHeight);
     if (transfer) properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = transfer;
-    const uint64_t configBegin=nowNS();
     status = VTSessionSetProperties(receiver->session, (__bridge CFDictionaryRef)properties);
-    const uint64_t configEnd=nowNS();
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(receiver->session);
-    const uint64_t prepareEnd=nowNS();
     if (status) { fprintf(stderr, "Native hardware encoder configuration: %d\n", status); return 1; }
     CFTypeRef hardware = NULL;
     status = VTSessionCopyProperty(receiver->session, *usingHardware, kCFAllocatorDefault, &hardware);
     bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
     if (hardware) CFRelease(hardware);
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
-    const uint64_t phaseValidate=nowNS()-prepareEnd;
     if (status) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = receiver->visibleWidth == receiver->outputWidth && height == receiver->outputHeight ?
@@ -510,9 +489,6 @@ int captureSession(MIOSCaptureSettings *settings) {
         dispatch_resume(inactivity);
         dispatch_resume(input);
     }
-    fprintf(stderr,"MIOS_TRIAL_PHASE {\"create\":%llu,\"configure\":%llu,\"prepare\":%llu,\"validate\":%llu}\n",
-        (unsigned long long)(createEnd-createBegin),(unsigned long long)(configEnd-configBegin),
-        (unsigned long long)(prepareEnd-configEnd),(unsigned long long)phaseValidate);
     fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
         (unsigned long long)receiver->sequenceBase, receiver->codec, receiver->outputWidth, receiver->outputHeight, fps, bitrate);
     [controller startCapture];
@@ -546,8 +522,6 @@ int captureSession(MIOSCaptureSettings *settings) {
     dispatch_source_cancel(inactivity);
     dispatch_group_wait(inputClosed, DISPATCH_TIME_FOREVER);
     settings->sequence = receiver->sequenceBase + receiver->submitted;
-    fprintf(stderr,"MIOS_TRIAL_SEED {\"seen\":%u,\"same\":%u,\"clock_delta\":%lld}\n",
-        receiver->observedSeeds,receiver->sameSeeds,(long long)receiver->clockDelta);
     if (status || receiver->error) {
         fprintf(stderr, "Encoder run failed: %d completed=%llu submitted=%llu acknowledged=%llu inflight=%u skipped=%llu\n",
             status ? status : receiver->error, (unsigned long long)receiver->completed, (unsigned long long)receiver->submitted,

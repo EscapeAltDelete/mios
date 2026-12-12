@@ -80,7 +80,7 @@ typedef struct {
 
 static inline bool MIOSAudioFormatIsValid(MIOSWireAudioFormat format) {
     return format.magic == MIOS_AUDIO_MAGIC && format.sample_rate == 48000 && format.channels == 2 &&
-        format.bits_per_sample == 32 && format.floating_point == 1 && (format.frames_per_block == 512 || format.frames_per_block == 256);
+        format.bits_per_sample == 32 && format.floating_point == 1 && format.frames_per_block == 512;
 }
 typedef struct {
     uint32_t magic, bytes;
@@ -99,11 +99,12 @@ typedef struct {
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(MIOSWireFrame) == 80);
 static_assert(sizeof(MIOSWireCapabilities) == 2328);
+static_assert(sizeof(MIOSWireFrame) == 80);
 static_assert(sizeof(MIOSWireInput) == 32 && sizeof(MIOSWireInputFormat) == 24);
 static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32);
 #else
+_Static_assert(sizeof(MIOSWireCapabilities) == 2328, "Unexpected wire layout");
 _Static_assert(sizeof(MIOSWireFrame) == 80, "Unexpected wire layout");
 _Static_assert(sizeof(MIOSWireInput) == 32 && sizeof(MIOSWireInputFormat) == 24, "Unexpected input layout");
 _Static_assert(sizeof(MIOSWireAudioFormat) == 24 && sizeof(MIOSWireAudioBlock) == 32, "Unexpected audio layout");

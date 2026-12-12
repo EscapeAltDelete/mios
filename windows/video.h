@@ -99,7 +99,7 @@ class Video {
     ComPtr<ID3D11Texture2D> inputTexture;
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputViews;
     DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
-    Microsoft::WRL::Wrappers::Event completed, presentReady;
+    Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
     UINT configuredWidth = 0, configuredHeight = 0, configuredRotation = UINT_MAX;
@@ -152,7 +152,7 @@ class Video {
 
 public:
     bool measure = false;
-    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0, presentWait = 0; bool rendered = false; } timing;
+    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; bool rendered = false; } timing;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
     uint64_t presentationCalls = 0;
     uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0, gpuQueryCreations = 0;
@@ -204,10 +204,6 @@ public:
         ComPtr<IDXGISwapChain2> latency;
         check(swap.As(&latency), "Get swap chain latency control");
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
-        if (GetEnvironmentVariableW(L"MIOS_TRIAL_WAITABLE",nullptr,0)) {
-            presentReady.Attach(latency->GetFrameLatencyWaitableObject());
-            if (!presentReady.IsValid()) throw std::runtime_error("Get DXGI presentation readiness failed");
-        }
     }
     void configure(const MIOSWireFrame &frame) {
         if (!frame.width || !frame.height || frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -302,7 +298,6 @@ public:
     }
     void redraw() { if (displayed->buf[0]) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
     HANDLE completionEvent() const { return completed.Get(); }
-    HRESULT lastPresentCount(UINT &count) const { return swap->GetLastPresentCount(&count); }
     HRESULT presentationStatistics(DXGI_FRAME_STATISTICS &statistics) const { return swap->GetFrameStatistics(&statistics); }
     uint64_t completionDeadline() const { return fenceDeadline; }
     bool gpuComplete() const {
@@ -344,14 +339,6 @@ public:
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
         if (!w || !h) return;
         if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
-        if (presentReady.IsValid()) {
-            const uint64_t before=measure && frameTiming ? clockNS() : 0;
-            HANDLE waits[]={stop,presentReady.Get()};
-            const DWORD ready=WaitForMultipleObjects(2,waits,FALSE,5000);
-            if (ready==WAIT_OBJECT_0) throw std::runtime_error("Presentation cancelled");
-            if (ready!=WAIT_OBJECT_0+1) throw std::runtime_error("Wait for DXGI presentation readiness failed");
-            if (before) timing.presentWait=clockNS()-before;
-        }
         if (inputTexture.Get() != texture) {
             D3D11_TEXTURE2D_DESC layout;
             texture->GetDesc(&layout);
