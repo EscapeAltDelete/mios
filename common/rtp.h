@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -119,11 +120,12 @@ class KeyframeRetry {
     uint64_t next = 0;
     bool idleRetry = true, earlyRetry = true;
 public:
+    static constexpr uint64_t interval = 100;
     bool due(uint64_t now, bool newLoss = false) const { return now >= next || (newLoss && earlyRetry); }
     uint64_t idleDeadline() const { return idleRetry ? next : 0; }
     void requested(uint64_t now, bool idle = false) {
         if (now >= next) {
-            next = now + 100;
+            next = now + interval;
             earlyRetry = true;
         } else earlyRetry = false;
         if (idle) idleRetry = false;
@@ -146,6 +148,9 @@ public:
     std::vector<unsigned char> frame;
     uint16_t firstPacket = 0;
     size_t fragments() const { return received.size(); }
+    std::optional<uint64_t> incompleteSequence() const {
+        return initialized && count < received.size() ? std::optional{sourceSequence} : std::nullopt;
+    }
     bool lost = false, lostKeyframe = false;
     explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
     void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }

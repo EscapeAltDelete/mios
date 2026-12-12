@@ -72,6 +72,7 @@ public:
     void write(const void *, DWORD);
     void finishInput();
     unsigned audioRtpSequenceGap() const { return audioSequenceGap; }
+    int datagramReceiveCapacity() const;
     DWORD wait();
     void setVideoStorage(std::function<unsigned char *(unsigned)> storage);
     void setTimeout(DWORD milliseconds) { responseTimeout = milliseconds; }

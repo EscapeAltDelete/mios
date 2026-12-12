@@ -344,7 +344,14 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                             require(!finishInput, "Input after service shutdown");
                             auto begin = requests.begin() + sizeof request;
                             if (dtls && channel == MIOS_VIDEO) workerControl.insert(workerControl.end(), begin, begin + request.size);
-                            else incoming.insert(incoming.end(), begin, begin + request.size);
+                            else {
+                                // The existing audio clock request also opts in to relay diagnostics.
+                                if (dtls && channel == MIOS_AUDIO && request.size == 2 * sizeof(uint64_t)) {
+                                    uint64_t value; std::memcpy(&value, requests.data() + sizeof request, sizeof value);
+                                    if (value == MIOS_CONSUMER_CLOCK) relayDiagnostics = true;
+                                }
+                                incoming.insert(incoming.end(), begin, begin + request.size);
+                            }
                         }
                         requests.erase(requests.begin(), requests.begin() + sizeof request + request.size);
                     }
@@ -395,6 +402,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 }
                 media.commit(static_cast<size_t>(count));
                 media.consume(at);
+                uint64_t firstAudioFailure = 0;
+                unsigned audioFailures = 0;
+                int firstAudioError = 0;
                 while (!startup && !formatRemaining) {
                     size_t frameSize = media.frameSize();
                     if (!frameSize) break;
@@ -409,10 +419,16 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         } else {
                             MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
-                        uint64_t sendBegin = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                        uint64_t sendBegin = relayDiagnostics && channel == MIOS_VIDEO ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                        int socketError = 0;
                         bool delivered = sender->send(frameData, static_cast<unsigned>(mediaHeader), frameData + mediaHeader,
                             static_cast<unsigned>(frameSize - mediaHeader), codec, timestamp,
-                            [&](const void *p, int n) { return send(udp, p, static_cast<size_t>(n), 0) == n; });
+                            [&](const void *p, int n) {
+                                ssize_t result = send(udp, p, static_cast<size_t>(n), 0);
+                                if (result == n) return true;
+                                socketError = result < 0 ? errno : EIO;
+                                return false;
+                            });
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
                             command(seq);
@@ -427,9 +443,20 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                                 require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format media relay timing failed");
                                 outgoing.appendStatus(timing, static_cast<unsigned>(length));
                             }
+                        } else if (relayDiagnostics && !delivered) {
+                            if (!audioFailures) { firstAudioFailure = seq; firstAudioError = socketError; }
+                            ++audioFailures;
                         }
                     }
                     media.consume(frameSize);
+                }
+                if (audioFailures && !statusLineOpen) {
+                    char timing[relayTimingLineSize];
+                    int length = std::snprintf(timing, sizeof timing,
+                        "MIOS_AUDIO_SEND_ERROR {\"sequence\":%llu,\"failed\":%u,\"socket_error\":%d}\n",
+                        static_cast<unsigned long long>(firstAudioFailure), audioFailures, firstAudioError);
+                    require(length > 0 && static_cast<size_t>(length) < sizeof timing, "Format audio relay failure failed");
+                    outgoing.appendStatus(timing, static_cast<unsigned>(length));
                 }
             }
         }

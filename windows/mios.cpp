@@ -377,7 +377,16 @@ void App::stream(Preferences prefs) {
                 auto parsed = std::from_chars(text.data() + clockPrefix.size(), text.data() + text.size(), echoed);
                 if (parsed.ec != std::errc{} || parsed.ptr == text.data() + text.size() || *parsed.ptr != ',')
                     throw std::runtime_error("Malformed native heartbeat reply");
-                clockPending.compare_exchange_strong(echoed, 0);
+                uint64_t sent = echoed;
+                if (clockPending.compare_exchange_strong(echoed, 0) && TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
+                    uint64_t received = clockNS();
+                    auto values = JsonObject::Parse(widen(text.substr(11)));
+                    TraceLoggingWrite(trace, "ClockSync", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                        TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(sent, "host_send_ns"),
+                        TraceLoggingUInt64(received, "host_receive_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"receive_ns"), "native_receive_ns"),
+                        TraceLoggingUInt64(nativeCounter(values, L"send_ns"), "native_send_ns"), TraceLoggingUInt8(prefs.usb, "usb"));
+                }
             }
             if (text.rfind("MIOS_BITRATE ", 0) == 0) post(L"Encoder bitrate updated.");
             if (text.rfind("MIOS_RESOURCES ", 0) == 0) {
@@ -812,7 +821,15 @@ void App::audioStream(Preferences prefs) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
-            if (!text.empty() && !text.starts_with("MIOS_")) lastError = text;
+            constexpr std::string_view prefix = "MIOS_AUDIO_SEND_ERROR ";
+            if (text.starts_with(prefix) && TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
+                auto values = JsonObject::Parse(widen(text.substr(prefix.size())));
+                TraceLoggingWrite(trace, "AudioSendFailure", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                    TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(clockNS(), "host_ns"),
+                    TraceLoggingUInt64(nativeCounter(values, L"sequence"), "first_source_sequence"),
+                    TraceLoggingUInt64(nativeCounter(values, L"failed"), "failed_blocks"),
+                    TraceLoggingUInt32(static_cast<uint32_t>(nativeCounter(values, L"socket_error")), "first_socket_error"));
+            } else if (!text.empty() && !text.starts_with("MIOS_")) lastError = text;
         };
         Transport stream(prefs.connection, prefs.usb, MIOS_AUDIO, audioCancel.get(), errorLine);
         stream.setTimeout(15000);
@@ -836,6 +853,17 @@ void App::audioStream(Preferences prefs) {
         stream.setCompletion(output.event(), [&] { if (!stopping) output.pump(); });
         audioActive = true; commandAudio();
         if (!stopping) {
+            if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
+                TraceLoggingWrite(trace, "AudioBufferCapacity", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                    TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(clockNS(), "host_ns"),
+                    TraceLoggingInt32(stream.datagramReceiveCapacity(), "udp_receive_bytes"),
+                    TraceLoggingUInt32(output.bufferFrames, "endpoint_capacity_frames"),
+                    TraceLoggingUInt32(output.defaultPeriodFrames, "endpoint_period_frames"), TraceLoggingUInt8(prefs.usb, "usb"));
+                if (!prefs.usb) {
+                    uint64_t probe[] = {MIOS_CONSUMER_CLOCK, clockNS()};
+                    stream.write(probe, sizeof probe);
+                }
+            }
             uint64_t start = MIOS_AUDIO_START;
             stream.write(&start, sizeof start);
             // A system-audio tap may be silent indefinitely; the 15-second limit is startup-only.
@@ -848,8 +876,11 @@ void App::audioStream(Preferences prefs) {
             if (!stream.read(&block, sizeof block, true)) break;
             if (block.magic != MIOS_AUDIO_BLOCK_MAGIC || !block.bytes || block.bytes > 4096 || block.bytes % 8)
                 throw std::runtime_error("Invalid system audio packet");
+            bool timing = TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword);
+            uint64_t waitBegin = 0;
             if (!stopping && !output.available()) output.pump();
             while (!stopping && !output.available()) {
+                if (timing && !waitBegin) waitBegin = clockNS();
                 HANDLE waits[] = {audioCancel.get(), audioCommand.get(), output.event()};
                 DWORD signaled = WaitForMultipleObjects(3, waits, FALSE, 1000);
                 if (signaled == WAIT_OBJECT_0 + 1) commandAudio();
@@ -857,6 +888,11 @@ void App::audioStream(Preferences prefs) {
                 else if (signaled == WAIT_TIMEOUT) throw std::runtime_error("The audio playback device stopped signaling");
                 else throw std::runtime_error("Audio connection cancelled");
             }
+            if (waitBegin)
+                TraceLoggingWrite(trace, "AudioSlotWait", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                    TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(waitBegin, "begin_ns"),
+                    TraceLoggingUInt64(clockNS(), "end_ns"), TraceLoggingUInt64(block.sequence, "source_sequence"),
+                    TraceLoggingUInt8(prefs.usb, "usb"));
             // The playback slot remains owned until all its samples reach WASAPI.
             if (stopping) {
                 std::array<std::byte, 4096> discarded;
@@ -865,33 +901,35 @@ void App::audioStream(Preferences prefs) {
             }
             stream.read(output.buffer(), block.bytes);
             if (!stopping) {
-                auto [missingBlocks, missingSamples] = output.submit(block);
-                if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
+                AudioGap gap = output.submit(block, timing);
+                if (timing) {
                     uint64_t now = clockNS();
-                    if (missingBlocks || missingSamples)
+                    if (gap.blocks || gap.samples)
                         TraceLoggingWrite(trace, "AudioGap", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
                             TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(now, "host_ns"),
-                            TraceLoggingUInt64(block.sequence, "source_sequence"), TraceLoggingUInt64(missingBlocks, "missing_blocks"),
-                            TraceLoggingUInt64(missingSamples, "missing_samples"), TraceLoggingUInt32(stream.audioRtpSequenceGap(), "rtp_sequence_gap"),
-                            TraceLoggingUInt8(prefs.usb, "usb"));
+                            TraceLoggingUInt64(block.sequence, "source_sequence"), TraceLoggingUInt64(gap.blocks, "missing_blocks"),
+                            TraceLoggingUInt64(gap.samples, "missing_samples"), TraceLoggingUInt32(stream.audioRtpSequenceGap(), "rtp_sequence_gap"),
+                            TraceLoggingUInt8(prefs.usb, "usb"), TraceLoggingUInt32(gap.discarded.endpoint, "discarded_endpoint_frames"),
+                            TraceLoggingUInt32(gap.discarded.pending, "discarded_pending_frames"));
                     if (now - lastAudioTiming >= 100000000) {
                         if (!clockQueried) {
                             clockQueried = true;
                             if (SUCCEEDED(output.playbackClock(playbackClock.GetAddressOf())) &&
                                 FAILED(playbackClock->GetFrequency(&playbackFrequency))) playbackFrequency = 0;
                         }
-                        unsigned queued = output.queuedFrames();
+                        AudioQueueDepth depth = output.queueDepth();
                         uint64_t position = 0, qpc = 0;
                         uint64_t frequency = playbackFrequency;
                         if (frequency && playbackClock->GetPosition(&position, &qpc) != S_OK) frequency = 0;
                         TraceLoggingWrite(trace, "AudioTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
                             TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(block.host_time_ns, "source_ns"),
-                            TraceLoggingUInt64(now, "queued_at_ns"), TraceLoggingUInt32(queued, "queued_frames"),
+                            TraceLoggingUInt64(now, "queued_at_ns"), TraceLoggingUInt32(depth.total(), "queued_frames"),
                             TraceLoggingUInt32(block.bytes / 8, "block_frames"),
                             TraceLoggingUInt64(output.discontinuities, "discontinuities"),
                             TraceLoggingUInt64(output.emptyBufferObservations, "empty_observations"), TraceLoggingUInt8(prefs.usb, "usb"),
                             TraceLoggingUInt64(block.sample_position, "source_sample_position"), TraceLoggingUInt64(position, "playback_position"),
-                            TraceLoggingUInt64(qpc, "playback_qpc_100ns"), TraceLoggingUInt64(frequency, "playback_frequency"));
+                            TraceLoggingUInt64(qpc, "playback_qpc_100ns"), TraceLoggingUInt64(frequency, "playback_frequency"),
+                            TraceLoggingUInt32(depth.endpoint, "endpoint_frames"));
                         lastAudioTiming = now;
                     }
                 }

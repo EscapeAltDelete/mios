@@ -7,9 +7,14 @@
 #include <array>
 
 struct AudioDevice { std::wstring id, name; };
+struct AudioQueueDepth {
+    unsigned endpoint = 0, pending = 0;
+    unsigned total() const { return endpoint + pending; }
+};
+struct AudioGap { uint64_t blocks = 0, samples = 0; AudioQueueDepth discarded; };
 
 class AudioOutput {
-    struct Block { MIOSWireAudioBlock wire{}; std::array<float, 1024> samples{}; unsigned offset = 0; };
+    struct Block { std::array<float, 1024> samples{}; unsigned frames = 0, offset = 0; };
     Microsoft::WRL::ComPtr<IAudioClient> client;
     Microsoft::WRL::ComPtr<IAudioRenderClient> render;
     Microsoft::WRL::ComPtr<ISimpleAudioVolume> volume;
@@ -31,11 +36,11 @@ public:
     HANDLE event() const { return ready.get(); }
     bool available() const { return head - tail < blocks.size(); }
     float *buffer();
-    std::pair<uint64_t, uint64_t> submit(const MIOSWireAudioBlock &);
+    AudioGap submit(const MIOSWireAudioBlock &, bool measureDiscard = false);
     void pump(bool expectMore = true);
-    unsigned queuedFrames() const;
+    AudioQueueDepth queueDepth() const;
     HRESULT playbackClock(IAudioClock **clock) const { return client->GetService(IID_PPV_ARGS(clock)); }
     bool drained();
     void setVolume(float gain, bool muted);
-    void stop();
+    void stop(AudioQueueDepth *discarded = nullptr);
 };

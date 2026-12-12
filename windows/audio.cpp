@@ -71,23 +71,25 @@ float *AudioOutput::buffer() {
     return blocks[head % blocks.size()].samples.data();
 }
 
-std::pair<uint64_t, uint64_t> AudioOutput::submit(const MIOSWireAudioBlock &wire) {
+AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard) {
     if (!available() || wire.magic != MIOS_AUDIO_BLOCK_MAGIC || !wire.bytes || wire.bytes > sizeof blocks[0].samples || wire.bytes % 8 ||
         wire.sample_position > UINT64_MAX - wire.bytes / 8)
         throw std::runtime_error("Invalid system audio block");
     if (haveSequence && (wire.sequence <= lastSequence || wire.sample_position < nextSample))
         throw std::runtime_error("System audio moved backwards");
-    std::pair<uint64_t, uint64_t> missing = haveSequence
-        ? std::pair{wire.sequence - lastSequence - 1, wire.sample_position - nextSample}
-        : std::pair<uint64_t, uint64_t>{};
-    if (missing.first || missing.second) {
-        ++discontinuities;
-        stop(); tail = head;
+    AudioGap gap;
+    if (haveSequence) {
+        gap.blocks = wire.sequence - lastSequence - 1;
+        gap.samples = wire.sample_position - nextSample;
     }
-    Block &block = blocks[head % blocks.size()]; block.wire = wire; block.offset = 0;
-    lastSequence = wire.sequence; nextSample = wire.sample_position + wire.bytes / 8; haveSequence = true;
+    if (gap.blocks || gap.samples) {
+        ++discontinuities;
+        stop(measureDiscard ? &gap.discarded : nullptr); tail = head;
+    }
+    Block &block = blocks[head % blocks.size()]; block.frames = wire.bytes / 8; block.offset = 0;
+    lastSequence = wire.sequence; nextSample = wire.sample_position + block.frames; haveSequence = true;
     ++head; pump();
-    return missing;
+    return gap;
 }
 
 void AudioOutput::pump(bool expectMore) {
@@ -99,11 +101,11 @@ void AudioOutput::pump(bool expectMore) {
     audioCheck(render->GetBuffer(frames, &destination), "Acquire audio playback buffer");
     for (unsigned remaining = frames; remaining;) {
         Block &block = blocks[tail % blocks.size()];
-        unsigned count = (std::min)(remaining, block.wire.bytes / 8 - block.offset);
+        unsigned count = (std::min)(remaining, block.frames - block.offset);
         std::memcpy(destination, block.samples.data() + block.offset * 2, count * 8);
         destination += count * 8;
         block.offset += count; remaining -= count;
-        if (block.offset == block.wire.bytes / 8) ++tail;
+        if (block.offset == block.frames) ++tail;
     }
     audioCheck(render->ReleaseBuffer(frames, 0), "Submit audio playback samples");
     submittedFrames += frames; starved = false;
@@ -114,20 +116,20 @@ unsigned AudioOutput::pendingFrames() const {
     unsigned frames = 0;
     for (unsigned i = tail; i != head; ++i) {
         const auto &block = blocks[i % blocks.size()];
-        frames += block.wire.bytes / 8 - block.offset;
+        frames += block.frames - block.offset;
     }
     return frames;
 }
 
-unsigned AudioOutput::queuedFrames() const {
+AudioQueueDepth AudioOutput::queueDepth() const {
     UINT32 padding = 0;
     audioCheck(client->GetCurrentPadding(&padding), "Read audio playback padding");
-    return padding + pendingFrames();
+    return {padding, pendingFrames()};
 }
 
 bool AudioOutput::drained() {
     pump(false);
-    return queuedFrames() == 0;
+    return queueDepth().total() == 0;
 }
 
 void AudioOutput::setVolume(float gain, bool muted) {
@@ -136,8 +138,9 @@ void AudioOutput::setVolume(float gain, bool muted) {
     audioCheck(volume->SetMute(muted, nullptr), "Set mios audio mute");
 }
 
-void AudioOutput::stop() {
+void AudioOutput::stop(AudioQueueDepth *discarded) {
     if (started) { audioCheck(client->Stop(), "Stop audio playback"); started = false; }
+    if (discarded) *discarded = queueDepth();
     audioCheck(client->Reset(), "Release queued playback samples");
     starved = false;
 }

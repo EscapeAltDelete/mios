@@ -65,7 +65,7 @@ struct TransportRecoveryFixture {
         stream.receiver = std::make_unique<RTPReceiver>(*stream.security, false);
         std::vector<unsigned char> storage;
         stream.setVideoStorage([&](unsigned size) { storage.resize(size); return storage.data(); });
-        auto emit = [&](uint64_t seq, bool key, bool omitFragment = false) {
+        auto emit = [&](uint64_t seq, bool key, bool omitFragment = false, std::vector<unsigned char> *held = nullptr) {
             std::vector<unsigned char> payload(3500, 0x55);
             payload[0] = payload[1] = payload[2] = 0; payload[3] = 1; payload[4] = key ? 0x65 : 0x41;
             MIOSWireFrame frame{};
@@ -74,7 +74,13 @@ struct TransportRecoveryFixture {
             unsigned fragments = 0;
             check(sender.send(&frame, sizeof frame, payload.data(), frame.bytes, frame.codec, 0,
                 [&](const void *bytes, int size) {
-                    if (++fragments == 2 && omitFragment) return true;
+                    if (++fragments == 2 && omitFragment) {
+                        if (held) {
+                            const auto *packet = static_cast<const unsigned char *>(bytes);
+                            held->assign(packet, packet + size);
+                        }
+                        return true;
+                    }
                     return send(source, static_cast<const char *>(bytes), size, 0) == size;
                 }), "Send generated RTP access unit");
         };
@@ -115,8 +121,12 @@ struct TransportRecoveryFixture {
         emit(11, false); timeout(12); request(true);
         emit(12, true); check(read().magic == MIOS_BOUNDARY_MAGIC);
         check(read().sequence == 2);
-        emit(13, false, true);
-        timeout(160); request(false);
+        std::vector<unsigned char> late;
+        emit(13, false, true, &late);
+        timeout(260); request(true); request(false);
+        check(send(source, reinterpret_cast<const char *>(late.data()), static_cast<int>(late.size()), 0) ==
+            static_cast<int>(late.size()), "Send final fragment after the idle request");
+        check(read().sequence == 3, "The idle request must not invalidate a late complete access unit");
         std::jthread cancel([&] { Sleep(15); SetEvent(stop.get()); });
         timeout(500, "Connection cancelled");
         puts("Production transport passed partial loss, whole loss, repeated loss, idle retry, timeout and cancellation");

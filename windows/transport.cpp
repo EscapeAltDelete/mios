@@ -238,6 +238,8 @@ void Transport::requestKeyframe(uint64_t now, bool idle) {
 
 bool Transport::next() {
     unsigned packets = 0;
+    std::optional<uint64_t> partialVideo;
+    uint64_t partialDeadline = 0;
     for (;;) {
         bool periodic = (++packets & 15) == 0;
         if (!receiver || packets == 1 || periodic)
@@ -292,6 +294,13 @@ bool Transport::next() {
                 continue;
             }
             require(length < 0 && WSAGetLastError() == WSAEWOULDBLOCK, "Read authenticated media failed");
+            if (channel == MIOS_VIDEO) {
+                auto incomplete = receiver->incompleteSequence();
+                if (incomplete != partialVideo) {
+                    partialVideo = incomplete;
+                    partialDeadline = incomplete ? GetTickCount64() + KeyframeRetry::interval : 0;
+                }
+            }
             bool buffered;
             { std::lock_guard lock(tlsMutex); buffered = SSL_pending(session) != 0; }
             if (!buffered) {
@@ -300,10 +309,11 @@ bool Transport::next() {
                 if (completion) { c = count; waits[count++] = completion; }
                 DWORD timeout = responseTimeout ? responseTimeout : INFINITE;
                 uint64_t retryDeadline = keyframeRetry.idleDeadline();
-                if (completionDeadline || retryDeadline) {
+                if (completionDeadline || retryDeadline || partialDeadline) {
                     uint64_t now = GetTickCount64();
                     if (completionDeadline) timeout = std::min(timeout, static_cast<DWORD>(completionDeadline > now ? completionDeadline - now : 0));
                     if (retryDeadline) timeout = std::min(timeout, static_cast<DWORD>(retryDeadline > now ? retryDeadline - now : 0));
+                    if (partialDeadline) timeout = std::min(timeout, static_cast<DWORD>(partialDeadline > now ? partialDeadline - now : 0));
                 }
                 DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
                 if (event == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
@@ -312,7 +322,10 @@ bool Transport::next() {
                 if (event == WAIT_TIMEOUT) {
                     uint64_t now = GetTickCount64();
                     if (completionDeadline && now >= completionDeadline) onCompletion();
-                    else if (retryDeadline && now >= retryDeadline) requestKeyframe(now, true);
+                    else if ((retryDeadline && now >= retryDeadline) || (partialDeadline && now >= partialDeadline)) {
+                        if (partialDeadline && now >= partialDeadline) partialDeadline = 0;
+                        if (keyframeRetry.due(now)) requestKeyframe(now, true);
+                    }
                     else if (responseTimeout && timeout == responseTimeout) throw std::runtime_error("Device response timed out");
                     continue;
                 }
@@ -379,6 +392,12 @@ void Transport::write(const void *data, DWORD size) {
     }
 }
 void Transport::finishInput() { std::lock_guard lock(writes); MIOSRecord end{4, 0}; rawWrite(&end, sizeof end); }
+int Transport::datagramReceiveCapacity() const {
+    int bytes = 0, size = sizeof bytes;
+    if (datagram != INVALID_SOCKET &&
+        getsockopt(datagram, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char *>(&bytes), &size) == SOCKET_ERROR) return -1;
+    return bytes;
+}
 DWORD Transport::wait() {
     while (!ended) {
         offset = pending.size();
