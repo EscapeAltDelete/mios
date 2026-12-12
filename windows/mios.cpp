@@ -480,8 +480,7 @@ void App::stream(Preferences prefs) {
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
                 stream.write(modeMessage, sizeof modeMessage);
                 const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
-                const bool avTiming = TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword);
-                video.measure = diagnostics || avTiming;
+                video.measure = diagnostics;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
                 }
@@ -564,7 +563,7 @@ void App::stream(Preferences prefs) {
                         TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
                     }
-                    if (diagnostics || avTiming) {
+                    if (diagnostics) {
                         uint64_t begin = 0, end = 0, frequency = 0;
                         auto state = video.gpuTiming(begin, end, frequency);
                         if (state == Video::GpuTimingState::ready)
@@ -572,11 +571,6 @@ void App::stream(Preferences prefs) {
                                 TraceLoggingUInt64(begin, "begin_ticks"), TraceLoggingUInt64(end, "end_ticks"), TraceLoggingUInt64(frequency, "frequency_hz"));
                         else TraceLoggingWrite(trace, "GpuTimingUnavailable", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt32(static_cast<unsigned>(state), "reason"));
-                        if (avTiming && state == Video::GpuTimingState::ready)
-                            TraceLoggingWrite(trace, "VideoGpuTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
-                                TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(decoded, "sequence"),
-                                TraceLoggingUInt64(clockNS(), "host_ns"), TraceLoggingUInt64(end - begin, "elapsed_ticks"),
-                                TraceLoggingUInt64(frequency, "frequency_hz"));
                     }
                     ++decoded;
                     if (intervalStart && outputBegin) {
@@ -595,7 +589,7 @@ void App::stream(Preferences prefs) {
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
-                        if (diagnostics || avTiming) {
+                        if (diagnostics) {
                             DXGI_FRAME_STATISTICS statistics{};
                             HRESULT status = video.presentationStatistics(statistics);
                             if (SUCCEEDED(status))
@@ -604,19 +598,6 @@ void App::stream(Preferences prefs) {
                                     TraceLoggingUInt32(statistics.SyncRefreshCount, "sync_refresh_count"), TraceLoggingInt64(statistics.SyncQPCTime.QuadPart, "sync_qpc_ticks"),
                                     TraceLoggingUInt64(clockNS(), "client_ns"));
                             else TraceLoggingWrite(trace, "PresentationStatisticsUnavailable", TraceLoggingLevel(5), TraceLoggingHResult(status, "status"));
-                            if (avTiming && timing.rendered) {
-                                UINT presentId = 0;
-                                if (FAILED(video.lastPresentCount(presentId))) presentId = 0;
-                                TraceLoggingWrite(trace, "DxgiTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
-                                    TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(decoded, "sequence"),
-                                    TraceLoggingUInt64(pending[decoded % 2].arrival_ns, "source_ns"), TraceLoggingUInt64(timing.receiveEnd, "decoded_ns"),
-                                    TraceLoggingUInt64(timing.renderBegin, "render_ns"), TraceLoggingUInt64(timing.signalEnd, "present_begin_ns"),
-                                    TraceLoggingUInt64(timing.presentEnd, "host_ns"), TraceLoggingUInt64(timing.presentWait, "wait_ns"),
-                                    TraceLoggingUInt32(presentId, "present_id"),
-                                    TraceLoggingUInt32(SUCCEEDED(status) ? statistics.PresentCount : 0, "display_present_id"),
-                                    TraceLoggingUInt32(SUCCEEDED(status) ? statistics.PresentRefreshCount : 0, "display_refresh"),
-                                    TraceLoggingInt64(SUCCEEDED(status) ? statistics.SyncQPCTime.QuadPart : 0, "sync_qpc"));
-                            }
                         }
                         gpuPending = true; outputBegin = begin;
                         stream.setCompletionDeadline(video.completionDeadline());
