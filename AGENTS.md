@@ -13,6 +13,7 @@ Build native Windows mirroring/control and the matching RootHide iOS service. Di
 - Event-driven production code only: no arbitrary sleeps, polling loops, forced frame pacing or artificial jitter buffers.
 - Handle real external inputs and failures accurately. Prevent races, leaks, deadlocks, stale input and resource-lifetime errors.
 - Maintain one authoritative state, idiomatic style and comments only for non-obvious decisions or invariants. Every line must serve a purpose.
+- Require matching Windows and iOS components. Maintain one current protocol and credential schema; do not add legacy acceptance or state migration paths. Preserve existing current-format pairing records across ordinary updates.
 - Treat a retained IOSurface as a reference, not proof of immutable completed pixels. Preserve safe synchronization and the working baseline until a replacement is verified.
 
 USB uses direct USBMux with authenticated TLS. Wi-Fi media uses independent DTLS-SRTP/UDP sessions; ordered input and management use separate authenticated TLS. No production SSH, forwarding relays, unauthenticated privileged endpoints, silent media fallbacks or bundled Apple USB drivers. Pairing requires matching verification codes and approval on both ends; store independent protected peer identities and support revocation.

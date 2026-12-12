@@ -41,6 +41,9 @@ struct TransportRecoveryFixture {
                 check(result == 1 || SSL_get_error(endpoint, result) == SSL_ERROR_WANT_READ, "Loopback control handshake");
             }
         check(SSL_is_init_finished(peer.get()) && SSL_is_init_finished(local.get()), "Loopback TLS did not authenticate");
+        char serverCode[40]{}, clientCode[40]{};
+        check(miosPairCode(peer.get(), serverCode) && miosPairCode(local.get(), clientCode) &&
+            !std::strcmp(serverCode, clientCode), "Pairing verification codes must match on the authenticated session");
 
         Handle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         check(stop.get() != nullptr);

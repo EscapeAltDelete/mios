@@ -59,15 +59,6 @@ except urllib.error.HTTPError as error:
     ref = request(prefix + 'git/refs', {'ref': 'refs/tags/' + tag_name, 'sha': tag['sha']})
 assert ref['object']['type'] == 'tag'
 tag = request(prefix + 'git/tags/' + ref['object']['sha'])
-if tag['object']['sha'] != commit:
-    assert release is None, 'Never move a published or drafted release tag'
-    assert ref['object']['sha'] == os.environ.get('EXPECTED_PENDING_TAG'), 'The unpublished tag was not explicitly identified'
-    assert tag['tagger']['name'] == 'escapealtdelete' and tag['object']['type'] == 'commit'
-    tag = request(prefix + 'git/tags', {'tag': tag_name, 'message': title, 'object': commit,
-        'type': 'commit', 'tagger': {'name': 'escapealtdelete',
-        'email': '96600150+EscapeAltDelete@users.noreply.github.com',
-        'date': datetime.now(timezone.utc).isoformat()}})
-    ref = request(prefix + 'git/refs/tags/' + tag_name, {'sha': tag['sha'], 'force': True}, method='PATCH')
 assert tag['object']['sha'] == commit and tag['object']['type'] == 'commit'
 assert tag['tagger']['name'] == 'escapealtdelete'
 if release is None:

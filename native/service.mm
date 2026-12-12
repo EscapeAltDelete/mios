@@ -135,10 +135,7 @@ static NSString *pairedPeerPath(NSString *directory, const unsigned char peer[32
 
 static bool trustedPeer(NSString *directory, const unsigned char peer[32]) {
     NSData *record = [NSData dataWithContentsOfFile:pairedPeerPath(directory, peer)];
-    if (record.length == 32 && CRYPTO_memcmp(record.bytes, peer, 32) == 0) return true;
-    // Keep the single-computer trust record from existing installations usable.
-    NSData *legacy = [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:@"peer"]];
-    return legacy.length == 32 && CRYPTO_memcmp(legacy.bytes, peer, 32) == 0;
+    return record.length == 32 && CRYPTO_memcmp(record.bytes, peer, 32) == 0;
 }
 
 static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned char peer[32]) {
@@ -488,19 +485,14 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
         bool authorized = trustedPeer(state, peer);
         if (request[1] == MIOS_PAIR) {
             timeout.tv_sec = 50; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-            unsigned char result = approvePair(tls, state, peer); bool approved = result == 1;
-            tlsWrite(tls, &result, 1); if (approved) kill(getppid(), SIGHUP);
+            unsigned char result = approvePair(tls, state, peer);
+            tlsWrite(tls, &result, 1);
         } else {
             require(authorized, "Computer is not paired");
             if (request[1] == MIOS_REVOKE) {
                 NSString *record = pairedPeerPath(state, peer);
                 if (unlink(record.fileSystemRepresentation) != 0)
                     require(errno == ENOENT, "Revoke paired computer");
-                // Remove only the requesting computer's legacy trust record.
-                NSString *old = [state stringByAppendingPathComponent:@"peer"];
-                NSData *legacy = [NSData dataWithContentsOfFile:old];
-                if (legacy.length == 32 && CRYPTO_memcmp(legacy.bytes, peer, 32) == 0)
-                    require(unlink(old.fileSystemRepresentation) == 0, "Revoke legacy paired computer");
                 unsigned char result = 1; tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);
             } else {
                 if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }

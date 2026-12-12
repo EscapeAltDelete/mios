@@ -227,11 +227,7 @@ void RuntimeLibraries::load() {
     std::unique_ptr<void, decltype(&ReleaseMutex)> unlock(mutex.get(), ReleaseMutex);
     auto pending = readFile(root / L"decoder.pending", true, true); if (pending.get()) { remove(pending.get()); pending.reset(); }
     auto settings = readFile(root / L"settings.ini");
-    if (!settings.get()) {
-        auto previous = readFile(root.parent_path() / L"settings.ini", false);
-        if (previous.get()) copyPrivateFile(previous.get(), root / L"settings.ini");
-        else writeFile(root / L"settings.ini", nullptr, 0);
-    }
+    if (!settings.get()) writeFile(root / L"settings.ini", nullptr, 0);
     settings.reset();
     auto hashes = selectedHashes(); auto id = hashPair(hashes);
     auto version = root / (L"runtime-" + std::wstring(id.begin(), id.end())); directories.push_back(directory(version));

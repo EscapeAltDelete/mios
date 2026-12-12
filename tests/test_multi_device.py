@@ -1,4 +1,4 @@
-"""Source-level enrollment migration and per-device trust regression contracts.
+"""Source-level per-device trust regression contracts.
 
 These contracts supplement native compilation and Windows runtime tests.
 No hardware success is inferred from their passing.
@@ -30,17 +30,22 @@ class MultiDeviceContracts(unittest.TestCase):
         self.assertIn("(peersInfo.st_mode & 077) == 0", SERVICE)
         self.assertIn("mios daemon startup failed:", SERVICE)
 
-    def test_existing_single_device_pairing_is_accepted_without_reenrollment(self):
-        self.assertIn('stringByAppendingPathComponent:@"peer"', SERVICE)
-        self.assertIn("bool authorized = trustedPeer(state, peer);", SERVICE)
-        self.assertIn("legacy.length == 32 && CRYPTO_memcmp(legacy.bytes, peer, 32) == 0", SERVICE)
+    def test_only_current_peer_records_are_accepted(self):
+        self.assertNotIn('stringByAppendingPathComponent:@"peer"', SERVICE)
+        self.assertNotIn('L"paired-device.bin"', TRANSPORT)
+        self.assertIn("return record.length == 32 && CRYPTO_memcmp(record.bytes, peer, 32) == 0;", SERVICE)
+        self.assertIn('require(authorized, "Computer is not paired")', SERVICE)
+
+    def test_enrollment_requires_both_approvals_and_preserves_sessions(self):
+        self.assertIn("if (windowsConfirmed && ipadApproved && !terminateService)", SERVICE)
+        enrollment = SERVICE.split("if (request[1] == MIOS_PAIR)", 1)[1].split("require(authorized,", 1)[0]
+        self.assertNotIn("SIGHUP", enrollment)
+        self.assertIn('require(confirmation == 1, "Pairing was not approved on the device")', TRANSPORT)
 
     def test_revocation_only_removes_matching_computer(self):
         self.assertIn("NSString *record = pairedPeerPath(state, peer);", SERVICE)
         self.assertIn("unlink(record.fileSystemRepresentation)", SERVICE)
-        self.assertIn('NSString *old = [state stringByAppendingPathComponent:@"peer"]', SERVICE)
-        self.assertIn("CRYPTO_memcmp(legacy.bytes, peer, 32) == 0", SERVICE)
-        self.assertNotIn('require(unlink([[state stringByAppendingPathComponent:@"peer"]', SERVICE)
+        self.assertIn("tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);", SERVICE)
 
     def test_pc_pins_the_actual_cert_per_target(self):
         self.assertIn("static std::wstring pairedDeviceName(", TRANSPORT)
@@ -48,16 +53,13 @@ class MultiDeviceContracts(unittest.TestCase):
         self.assertIn('name += L".bin"', TRANSPORT)
         self.assertIn("auto pin = protectedFile(record.c_str())", TRANSPORT)
         self.assertIn("saveProtected(record.c_str(), fingerprint, sizeof fingerprint)", TRANSPORT)
-        self.assertNotIn('saveProtected(L"paired-device.bin", fingerprint', TRANSPORT)
-        self.assertIn('auto legacy = protectedFile(L"paired-device.bin")', TRANSPORT)
-        self.assertIn("legacy.size() == 32 && CRYPTO_memcmp(legacy.data(), fingerprint, 32) == 0", TRANSPORT)
+        self.assertIn("pin.size() == 32 && CRYPTO_memcmp(pin.data(), fingerprint, 32) == 0", TRANSPORT)
 
     def test_windows_revoke_targets_peer_certificate_not_all_pins(self):
         method = TRANSPORT.split("void Transport::forget(", 1)[1]
         self.assertIn("miosFingerprint(certificate, peer)", method)
         self.assertIn("std::wstring name = pairedDeviceName(peer)", method)
         self.assertIn("DeleteFileW(path.c_str())", method)
-        self.assertIn("CRYPTO_memcmp(legacy.data(), peer, 32) == 0", method)
 
     def test_root_hide_purge_cleans_old_and_new_records(self):
         self.assertIn('"$state/peer"', PURGE)

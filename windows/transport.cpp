@@ -154,13 +154,6 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
         std::wstring record = pairedDeviceName(fingerprint);
         auto pin = protectedFile(record.c_str());
         if (pin.empty()) {
-            auto legacy = protectedFile(L"paired-device.bin");
-            if (legacy.size() == 32 && CRYPTO_memcmp(legacy.data(), fingerprint, 32) == 0) {
-                saveProtected(record.c_str(), fingerprint, sizeof fingerprint);
-                pin = std::move(legacy);
-            }
-        }
-        if (pin.empty()) {
             require(pairingWindow != nullptr && requested == MIOS_VIDEO, "Pair this device from the video connection first");
             uint32_t pair[] = {MIOS_SERVICE_MAGIC, MIOS_PAIR, 0}; rawWrite(pair, sizeof pair);
             char code[40]; require(miosPairCode(session, code), "Create pairing verification code failed");
@@ -420,7 +413,4 @@ void Transport::forget(const Connection &connection, bool usb, HANDLE cancellati
     auto path = applicationDirectory() / name;
     if (!DeleteFileW(path.c_str()))
         require(GetLastError() == ERROR_FILE_NOT_FOUND, "Forget device credentials failed");
-    auto legacy = protectedFile(L"paired-device.bin");
-    if (legacy.size() == 32 && CRYPTO_memcmp(legacy.data(), peer, 32) == 0)
-        require(DeleteFileW((applicationDirectory() / L"paired-device.bin").c_str()), "Forget legacy device credentials failed");
 }
