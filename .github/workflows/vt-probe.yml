@@ -41,6 +41,7 @@ jobs:
           cat > probe.m <<'EOF'
           #import <Foundation/Foundation.h>
           #import <VideoToolbox/VideoToolbox.h>
+          #import <IOSurface/IOSurface.h>
           #include <stdatomic.h>
           #include <stdbool.h>
           #include <dlfcn.h>
@@ -51,7 +52,7 @@ jobs:
           #include <stdlib.h>
           #include <string.h>
 
-          enum { Width = 1620, Height = 2160, Rate = 60, Frames = 120 };
+          enum { Width = 1620, Height = 2160, Rate = 60, Frames = 120, TextureWidth = Width + Frames * 8, TextureHeight = Height + Frames * 4 };
           typedef struct {
               uint64_t arrival, start, returned, end;
               size_t bytes;
@@ -91,9 +92,9 @@ jobs:
                   name, n, n % 2 ? samples[n/2] : (samples[n/2-1] + samples[n/2]) / 2,
                   samples[(n*95+99)/100-1], samples[(n*99+99)/100-1], samples[n-1]);
           }
-          static int probe(bool hevc, const char *trial) {
+          static int probe(bool hevc, const char *trial, bool motion) {
               NSMutableDictionary *spec = [@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
-              bool lowLatency = (!hevc && strcmp(trial, "standard")) || !strcmp(trial, "low-latency");
+              bool lowLatency = (!hevc && strcmp(trial, "standard")) || !strncmp(trial, "low-latency", 11);
               if (lowLatency) {
                   CFStringRef ll = symbol("kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
                   if (!ll) { puts("BLOCKED: low-latency key absent"); return 2; }
@@ -107,6 +108,8 @@ jobs:
               if (status || !session) { printf("BLOCKED: hardware-required session create status=%d\n", status); return 2; }
               int result = 1;
               Frame frames[Frames] = {0};
+              CVPixelBufferPoolRef independentPool = NULL;
+              uint8_t *texture = NULL;
               @try {
                   NSDictionary *properties = @{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
                       (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
@@ -138,7 +141,8 @@ jobs:
                   else if (!strcmp(trial, "power-off")) { index = 2; requested = @NO; }
                   else if (!strcmp(trial, "lookahead-0")) { index = 3; requested = @0; }
                   else if (strcmp(trial, "baseline") && strcmp(trial, "external") && strcmp(trial, "external-aligned") &&
-                      strcmp(trial, "standard") && strcmp(trial, "low-latency")) return 1;
+                      strcmp(trial, "standard") && strcmp(trial, "low-latency") && strcmp(trial, "independent-pool") &&
+                      strcmp(trial, "independent-pool-exact") && strcmp(trial, "low-latency-independent-pool")) return 1;
                   if (index >= 0) {
                       CFStringRef key = symbol(names[index]);
                       if (!key) { puts("UNSUPPORTED: property symbol absent"); return 3; }
@@ -162,14 +166,33 @@ jobs:
                   NSDictionary *poolAttrs = (__bridge NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(pool);
                   NSLog(@"POOL attributes=%@", poolAttrs);
                   bool external = !strcmp(trial, "external") || !strcmp(trial, "external-aligned");
+                  bool pooled = strstr(trial, "independent-pool") != NULL;
                   NSMutableDictionary *externalAttrs = [attrs mutableCopy];
-                  if (!strcmp(trial, "external-aligned")) {
+                  if (!strcmp(trial, "external-aligned") || pooled) {
                       for (NSString *key in @[( __bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey, (__bridge NSString *)kCVPixelBufferPlaneAlignmentKey]) {
                           if (!poolAttrs[key]) { puts("BLOCKED: preferred alignment absent"); return 2; }
                           externalAttrs[key] = poolAttrs[key];
                       }
                   }
-                  unsigned submitted = 0, skipped = 0;
+                  if (pooled) {
+                      externalAttrs[(__bridge NSString *)kCVPixelBufferWidthKey] = @(Width);
+                      externalAttrs[(__bridge NSString *)kCVPixelBufferHeightKey] = @(Height);
+                      NSDictionary *chosen = !strcmp(trial, "independent-pool-exact") ? poolAttrs : externalAttrs;
+                      CVReturn created = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)chosen, &independentPool);
+                      if (created || !independentPool) { printf("BLOCKED: independent pool creation status=%d\n", created); return 2; }
+                      pool = independentPool;
+                  }
+                  if (motion) {
+                      texture = malloc((size_t)TextureWidth * TextureHeight);
+                      if (!texture) return 1;
+                      uint32_t rng = 0x12345678;
+                      for (size_t j = 0; j < (size_t)TextureWidth * TextureHeight; ++j) {
+                          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                          texture[j] = 16 + (rng % 220);
+                      }
+                  }
+                  IOSurfaceID surfaces[Frames];
+                  unsigned unique = 0, submitted = 0, skipped = 0;
                   uint64_t begin = clockNS();
                   for (unsigned i = 0; i < Frames; ++i) {
                       uint64_t target = begin + (uint64_t)i * 1000000000 / Rate;
@@ -192,10 +215,23 @@ jobs:
                       if (CVPixelBufferLockBaseAddress(buffer, 0)) { CVPixelBufferRelease(buffer); return 1; }
                       size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
                       uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
-                      if (!submitted) printf("SOURCE stride_y=%zu stride_uv=%zu iosurface=%d\n", stride, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1), CVPixelBufferGetIOSurface(buffer) != NULL);
-                      for (unsigned row = 0; row < Height; ++row)
-                          for (unsigned x = 0; x < Width; x += 16)
-                              memset(y + row * stride + x, 16 + ((row / 16 * 17 + x / 16 * 29 + i * 7) % 220), Width - x < 16 ? Width - x : 16);
+                      IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+                      if (!surface) { CVPixelBufferUnlockBaseAddress(buffer, 0); CVPixelBufferRelease(buffer); return 1; }
+                      IOSurfaceID id = IOSurfaceGetID(surface);
+                      unsigned seen = 0;
+                      while (seen < unique && surfaces[seen] != id) ++seen;
+                      if (seen == unique) surfaces[unique++] = id;
+                      if (!submitted) printf("SOURCE stride_y=%zu stride_uv=%zu iosurface=1\n", stride, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1));
+                      if (motion) {
+                          for (unsigned row = 0; row < Height; ++row) {
+                              unsigned offset = row < Height/2 ? i*8 : (Frames-1-i)*8;
+                              memcpy(y + row*stride, texture + (size_t)(row+i*4)*TextureWidth + offset, Width);
+                          }
+                      } else {
+                          for (unsigned row = 0; row < Height; ++row)
+                              for (unsigned x = 0; x < Width; x += 16)
+                                  memset(y + row * stride + x, 16 + ((row / 16 * 17 + x / 16 * 29 + i * 7) % 220), Width - x < 16 ? Width - x : 16);
+                      }
                       memset(CVPixelBufferGetBaseAddressOfPlane(buffer, 1), 128,
                           CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * CVPixelBufferGetHeightOfPlane(buffer, 1));
                       CVPixelBufferUnlockBaseAddress(buffer, 0);
@@ -234,34 +270,41 @@ jobs:
                   }
                   printf("SYNTHETIC MAC ONLY source=%u submitted=%u skipped=%u delivered=%u dropped=%u synchronous=%u bytes=%llu wall_ms=%.3f\n",
                       Frames, submitted, skipped, delivered, dropped, synchronous, (unsigned long long)bytes, (clockNS()-begin)/1e6);
+                  printf("WORKLOAD %s unique_surfaces=%u\n", motion ? "moving-texture" : "blocks", unique);
                   stats("prepare_source", prep, n); stats("accepted_interval", interval, intervals);
                   stats("submit", call, n); stats("encode", full, n); stats("after_return", post, n);
                   result = delivered && delivered + dropped == submitted ? 0 : 1;
               } @finally {
                   VTCompressionSessionInvalidate(session); CFRelease(session);
+                  if (independentPool) CFRelease(independentPool);
+                  free(texture);
               }
               return result;
           }
           int main(int argc, char **argv) {
               @autoreleasepool {
-                  if (argc != 3) return 1;
-                  return probe(!strcmp(argv[1], "hevc"), argv[2]);
+                  if (argc != 4) return 1;
+                  return probe(!strcmp(argv[1], "hevc"), argv[2], !strcmp(argv[3], "motion"));
               }
           }
           EOF
-          xcrun --sdk macosx clang -O2 -fobjc-arc -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia probe.m -o probe
+          xcrun --sdk macosx clang -O2 -fobjc-arc -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface probe.m -o probe
       - name: Run independent hardware-required trials
         run: |
           cd "$HOME/Downloads/mios/vt-probe"
           python3 -u - <<'PY'
           import subprocess
-          orders = [('baseline', 'external', 'external-aligned'), ('external-aligned', 'external', 'baseline'), ('external', 'baseline', 'external-aligned')]
-          cases = [(codec, trial) for order in orders for codec in ('h264', 'hevc') for trial in order]
-          cases += [('h264', 'standard'), ('hevc', 'low-latency')]
-          for codec, trial in cases:
-              print(f'\nTRIAL {codec} {trial}', flush=True)
+          orders = [('baseline', 'independent-pool', 'independent-pool-exact'), ('independent-pool-exact', 'independent-pool', 'baseline'), ('independent-pool', 'baseline', 'independent-pool-exact')]
+          cases = [('h264', trial, 'blocks') for order in orders for trial in order]
+          cases += [('h264', 'external', 'blocks')]
+          for order in [('baseline', 'independent-pool', 'independent-pool-exact'), ('independent-pool-exact', 'independent-pool', 'baseline')]:
+              cases += [('h264', trial, 'motion') for trial in order]
+          for order in [('baseline', 'low-latency', 'low-latency-independent-pool'), ('low-latency-independent-pool', 'low-latency', 'baseline'), ('low-latency', 'baseline', 'low-latency-independent-pool')]:
+              cases += [('hevc', trial, 'motion') for trial in order]
+          for codec, trial, workload in cases:
+              print(f'\nTRIAL {codec} {trial} {workload}', flush=True)
               try:
-                  p = subprocess.run(['./probe', codec, trial], timeout=16)
+                  p = subprocess.run(['./probe', codec, trial, workload], timeout=16)
               except subprocess.TimeoutExpired:
                   print('TIMEOUT: no valid latency result', flush=True)
                   raise SystemExit(1)
