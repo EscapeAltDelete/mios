@@ -1,4 +1,5 @@
 #include "../windows/audio.h"
+#include "../windows/trace.h"
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -217,12 +218,14 @@ int wmain(int argc, wchar_t **argv) {
         bool resetProbe = argc == 2 && std::wstring_view(argv[1]) == L"--reset-probe";
         std::wstring mode = argc == 4 ? argv[3] : L"";
         bool gapLoopback = mode == L"--gap-loopback";
+        bool gapRender = mode == L"--gap-render";
+        bool gapProbe = gapLoopback || gapRender;
         unsigned startupBlocks = mode == L"--single-block-loopback" ? 1u :
-            mode == L"--paced-loopback" || mode == L"--late-loopback" || gapLoopback ? 3u : 0u;
+            mode == L"--paced-loopback" || mode == L"--late-loopback" || gapProbe ? 3u : 0u;
         bool paced = startupBlocks != 0;
-        bool loopback = mode == L"--loopback" || paced;
-        if (argc != 3 && !loopback && !resetProbe)
-            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback | --gap-loopback]");
+        bool loopback = mode == L"--loopback" || (paced && !gapRender);
+        if (argc != 3 && !loopback && !gapRender && !resetProbe)
+            throw std::runtime_error("Use --reset-probe or pass stream-file report-json [--loopback | --single-block-loopback | --paced-loopback | --late-loopback | --gap-loopback | --gap-render]");
         HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(initialized)) throw std::runtime_error("Initialize audio COM apartment failed");
         apartment = true;
@@ -236,9 +239,16 @@ int wmain(int argc, wchar_t **argv) {
             MIOSWireAudioFormat format{}; read(&format, sizeof format);
             GUID session{};
             check(CoCreateGuid(&session), "Create audio session");
-            AudioOutput output(format, L"", session); output.setVolume(1, false);
+            AudioOutput output(format, L"", session); output.setVolume(gapRender ? 0.f : 1.f, gapRender);
             ComPtr<IAudioClient> capture; ComPtr<IAudioCaptureClient> samples;
             ComPtr<IAudioClock> playbackClock;
+            uint64_t playbackFrequency = 0;
+            if (gapProbe) {
+                check(output.playbackClock(&playbackClock), "Open playback clock for gap measurement");
+                check(playbackClock->GetFrequency(&playbackFrequency), "Read playback clock frequency");
+            }
+            std::vector<std::array<uint64_t, 4>> captureTiming;
+            std::vector<std::array<uint64_t, 8>> renderTiming;
             Handle captured, delivery;
             unsigned captureDiscontinuities = 0;
             UINT32 sharedDefault = 0, sharedFundamental = 0, sharedMin = 0, sharedMax = 0;
@@ -251,7 +261,6 @@ int wmain(int argc, wchar_t **argv) {
                 auto device = testEndpoint();
                 verifyVolume(device.Get(), output, session, format);
                 output.setVolume(gain, false);
-                if (gapLoopback) check(output.playbackClock(&playbackClock), "Open playback clock for gap measurement");
                 ComPtr<IAudioClient3> engine;
                 sharedPeriodStatus = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(engine.GetAddressOf()));
                 if (SUCCEEDED(sharedPeriodStatus)) {
@@ -283,7 +292,9 @@ int wmain(int argc, wchar_t **argv) {
                 UINT32 count = 0; check(samples->GetNextPacketSize(&count), "Read loopback packet size");
                 while (count) {
                     BYTE *data = nullptr; DWORD flags = 0;
-                    check(samples->GetBuffer(&data, &count, &flags, nullptr, nullptr), "Acquire loopback samples");
+                    uint64_t position = 0, qpc = 0;
+                    check(samples->GetBuffer(&data, &count, &flags, &position, &qpc), "Acquire loopback samples");
+                    if (gapLoopback) captureTiming.push_back({position, qpc, count, flags});
                     bool tooLong = recording.size() + static_cast<size_t>(count) * 2 > static_cast<size_t>(captureRate) * 4;
                     if (!tooLong) {
                         size_t offset = recording.size(); recording.resize(offset + static_cast<size_t>(count) * 2);
@@ -298,12 +309,24 @@ int wmain(int argc, wchar_t **argv) {
                     check(samples->GetNextPacketSize(&count), "Read next loopback packet size");
                 }
             };
+            auto sampleRender = [&](uint64_t time, AudioQueueDepth depth, uint64_t sequence) {
+                if (!gapProbe) return;
+                uint64_t position = 0, qpc = 0;
+                auto result = playbackClock->GetPosition(&position, &qpc);
+                check(result, "Read diagnostic playback progress");
+                renderTiming.push_back({time, sequence, depth.endpoint, depth.pending,
+                    position, result == S_OK ? qpc : 0, output.submittedFrames, output.emptyBufferObservations});
+            };
             auto wait = [&](bool waitingForDelivery = false) {
-                HANDLE events[] = {output.event(), captured.get(), delivery.get()};
-                DWORD signaled = WaitForMultipleObjects(waitingForDelivery ? 3 : loopback ? 2 : 1, events, FALSE, 2000);
-                if (signaled == WAIT_OBJECT_0) output.pump(waitingForDelivery);
+                HANDLE events[] = {output.event(), loopback ? captured.get() : delivery.get(), delivery.get()};
+                DWORD deliveryIndex = loopback ? 2 : 1;
+                DWORD signaled = WaitForMultipleObjects(waitingForDelivery ? deliveryIndex + 1 : deliveryIndex, events, FALSE, 2000);
+                if (signaled == WAIT_OBJECT_0) {
+                    if (gapProbe) sampleRender(clockNS(), output.queueDepth(), UINT64_MAX);
+                    output.pump(waitingForDelivery);
+                }
                 else if (loopback && signaled == WAIT_OBJECT_0 + 1) record();
-                else if (waitingForDelivery && signaled == WAIT_OBJECT_0 + 2) return true;
+                else if (waitingForDelivery && signaled == WAIT_OBJECT_0 + deliveryIndex) return true;
                 else throw std::runtime_error("Audio endpoint stopped signaling");
                 return false;
             };
@@ -322,12 +345,12 @@ int wmain(int argc, wchar_t **argv) {
                 if (block.bytes > format.frames_per_block * 8 || !block.bytes || block.bytes % 8) throw std::runtime_error("Invalid audio payload length");
                 if (paced && block.bytes != format.frames_per_block * 8) throw std::runtime_error("Paced fixture requires full audio blocks");
                 if (paced && blocks >= startupBlocks) {
-                    uint64_t scheduledFrames = (gapLoopback ? block.sample_position : fixtureFrames) -
+                    uint64_t scheduledFrames = (gapProbe ? block.sample_position : fixtureFrames) -
                         (startupBlocks - 1) * format.frames_per_block;
                     auto jitter = std::chrono::milliseconds(blocks % 13 == 0 ? 6 : static_cast<int>(blocks % 3));
                     if (mode == L"--late-loopback" && blocks == 40) jitter += std::chrono::milliseconds(65);
                     auto due = start + std::chrono::nanoseconds(static_cast<int64_t>(scheduledFrames * 1000000000 / format.sample_rate +
-                        (gapLoopback ? block.host_time_ns : 0))) + jitter;
+                        (gapProbe ? block.host_time_ns : 0))) + jitter;
                     auto until = std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
                     if (until > 0) {
                         LARGE_INTEGER delay; delay.QuadPart = -((until + 99) / 100);
@@ -342,7 +365,8 @@ int wmain(int argc, wchar_t **argv) {
                 read(output.buffer(), block.bytes);
                 uint64_t before = 0, after = 0;
                 if (playbackClock) check(playbackClock->GetPosition(&before, nullptr), "Read playback position before submit");
-                auto gap = output.submit(block, gapLoopback);
+                if (gapProbe) sampleRender(clockNS(), output.queueDepth(), block.sequence);
+                auto gap = output.submit(block, gapProbe);
                 if (playbackClock) {
                     check(playbackClock->GetPosition(&after, nullptr), "Read playback position after submit");
                     if (gap.blocks || gap.samples)
@@ -416,7 +440,7 @@ int wmain(int argc, wchar_t **argv) {
                 << ",\"shared_fundamental_frames\":" << sharedFundamental << ",\"shared_min_frames\":" << sharedMin
                 << ",\"shared_max_frames\":" << sharedMax
                 << ",\"loopback_tone_amplitudes_left440_left660_right440_right660\":[" << tones[0] << ',' << tones[1] << ',' << tones[2] << ',' << tones[3] << ']';
-            if (gapLoopback) {
+            if (gapProbe) {
                 report << ",\"fixture_frames\":" << fixtureFrames << ",\"gap_events\":[";
                 for (size_t i = 0; i < gapEvents.size(); ++i) {
                     const auto &event = gapEvents[i];
@@ -430,6 +454,19 @@ int wmain(int argc, wchar_t **argv) {
                 for (size_t i = 0; i < failedWindows.size(); ++i) report << (i ? "," : "") << failedWindows[i];
                 report << "],\"final_tone_fidelity\":" << (gapFidelity ? "true" : "false")
                     << ",\"final_loopback_tones\":[" << gapTones[0] << ',' << gapTones[1] << ',' << gapTones[2] << ',' << gapTones[3] << ']';
+                report << ",\"playback_frequency\":" << playbackFrequency;
+                auto writeTiming = [&](const char *name, const auto &events) {
+                    report << ",\"" << name << "\":[";
+                    for (size_t i = 0; i < events.size(); ++i) {
+                        report << (i ? "," : "") << '[';
+                        for (size_t field = 0; field < events[i].size(); ++field)
+                            report << (field ? "," : "") << events[i][field];
+                        report << ']';
+                    }
+                    report << ']';
+                };
+                writeTiming("render_ns_sequence_padding_pending_position_qpc_submitted_empty", renderTiming);
+                writeTiming("capture_position_qpc_frames_flags", captureTiming);
             }
             report << "}";
             if (!report) throw std::runtime_error("Write audio report failed");
