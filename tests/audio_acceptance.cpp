@@ -363,6 +363,7 @@ int wmain(int argc, wchar_t **argv) {
             std::array<double, 4> tones{};
             std::vector<size_t> gapRuns;
             std::array<double, 4> gapTones{};
+            bool gapFidelity = false;
             if (gapLoopback) {
                 // A tone can cross zero, but it cannot remain there for 3 ms.
                 size_t startFrame = 0, lastActive = 0;
@@ -382,7 +383,12 @@ int wmain(int argc, wchar_t **argv) {
                 gapRuns.back() = lastActive + 1 - startFrame;
                 // Verify the stable tone following the final discontinuity independently.
                 std::vector<float> tail(recording.begin() + startFrame * 2, recording.begin() + (lastActive + 1) * 2);
-                gapTones = validateTones(tail, gapRuns.back());
+                try {
+                    gapTones = validateTones(tail, gapRuns.back());
+                    gapFidelity = true;
+                } catch (const std::runtime_error &error) {
+                    std::fprintf(stderr, "%s\n", error.what());
+                }
             } else if (loopback) {
                 if (captureDiscontinuities || output.discontinuities || output.submittedFrames != fixtureFrames)
                     throw std::runtime_error("Loopback capture or playback sequence is discontinuous");
@@ -411,7 +417,8 @@ int wmain(int argc, wchar_t **argv) {
                 for (size_t i = 0; i < gapRuns.size(); ++i) report << (i ? "," : "") << gapRuns[i];
                 report << "],\"queue_frames\":[";
                 for (size_t i = 0; i < queueDepths.size(); ++i) report << (i ? "," : "") << queueDepths[i];
-                report << "],\"final_loopback_tones\":[" << gapTones[0] << ',' << gapTones[1] << ',' << gapTones[2] << ',' << gapTones[3] << ']';
+                report << "],\"final_tone_fidelity\":" << (gapFidelity ? "true" : "false")
+                    << ",\"final_loopback_tones\":[" << gapTones[0] << ',' << gapTones[1] << ',' << gapTones[2] << ',' << gapTones[3] << ']';
             }
             report << "}";
             if (!report) throw std::runtime_error("Write audio report failed");

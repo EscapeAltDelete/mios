@@ -82,20 +82,11 @@ AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard
         gap.blocks = wire.sequence - lastSequence - 1;
         gap.samples = wire.sample_position - nextSample;
     }
-    unsigned silence = 0;
     if (gap.blocks || gap.samples) {
         ++discontinuities;
-        const unsigned blockFrames = static_cast<unsigned>(blocks[0].samples.size() / 2);
-        const bool singleBlockGap = gap.blocks == 1 && gap.samples == blockFrames;
-        const auto depth = singleBlockGap ? queueDepth() : AudioQueueDepth{};
-        if (singleBlockGap && depth.total() <= bufferFrames + blockFrames) {
-            // With no earlier PCM queued, the endpoint can already be playing the gap as underrun silence.
-            if (depth.total()) silence = blockFrames;
-        } else {
-            stop(measureDiscard ? &gap.discarded : nullptr); tail = head;
-        }
+        stop(measureDiscard ? &gap.discarded : nullptr); tail = head;
     }
-    Block &block = blocks[head % blocks.size()]; block.frames = wire.bytes / 8; block.offset = 0; block.silence = silence;
+    Block &block = blocks[head % blocks.size()]; block.frames = wire.bytes / 8; block.offset = 0;
     lastSequence = wire.sequence; nextSample = wire.sample_position + block.frames; haveSequence = true;
     ++head; pump();
     return gap;
@@ -108,26 +99,15 @@ void AudioOutput::pump(bool expectMore) {
     unsigned frames = (std::min)(bufferFrames - padding, pendingFrames());
     BYTE *destination = nullptr;
     audioCheck(render->GetBuffer(frames, &destination), "Acquire audio playback buffer");
-    BYTE *cursor = destination;
-    DWORD flags = AUDCLNT_BUFFERFLAGS_SILENT;
     for (unsigned remaining = frames; remaining;) {
         Block &block = blocks[tail % blocks.size()];
-        if (block.silence) {
-            unsigned count = (std::min)(remaining, block.silence);
-            if (!flags) std::memset(cursor, 0, count * 8);
-            cursor += count * 8;
-            block.silence -= count; remaining -= count;
-            continue;
-        }
-        if (flags && cursor != destination) std::memset(destination, 0, static_cast<size_t>(cursor - destination));
-        flags = 0;
         unsigned count = (std::min)(remaining, block.frames - block.offset);
-        std::memcpy(cursor, block.samples.data() + block.offset * 2, count * 8);
-        cursor += count * 8;
+        std::memcpy(destination, block.samples.data() + block.offset * 2, count * 8);
+        destination += count * 8;
         block.offset += count; remaining -= count;
         if (block.offset == block.frames) ++tail;
     }
-    audioCheck(render->ReleaseBuffer(frames, flags), "Submit audio playback samples");
+    audioCheck(render->ReleaseBuffer(frames, 0), "Submit audio playback samples");
     submittedFrames += frames; starved = false;
     if (!started) { audioCheck(client->Start(), "Start audio playback"); started = true; }
 }
@@ -136,7 +116,7 @@ unsigned AudioOutput::pendingFrames() const {
     unsigned frames = 0;
     for (unsigned i = tail; i != head; ++i) {
         const auto &block = blocks[i % blocks.size()];
-        frames += block.silence + block.frames - block.offset;
+        frames += block.frames - block.offset;
     }
     return frames;
 }
