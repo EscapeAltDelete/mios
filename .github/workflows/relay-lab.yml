@@ -1,0 +1,62 @@
+name: Hosted Darwin native relay credit investigation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/relay-lab.yml']
+permissions:
+  contents: read
+jobs:
+  native-relay:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated actual-source variants
+        run: |
+          root="$HOME/Downloads/mios/relay-lab"
+          mkdir -p "$root"
+          python3 tests/relay_lab.py "$root"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: host-security
+        with:
+          path: ~/Downloads/mios/security/install
+          key: macos15-arm64-security-relay-openssl3.5.9-libsrtp2.8.1-v1
+      - name: Build pinned macOS OpenSSL and SRTP dependencies
+        run: python3 "$HOME/Downloads/mios/relay-lab/dependencies.py" macos
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.host-security.outputs.cache-hit != 'true'
+        with:
+          path: ~/Downloads/mios/security/install
+          key: macos15-arm64-security-relay-openssl3.5.9-libsrtp2.8.1-v1
+      - name: Compile real native relay and immediate-credit variant
+        run: |
+          root="$HOME/Downloads/mios/relay-lab"
+          security="$HOME/Downloads/mios/security/install"
+          for variant in baseline immediate; do
+            if [ "$variant" = immediate ]; then cp "$root/immediate.inc" "$root/bridge.inc"; fi
+            xcrun --sdk macosx clang++ -arch arm64 -std=c++17 -O2 -Wno-deprecated-declarations -I"$root" -I"$security/include" tests/relay_lab.cpp -L"$security/lib" -lsrtp2 -lssl -lcrypto -o "$root/$variant"
+          done
+      - name: Test actual Darwin worker pipes and UDP with normal and delayed status consumption
+        run: |
+          cd "$HOME/Downloads/mios/relay-lab"
+          python3 -u - <<'PY'
+          import math, re, statistics, subprocess
+          from pathlib import Path
+          for case in ('normal','pressure'):
+              for variant in ('baseline','immediate','immediate','baseline'):
+                  print('TRIAL',variant,case,flush=True)
+                  p=subprocess.run([str(Path(variant).resolve()),case],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=16)
+                  print(p.stdout,flush=True)
+                  if p.returncode:raise SystemExit(p.returncode)
+                  records={}
+                  for kind,seq,ns in re.findall(r'LAB_(EXPORT|ACK|SEND) (\d+) (\d+)',p.stdout):
+                      records.setdefault(kind,{})[int(seq)]=int(ns)
+                  assert all(len(records[k])==16 for k in ('EXPORT','ACK','SEND'))
+                  for name,a,b in [('export_to_send','EXPORT','SEND'),('send_to_ack','SEND','ACK'),('export_to_ack','EXPORT','ACK')]:
+                      v=sorted((records[b][i]-records[a][i])/1e6 for i in range(16))
+                      print(f'{name} n=16 median_ms={statistics.median(v):.3f} p95_ms={v[math.ceil(.95*len(v))-1]:.3f} max_ms={max(v):.3f}',flush=True)
+          PY
