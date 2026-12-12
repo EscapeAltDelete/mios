@@ -425,6 +425,7 @@ void App::stream(Preferences prefs) {
         try {
             if (line(stream, 64) != "READY") throw std::runtime_error("Unexpected native service startup response");
             { std::lock_guard lock(errorMutex); lastError.clear(); }
+            Video video(videoWindow, cancel.get(), &display);
             auto capabilities = JsonObject::Parse(widen(line(stream)));
             stream.setTimeout(0);
             if (capabilities.GetNamedNumber(L"protocol_version", 0) != MIOS_CAPTURE_PROTOCOL)
@@ -451,26 +452,32 @@ void App::stream(Preferences prefs) {
                 available.push_back(mode);
             }
             MIOSWireFrame initial{};
-            Video video(videoWindow, cancel.get(), &display);
             try {
-                std::set<std::tuple<uint32_t, unsigned, unsigned>> supported, rejected;
-                for (const auto &mode : available) {
-                    auto pair = std::make_tuple(mode.codec, mode.width, mode.height);
-                    if (supported.contains(pair) || rejected.contains(pair)) continue;
-                    initial.codec = mode.codec; initial.height = static_cast<uint16_t>(MIOSCodedDimension(mode.height)); initial.width = static_cast<uint16_t>(MIOSCodedDimension(mode.width));
-                    initial.visible_width = static_cast<uint16_t>(mode.width); initial.visible_height = static_cast<uint16_t>(mode.height); initial.nominal_fps = mode.fps;
-                    video.drain();
-                    try { video.configure(initial); supported.insert(pair); }
-                    catch (const std::exception &) { rejected.insert(pair); }
-                }
-                std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.width, mode.height}); });
-                if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
-                video.drain();
                 auto preference = [&](const Mode &mode) {
                     bool saved = mode.codec == prefs.mode.codec && mode.height == prefs.mode.height && mode.fps == prefs.mode.fps &&
                         mode.bitrate == prefs.mode.bitrate && (!prefs.mode.width || mode.width == prefs.mode.width);
                     return std::tuple{saved, mode.codec == prefs.mode.codec, static_cast<uint64_t>(mode.width) * mode.height, mode.fps, mode.bitrate};
                 };
+                std::set<std::tuple<uint32_t, unsigned, unsigned>> supported, rejected;
+                auto probeDecoder = [&](const Mode &mode) {
+                    auto pair = std::make_tuple(mode.codec, mode.width, mode.height);
+                    if (supported.contains(pair) || rejected.contains(pair)) return;
+                    initial.codec = mode.codec; initial.height = static_cast<uint16_t>(MIOSCodedDimension(mode.height)); initial.width = static_cast<uint16_t>(MIOSCodedDimension(mode.width));
+                    initial.visible_width = static_cast<uint16_t>(mode.width); initial.visible_height = static_cast<uint16_t>(mode.height); initial.nominal_fps = mode.fps;
+                    video.drain();
+                    try { video.configure(initial); supported.insert(pair); }
+                    catch (const std::exception &) { rejected.insert(pair); }
+                };
+                if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
+                auto preferred = std::max_element(available.begin(), available.end(), [&](const Mode &a, const Mode &b) { return preference(a) < preference(b); });
+                for (const auto &mode : available) {
+                    if (mode.codec != preferred->codec || mode.width != preferred->width || mode.height != preferred->height)
+                        probeDecoder(mode);
+                }
+                probeDecoder(*preferred);
+                std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.width, mode.height}); });
+                if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
+                video.drain();
                 auto best = std::max_element(available.begin(), available.end(), [&](const Mode &a, const Mode &b) { return preference(a) < preference(b); });
                 std::iter_swap(available.begin(), best); prefs.mode = available.front();
                 auto offered = std::make_unique<std::vector<Mode>>(available);

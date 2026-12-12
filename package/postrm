@@ -5,7 +5,7 @@ if [ "$1" = purge ]; then
     # Never touch the host iOS /var/lib path during package removal.
     state=$(jbroot /var/lib/mios)
     if [ -d "$state" ]; then
-        rm -f "$state/identity.pem" "$state/peer" "$state/pair.lock" "$state/service.lock"
+        rm -f "$state/identity.pem" "$state/peer" "$state/pair.lock" "$state/service.lock" "$state/encoder-capabilities.plist"
         if [ -d "$state/peers" ]; then
             rm -f "$state/peers/"*
             rmdir "$state/peers"

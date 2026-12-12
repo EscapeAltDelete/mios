@@ -320,7 +320,7 @@ struct VideoDatagrams {
     }
 };
 
-static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls) {
+static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls, NSString *state) {
     int pipes[3][2];
     for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
     posix_spawn_file_actions_t actions;
@@ -330,7 +330,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     for (int index = 0; index < 3 && !error; ++index)
         error = posix_spawn_file_actions_adddup2(&actions, pipes[index][index ? 1 : 0], index);
     const char *mode = channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input";
-    char *arguments[] = {const_cast<char *>(executable), const_cast<char *>(mode), NULL};
+    __attribute__((objc_precise_lifetime)) NSString *cache = channel == MIOS_VIDEO ? [state stringByAppendingPathComponent:@"encoder-capabilities.plist"] : nil;
+    char *arguments[] = {const_cast<char *>(executable), const_cast<char *>(mode),
+        const_cast<char *>(cache.fileSystemRepresentation), NULL};
     pid_t child = 0;
     if (!error) error = posix_spawn(&child, executable, &actions, &attributes, arguments, environ);
     posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
@@ -546,7 +548,7 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
                 unsigned char result = 1; tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);
             } else {
                 if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }
-                bridge(tls, socket, executable, request[1], udp, dtls);
+                bridge(tls, socket, executable, request[1], udp, dtls, state);
             }
         }
     } catch (const std::exception &) { /* No private peer data or credentials enter persistent logs. */ }

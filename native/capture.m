@@ -364,6 +364,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     }
     NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(sourceFormat),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
+    const uint64_t prepareBegin = nowNS();
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)receiver->outputHeight,
         receiver->codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, encoded, (__bridge void *)receiver, &receiver->session);
     if (status) { fprintf(stderr, "Native hardware encoder creation: %d\n", status); return 1; }
@@ -383,6 +384,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
     if (hardware) CFRelease(hardware);
     if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
+    const uint64_t prepared = nowNS();
     if (status) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = receiver->visibleWidth == receiver->outputWidth && height == receiver->outputHeight ?
@@ -489,6 +491,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         dispatch_resume(inactivity);
         dispatch_resume(input);
     }
+    fprintf(stderr,"MIOS_STARTUP_ENCODER {\"prepare_ns\":%llu}\n",(unsigned long long)(prepared - prepareBegin));
     fprintf(stderr, "MIOS_MODE {\"sequence\":%llu,\"codec\":%u,\"width\":%u,\"height\":%u,\"fps\":%u,\"bitrate\":%u}\n",
         (unsigned long long)receiver->sequenceBase, receiver->codec, receiver->outputWidth, receiver->outputHeight, fps, bitrate);
     [controller startCapture];

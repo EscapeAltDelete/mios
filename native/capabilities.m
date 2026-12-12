@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dlfcn.h>
+#import <sys/sysctl.h>
 #import <UIKit/UIScreen.h>
 #import "capture.h"
 #import "display.h"
@@ -39,7 +40,7 @@ NSDictionary *encoderTransferProperties(unsigned width, unsigned height) {
             (__bridge NSString *)kCVImageBufferCleanApertureVerticalOffsetKey:@(-((double)codedHeight - height) / 2)}};
 }
 
-int exportCapabilities(void) {
+int exportCapabilities(NSString *cachePath) {
     const MIOSNativeDisplay *display = nativeDisplay();
     if (!display) return 1;
     Class configuration = NSClassFromString(@"FigScreenCaptureConfiguration");
@@ -53,7 +54,22 @@ int exportCapabilities(void) {
         ![controller respondsToSelector:@selector(screenCaptureControllerWithCaptureConfiguration:)]) {
         fprintf(stderr, "Native display writeback interfaces are unavailable on this OS\n"); return 1;
     }
+    extern int writeAll(const void *, size_t);
+    NSArray *cacheKey = nil;
+    if (cachePath) {
+        char model[128], build[128];
+        size_t modelSize = sizeof model, buildSize = sizeof build;
+        if (!sysctlbyname("hw.machine", model, &modelSize, NULL, 0) &&
+            !sysctlbyname("kern.osversion", build, &buildSize, NULL, 0)) {
+            cacheKey = @[@MIOS_COMMIT, @(model), @(build), @(display->width), @(display->height), @(display->maximumFPS)];
+            NSDictionary *cached = [NSDictionary dictionaryWithContentsOfFile:cachePath];
+            NSData *response = cached[@"response"];
+            if ([cacheKey isEqual:cached[@"key"]] && [response isKindOfClass:NSData.class] && response.length)
+                return writeAll(response.bytes, response.length);
+        }
+    }
     NSMutableArray *encoders = [NSMutableArray array];
+    bool complete = true;
     OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSArray *heights = [[NSOrderedSet orderedSetWithArray:@[@(display->height), @(MAX(2u, display->height * 2 / 3) & ~1u), @(MAX(2u, display->height * 4 / 9) & ~1u)]] array];
     NSMutableOrderedSet *rates = [NSMutableOrderedSet orderedSetWithArray:@[@(display->maximumFPS), @(MAX(1u, display->maximumFPS / 2))]];
@@ -106,6 +122,7 @@ int exportCapabilities(void) {
             entry[@"source_pool_present"] = @(pool != NULL);
         }
         if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
+        complete &= [entry[@"available"] boolValue];
         [encoders addObject:entry];
     } }
     NSError *error = nil;
@@ -113,7 +130,10 @@ int exportCapabilities(void) {
         @"hardware_requirement_exported":@(requireHardware != NULL),
         @"hardware_status_exported":@(usingHardware != NULL), @"encoders":encoders} options:0 error:&error];
     if (!data) { fprintf(stderr, "Encoder capability serialization failed: %s\n", error.description.UTF8String); return 1; }
-    extern int writeAll(const void *, size_t);
+    // A failed probe can reflect temporary hardware contention rather than a missing mode.
+    if (cacheKey && complete && encoders.count &&
+        ![@{@"key":cacheKey, @"response":data} writeToURL:[NSURL fileURLWithPath:cachePath] error:NULL])
+        fprintf(stderr, "MIOS_INFO Could not save encoder capability cache\n");
     int status = writeAll(data.bytes, data.length);
     if (status) { fprintf(stderr, "Encoder capability export: %s\n", strerror(status)); return 1; }
     return 0;
