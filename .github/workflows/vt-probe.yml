@@ -54,7 +54,7 @@ jobs:
 
           enum { Width = 1620, Height = 2160, Rate = 60, Frames = 120, TextureWidth = Width + Frames * 8, TextureHeight = Height + Frames * 4 };
           typedef struct {
-              uint64_t arrival, start, returned, end;
+              uint64_t arrival, sourceReady, start, returned, end;
               size_t bytes;
               OSStatus status;
               VTEncodeInfoFlags flags;
@@ -109,6 +109,7 @@ jobs:
               int result = 1;
               Frame frames[Frames] = {0};
               CVPixelBufferPoolRef independentPool = NULL;
+              VTPixelTransferSessionRef transfer = NULL;
               uint8_t *texture = NULL;
               @try {
                   NSDictionary *properties = @{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
@@ -141,8 +142,7 @@ jobs:
                   else if (!strcmp(trial, "power-off")) { index = 2; requested = @NO; }
                   else if (!strcmp(trial, "lookahead-0")) { index = 3; requested = @0; }
                   else if (strcmp(trial, "baseline") && strcmp(trial, "external") && strcmp(trial, "external-aligned") &&
-                      strcmp(trial, "standard") && strcmp(trial, "low-latency") && strcmp(trial, "independent-pool") &&
-                      strcmp(trial, "independent-pool-exact") && strcmp(trial, "low-latency-independent-pool")) return 1;
+                      strcmp(trial, "standard") && strcmp(trial, "low-latency") && !strstr(trial, "independent-pool")) return 1;
                   if (index >= 0) {
                       CFStringRef key = symbol(names[index]);
                       if (!key) { puts("UNSUPPORTED: property symbol absent"); return 3; }
@@ -163,6 +163,7 @@ jobs:
                   }
                   CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
                   if (!pool) { puts("BLOCKED: no encoder source pool"); return 2; }
+                  CVPixelBufferPoolRef encoderPool = pool;
                   NSDictionary *poolAttrs = (__bridge NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(pool);
                   NSLog(@"POOL attributes=%@", poolAttrs);
                   bool external = !strcmp(trial, "external") || !strcmp(trial, "external-aligned");
@@ -177,10 +178,24 @@ jobs:
                   if (pooled) {
                       externalAttrs[(__bridge NSString *)kCVPixelBufferWidthKey] = @(Width);
                       externalAttrs[(__bridge NSString *)kCVPixelBufferHeightKey] = @(Height);
-                      NSDictionary *chosen = !strcmp(trial, "independent-pool-exact") ? poolAttrs : externalAttrs;
+                      NSMutableDictionary *chosen = [(!strncmp(trial, "independent-pool-exact", 22) ? poolAttrs : externalAttrs) mutableCopy];
+                      NSArray *paddingKeys = @[(__bridge NSString *)kCVPixelBufferExtendedPixelsLeftKey, (__bridge NSString *)kCVPixelBufferExtendedPixelsRightKey,
+                          (__bridge NSString *)kCVPixelBufferExtendedPixelsTopKey, (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey];
+                      if (!strcmp(trial, "independent-pool-padding")) {
+                          for (NSString *key in paddingKeys) { if (!poolAttrs[key]) return 2; chosen[key] = poolAttrs[key]; }
+                      } else if (!strcmp(trial, "independent-pool-exact-no-padding")) {
+                          for (NSString *key in paddingKeys) [chosen removeObjectForKey:key];
+                      } else if (!strcmp(trial, "independent-pool-exact-no-cache")) [chosen removeObjectForKey:@"CacheMode"];
+                      else if (!strcmp(trial, "independent-pool-exact-no-surface")) chosen[(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey] = @{};
+                      else if (strcmp(trial, "independent-pool") && strcmp(trial, "independent-pool-exact") &&
+                          strcmp(trial, "independent-pool-transfer") && strcmp(trial, "low-latency-independent-pool")) return 1;
                       CVReturn created = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)chosen, &independentPool);
                       if (created || !independentPool) { printf("BLOCKED: independent pool creation status=%d\n", created); return 2; }
                       pool = independentPool;
+                  }
+                  if (!strcmp(trial, "independent-pool-transfer")) {
+                      status = VTPixelTransferSessionCreate(NULL, &transfer);
+                      if (status || !transfer) { printf("BLOCKED: pixel transfer create status=%d\n", status); return 2; }
                   }
                   if (motion) {
                       texture = malloc((size_t)TextureWidth * TextureHeight);
@@ -221,7 +236,9 @@ jobs:
                       unsigned seen = 0;
                       while (seen < unique && surfaces[seen] != id) ++seen;
                       if (seen == unique) surfaces[unique++] = id;
-                      if (!submitted) printf("SOURCE stride_y=%zu stride_uv=%zu iosurface=1\n", stride, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1));
+                      size_t left, right, top, bottom;
+                      CVPixelBufferGetExtendedPixels(buffer, &left, &right, &top, &bottom);
+                      if (!submitted) printf("SOURCE stride_y=%zu stride_uv=%zu iosurface=1 padding=%zu,%zu,%zu,%zu\n", stride, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1), left, right, top, bottom);
                       if (motion) {
                           for (unsigned row = 0; row < Height; ++row) {
                               unsigned offset = row < Height/2 ? i*8 : (Frames-1-i)*8;
@@ -235,10 +252,35 @@ jobs:
                       memset(CVPixelBufferGetBaseAddressOfPlane(buffer, 1), 128,
                           CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * CVPixelBufferGetHeightOfPlane(buffer, 1));
                       CVPixelBufferUnlockBaseAddress(buffer, 0);
+                      if ((left || right || top || bottom) && CVPixelBufferFillExtendedPixels(buffer)) { CVPixelBufferRelease(buffer); return 1; }
+                      uint64_t sourceReady = clockNS();
+                      if (transfer) {
+                          CVPixelBufferRef destination = NULL;
+                          CVReturn allocated = CVPixelBufferPoolCreatePixelBuffer(NULL, encoderPool, &destination);
+                          if (allocated || !destination) { CVPixelBufferRelease(buffer); return 1; }
+                          status = VTPixelTransferSessionTransferImage(transfer, buffer, destination);
+                          if (status) { printf("TRANSFER status=%d\n", status); CVPixelBufferRelease(buffer); CVPixelBufferRelease(destination); return 1; }
+                          if (!submitted) {
+                              CVReturn a = CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+                              CVReturn b = CVPixelBufferLockBaseAddress(destination, kCVPixelBufferLock_ReadOnly);
+                              bool identical = !a && !b;
+                              if (identical) for (unsigned plane = 0; plane < 2; ++plane) {
+                                  const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(buffer, plane), *dst = CVPixelBufferGetBaseAddressOfPlane(destination, plane);
+                                  size_t srcStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane), dstStride = CVPixelBufferGetBytesPerRowOfPlane(destination, plane);
+                                  for (unsigned row = 0; row < (plane ? Height/2 : Height); ++row)
+                                      if (memcmp(src + row*srcStride, dst + row*dstStride, Width)) { identical = false; break; }
+                              }
+                              if (!a) CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+                              if (!b) CVPixelBufferUnlockBaseAddress(destination, kCVPixelBufferLock_ReadOnly);
+                              printf("TRANSFER first_frame_visible_bytes_identical=%d\n", identical);
+                              if (!identical) { CVPixelBufferRelease(buffer); CVPixelBufferRelease(destination); return 1; }
+                          }
+                          CVPixelBufferRelease(buffer); buffer = destination;
+                      }
                       Frame *frame = &frames[i];
                       atomic_init(&frame->done, false);
                       atomic_fetch_add_explicit(&pending, 1, memory_order_acq_rel);
-                      frame->arrival = arrival; frame->start = clockNS();
+                      frame->arrival = arrival; frame->sourceReady = sourceReady; frame->start = clockNS();
                       VTEncodeInfoFlags flags = 0;
                       status = VTCompressionSessionEncodeFrame(session, buffer, CMTimeMake(i, Rate), kCMTimeInvalid, NULL, frame, &flags);
                       frame->returned = clockNS();
@@ -248,7 +290,7 @@ jobs:
                   }
                   status = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
                   if (status) { printf("COMPLETE status=%d\n", status); return 1; }
-                  double call[Frames], full[Frames], post[Frames], prep[Frames], interval[Frames];
+                  double call[Frames], full[Frames], post[Frames], prep[Frames], interval[Frames], transferTimes[Frames], sourceToOutput[Frames];
                   uint64_t previous = 0;
                   unsigned intervals = 0;
                   unsigned n = 0, delivered = 0, dropped = 0, synchronous = 0;
@@ -262,7 +304,9 @@ jobs:
                       if (previous && i >= 10) interval[intervals++] = (f->start - previous) / 1e6;
                       previous = f->start;
                       if (i < 10 || i >= Frames - 2) continue;
-                      prep[n] = (f->start - f->arrival) / 1e6;
+                      prep[n] = (f->sourceReady - f->arrival) / 1e6;
+                      transferTimes[n] = (f->start - f->sourceReady) / 1e6;
+                      sourceToOutput[n] = (f->end - f->sourceReady) / 1e6;
                       call[n] = (f->returned - f->start) / 1e6;
                       full[n] = (f->end - f->start) / 1e6;
                       post[n] = ((double)f->end - f->returned) / 1e6;
@@ -273,9 +317,11 @@ jobs:
                   printf("WORKLOAD %s unique_surfaces=%u\n", motion ? "moving-texture" : "blocks", unique);
                   stats("prepare_source", prep, n); stats("accepted_interval", interval, intervals);
                   stats("submit", call, n); stats("encode", full, n); stats("after_return", post, n);
+                  stats("transfer_to_submit", transferTimes, n); stats("source_to_output", sourceToOutput, n);
                   result = delivered && delivered + dropped == submitted ? 0 : 1;
               } @finally {
                   VTCompressionSessionInvalidate(session); CFRelease(session);
+                  if (transfer) { VTPixelTransferSessionInvalidate(transfer); CFRelease(transfer); }
                   if (independentPool) CFRelease(independentPool);
                   free(texture);
               }
@@ -294,13 +340,8 @@ jobs:
           cd "$HOME/Downloads/mios/vt-probe"
           python3 -u - <<'PY'
           import subprocess
-          orders = [('baseline', 'independent-pool', 'independent-pool-exact'), ('independent-pool-exact', 'independent-pool', 'baseline'), ('independent-pool', 'baseline', 'independent-pool-exact')]
-          cases = [('h264', trial, 'blocks') for order in orders for trial in order]
-          cases += [('h264', 'external', 'blocks')]
-          for order in [('baseline', 'independent-pool', 'independent-pool-exact'), ('independent-pool-exact', 'independent-pool', 'baseline')]:
-              cases += [('h264', trial, 'motion') for trial in order]
-          for order in [('baseline', 'low-latency', 'low-latency-independent-pool'), ('low-latency-independent-pool', 'low-latency', 'baseline'), ('low-latency', 'baseline', 'low-latency-independent-pool')]:
-              cases += [('hevc', trial, 'motion') for trial in order]
+          trials = ['baseline', 'independent-pool', 'independent-pool-padding', 'independent-pool-exact-no-padding', 'independent-pool-exact-no-cache', 'independent-pool-exact-no-surface', 'independent-pool-exact', 'independent-pool-transfer']
+          cases = [('h264', trial, 'motion') for order in (trials, list(reversed(trials))) for trial in order]
           for codec, trial, workload in cases:
               print(f'\nTRIAL {codec} {trial} {workload}', flush=True)
               try:
