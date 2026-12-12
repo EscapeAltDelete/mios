@@ -93,7 +93,6 @@ AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard
             if (depth.total()) silence = blockFrames;
         } else {
             stop(measureDiscard ? &gap.discarded : nullptr); tail = head;
-            primingAfterReset = gap.samples > blockFrames;
         }
     }
     Block &block = blocks[head % blocks.size()]; block.frames = wire.bytes / 8; block.offset = 0; block.silence = silence;
@@ -103,8 +102,6 @@ AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard
 }
 
 void AudioOutput::pump(bool expectMore) {
-    if (primingAfterReset && expectMore && pendingFrames() < (std::min)(bufferFrames, 2 * defaultPeriodFrames)) return;
-    primingAfterReset = false;
     UINT32 padding = 0; audioCheck(client->GetCurrentPadding(&padding), "Read audio playback padding");
     if (!padding && started && expectMore) { if (!starved) ++emptyBufferObservations; starved = true; }
     if (padding == bufferFrames || tail == head) return;
@@ -166,5 +163,4 @@ void AudioOutput::stop(AudioQueueDepth *discarded) {
     if (discarded) *discarded = queueDepth();
     audioCheck(client->Reset(), "Release queued playback samples");
     starved = false;
-    primingAfterReset = false;
 }

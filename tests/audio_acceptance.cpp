@@ -390,6 +390,7 @@ int wmain(int argc, wchar_t **argv) {
             std::vector<size_t> failedWindows;
             std::array<double, 4> gapTones{};
             bool gapFidelity = false;
+            size_t finalRunStart = 0;
             if (gapLoopback) {
                 // A tone can cross zero, but it cannot remain there for 3 ms.
                 size_t startFrame = 0, lastActive = 0;
@@ -407,6 +408,7 @@ int wmain(int argc, wchar_t **argv) {
                 }
                 if (gapRuns.empty()) throw std::runtime_error("No synthetic tone reached the loopback");
                 gapRuns.back() = lastActive + 1 - startFrame;
+                finalRunStart = startFrame;
                 auto tail = std::span<const float>(recording).subspan(startFrame * 2, gapRuns.back() * 2);
                 try {
                     gapTones = validateTones(tail, gapRuns.back());
@@ -454,7 +456,7 @@ int wmain(int argc, wchar_t **argv) {
                 for (size_t i = 0; i < failedWindows.size(); ++i) report << (i ? "," : "") << failedWindows[i];
                 report << "],\"final_tone_fidelity\":" << (gapFidelity ? "true" : "false")
                     << ",\"final_loopback_tones\":[" << gapTones[0] << ',' << gapTones[1] << ',' << gapTones[2] << ',' << gapTones[3] << ']';
-                report << ",\"playback_frequency\":" << playbackFrequency;
+                report << ",\"playback_frequency\":" << playbackFrequency << ",\"final_run_start_frame\":" << finalRunStart;
                 auto writeTiming = [&](const char *name, const auto &events) {
                     report << ",\"" << name << "\":[";
                     for (size_t i = 0; i < events.size(); ++i) {
