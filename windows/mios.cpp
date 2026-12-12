@@ -20,6 +20,7 @@
 #include <memory>
 #include <list>
 #include <set>
+#include <map>
 #include <optional>
 #include <charconv>
 #include <utility>
@@ -441,17 +442,18 @@ void App::stream(Preferences prefs) {
             }
             MIOSWireFrame initial{};
             try {
-                std::set<std::tuple<uint32_t, unsigned, unsigned>> supported, rejected;
+                std::map<std::tuple<uint32_t, unsigned, unsigned>, bool> supported;
                 for (const auto &mode : available) {
                     auto pair = std::make_tuple(mode.codec, mode.width, mode.height);
-                    if (supported.contains(pair) || rejected.contains(pair)) continue;
+                    auto [entry, inserted] = supported.try_emplace(pair, false);
+                    if (!inserted) continue;
                     initial.codec = mode.codec; initial.height = static_cast<uint16_t>(MIOSCodedDimension(mode.height)); initial.width = static_cast<uint16_t>(MIOSCodedDimension(mode.width));
                     initial.visible_width = static_cast<uint16_t>(mode.width); initial.visible_height = static_cast<uint16_t>(mode.height); initial.nominal_fps = mode.fps;
                     video.drain();
-                    try { video.configure(initial); supported.insert(pair); }
-                    catch (const std::exception &) { rejected.insert(pair); }
+                    try { video.configure(initial); entry->second = true; }
+                    catch (const std::exception &) {}
                 }
-                std::erase_if(available, [&](const Mode &mode) { return !supported.contains({mode.codec, mode.width, mode.height}); });
+                std::erase_if(available, [&](const Mode &mode) { return !supported.at({mode.codec, mode.width, mode.height}); });
                 if (available.empty()) throw std::runtime_error("No common hardware decoder and encoder configurations");
                 video.drain();
                 auto preference = [&](const Mode &mode) {
@@ -1408,51 +1410,64 @@ static LRESULT CALLBACK settingsTabs(HWND tab, UINT message, WPARAM w, LPARAM l,
     return 0;
 }
 
-static LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM w, LPARAM l) {
-    App *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (message == WM_NCCREATE) { app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams); SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app)); }
+template<bool Settings>
+static LRESULT CALLBACK auxiliaryProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    auto *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+    }
     if (!app) return DefWindowProcW(window, message, w, l);
     try {
-        if (message == WM_DPICHANGED) {
-            RECT *rect = reinterpret_cast<RECT *>(l);
-            SetWindowPos(window, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            HFONT old = app->settingsFont; app->settingsFont = windowFont(window);
-            DeleteObject(old);
-            app->layoutSettings(); RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); return 0;
-        }
         if (message == WM_CLOSE) { ShowWindow(window, SW_HIDE); return 0; }
-        if (message == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->idFrom == SettingsTab && reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE) {
-            if (TabCtrl_GetCurSel(app->field(SettingsTab)) == 1) app->listAudioDevices();
-            app->layoutSettings(); return 0;
+        if (message == WM_DPICHANGED) {
+            const auto &rect = *reinterpret_cast<RECT *>(l);
+            SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            HFONT &font = Settings ? app->settingsFont : app->performanceFont;
+            HFONT old = font; font = windowFont(window);
+            DeleteObject(old);
+            if constexpr (Settings) app->layoutSettings(); else app->layoutPerformance();
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN); return 0;
         }
-        if (message == WM_NOTIFY && app->dark) {
-            const auto *header = reinterpret_cast<NMHDR *>(l);
-            if (header->idFrom == VolumeField && header->code == NM_CUSTOMDRAW) {
-                const auto &draw = *reinterpret_cast<NMCUSTOMDRAW *>(l);
-                if (draw.dwDrawStage == CDDS_PREPAINT) {
-                    RECT rect; GetClientRect(header->hwndFrom, &rect);
-                    FillRect(draw.hdc, &rect, app->background);
-                    return CDRF_NOTIFYITEMDRAW;
-                }
-                if (draw.dwDrawStage == CDDS_ITEMPREPAINT && (draw.dwItemSpec == TBCD_THUMB || draw.dwItemSpec == TBCD_CHANNEL)) {
-                    const bool thumb = draw.dwItemSpec == TBCD_THUMB;
-                    auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-                    SetDCBrushColor(draw.hdc, thumb ? RGB(161,187,223) : RGB(71,75,84));
-                    FillRect(draw.hdc, &draw.rc, brush);
-                    if (thumb && GetFocus() == header->hwndFrom) DrawFocusRect(draw.hdc, &draw.rc);
-                    return CDRF_SKIPDEFAULT;
+        if constexpr (Settings) {
+            if (message == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->idFrom == SettingsTab && reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE) {
+                if (TabCtrl_GetCurSel(app->field(SettingsTab)) == 1) app->listAudioDevices();
+                app->layoutSettings(); return 0;
+            }
+            if (message == WM_NOTIFY && app->dark) {
+                const auto *header = reinterpret_cast<NMHDR *>(l);
+                if (header->idFrom == VolumeField && header->code == NM_CUSTOMDRAW) {
+                    const auto &draw = *reinterpret_cast<NMCUSTOMDRAW *>(l);
+                    if (draw.dwDrawStage == CDDS_PREPAINT) {
+                        RECT rect; GetClientRect(header->hwndFrom, &rect);
+                        FillRect(draw.hdc, &rect, app->background);
+                        return CDRF_NOTIFYITEMDRAW;
+                    }
+                    if (draw.dwDrawStage == CDDS_ITEMPREPAINT && (draw.dwItemSpec == TBCD_THUMB || draw.dwItemSpec == TBCD_CHANNEL)) {
+                        const bool thumb = draw.dwItemSpec == TBCD_THUMB;
+                        auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                        SetDCBrushColor(draw.hdc, thumb ? RGB(161,187,223) : RGB(71,75,84));
+                        FillRect(draw.hdc, &draw.rc, brush);
+                        if (thumb && GetFocus() == header->hwndFrom) DrawFocusRect(draw.hdc, &draw.rc);
+                        return CDRF_SKIPDEFAULT;
+                    }
                 }
             }
+            if (message == WM_HSCROLL && reinterpret_cast<HWND>(l) == app->field(VolumeField)) { app->applyAudio(); return 0; }
+            if (message == WM_COMMAND) {
+                if (LOWORD(w) == MuteField ||
+                    (LOWORD(w) == AudioDeviceField && HIWORD(w) == CBN_SELCHANGE)) { app->applyAudio(); return 0; }
+                if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) >= CodecField && LOWORD(w) <= FPSField) { app->fillModes(true); return 0; }
+                if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
+            }
+            if (message == WM_CTLCOLORDLG || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX || message == WM_CTLCOLORBTN)
+                return reinterpret_cast<LRESULT>(controlColors(*app, message, reinterpret_cast<HDC>(w)));
+        } else if (message == WM_SHOWWINDOW) {
+            app->performanceVisible = w != 0;
+            if (w) app->updatePerformance();
+            if (app->streaming.load()) SetEvent(app->command.get());
         }
-        if (message == WM_HSCROLL && reinterpret_cast<HWND>(l) == app->field(VolumeField)) { app->applyAudio(); return 0; }
-        if (message == WM_COMMAND) {
-            if (LOWORD(w) == MuteField ||
-                (LOWORD(w) == AudioDeviceField && HIWORD(w) == CBN_SELCHANGE)) { app->applyAudio(); return 0; }
-            if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) >= CodecField && LOWORD(w) <= FPSField) { app->fillModes(true); return 0; }
-            if (LOWORD(w) == ApplyButton) { app->apply(); return 0; }
-        }
-        if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG ||
-            message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX || message == WM_CTLCOLORBTN)
+        if (message == WM_CTLCOLORSTATIC)
             return reinterpret_cast<LRESULT>(controlColors(*app, message, reinterpret_cast<HDC>(w)));
         if (message == WM_ERASEBKGND) { RECT rect; GetClientRect(window, &rect); FillRect(reinterpret_cast<HDC>(w), &rect, app->background); return 1; }
     } catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
@@ -1552,45 +1567,6 @@ void App::layoutPerformance() {
     MoveWindow(GetDlgItem(performance, PerformanceStream), margin, scale(100), width, scale(86), TRUE);
     MoveWindow(GetDlgItem(performance, PerformanceCapture), margin, scale(204), width,
         (std::max)(1, static_cast<int>(rect.bottom) - scale(222)), TRUE);
-}
-
-static LRESULT CALLBACK performanceProc(HWND window, UINT message, WPARAM w, LPARAM l) {
-    auto *app = reinterpret_cast<App *>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (message == WM_NCCREATE) {
-        app = static_cast<App *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
-    }
-    if (!app) return DefWindowProcW(window, message, w, l);
-    try {
-        switch (message) {
-        case WM_SHOWWINDOW:
-            app->performanceVisible = w != 0;
-            if (w) app->updatePerformance();
-            if (app->streaming.load()) SetEvent(app->command.get());
-            break;
-        case WM_CLOSE:
-            ShowWindow(window, SW_HIDE);
-            return 0;
-        case WM_DPICHANGED: {
-            const auto &rect = *reinterpret_cast<RECT *>(l);
-            SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            HFONT old = app->performanceFont; app->performanceFont = windowFont(window);
-            DeleteObject(old);
-            app->layoutPerformance();
-            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-            return 0;
-        }
-        case WM_CTLCOLORSTATIC:
-            return reinterpret_cast<LRESULT>(controlColors(*app, message, reinterpret_cast<HDC>(w)));
-        case WM_ERASEBKGND: {
-            RECT rect; GetClientRect(window, &rect);
-            FillRect(reinterpret_cast<HDC>(w), &rect, app->background);
-            return 1;
-        }
-        }
-    } catch (const std::exception &error) { MessageBoxW(window, widen(error.what()).c_str(), L"mios", MB_OK | MB_ICONERROR); }
-    return DefWindowProcW(window, message, w, l);
 }
 
 void App::showPerformance() {
@@ -1924,9 +1900,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         if (!type.hIcon) throw std::runtime_error("Load application icon failed");
         type.lpfnWndProc = mainProc; type.lpszClassName = L"mios";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register application window failed");
-        type.lpfnWndProc = settingsProc; type.lpszClassName = L"mios.settings";
+        type.lpfnWndProc = auxiliaryProc<true>; type.lpszClassName = L"mios.settings";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register settings window failed");
-        type.lpfnWndProc = performanceProc; type.lpszClassName = L"mios.performance";
+        type.lpfnWndProc = auxiliaryProc<false>; type.lpszClassName = L"mios.performance";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register performance window failed");
         type.lpfnWndProc = videoProc; type.lpszClassName = L"mios.video";
         if (!RegisterClassW(&type)) throw std::runtime_error("Register video window failed");

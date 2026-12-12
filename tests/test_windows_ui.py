@@ -93,7 +93,7 @@ class NativeWindowsUIContracts(unittest.TestCase):
         self.assertIn("RGB(29,30,34) : RGB(247,248,250)", theme)
         self.assertIn("RGB(44,46,52) : RGB(255,255,255)", theme)
         self.assertIn('L"DarkMode_CFD"', theme)
-        self.assertIn("FillRect(dc, &rect, app.background)", section(SOURCE, "static LRESULT CALLBACK settingsTabs(", "static LRESULT CALLBACK settingsProc("))
+        self.assertIn("FillRect(dc, &rect, app.background)", section(SOURCE, "static LRESULT CALLBACK settingsTabs(", "static LRESULT CALLBACK auxiliaryProc("))
         self.assertIn("draw.dwItemSpec == TBCD_THUMB || draw.dwItemSpec == TBCD_CHANNEL", SOURCE)
         self.assertIn("WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX", color)
         for msg in ("WM_CTLCOLORSTATIC", "WM_CTLCOLOREDIT", "WM_CTLCOLORLISTBOX", "WM_CTLCOLORBTN"):
