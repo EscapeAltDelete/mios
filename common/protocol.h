@@ -80,7 +80,7 @@ typedef struct {
 
 static inline bool MIOSAudioFormatIsValid(MIOSWireAudioFormat format) {
     return format.magic == MIOS_AUDIO_MAGIC && format.sample_rate == 48000 && format.channels == 2 &&
-        format.bits_per_sample == 32 && format.floating_point == 1 && format.frames_per_block == 512;
+        format.bits_per_sample == 32 && format.floating_point == 1 && (format.frames_per_block == 512 || format.frames_per_block == 256);
 }
 typedef struct {
     uint32_t magic, bytes;

@@ -39,7 +39,7 @@ std::vector<AudioDevice> AudioOutput::devices() {
     return result;
 }
 
-AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &id, const GUID &session) {
+AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &id, const GUID &session) : activeSlots(format.frames_per_block == 256 ? 8u : 4u), blockFrames(format.frames_per_block) {
     if (!MIOSAudioFormatIsValid(format)) throw std::runtime_error("Unsupported system audio format");
     ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
     audioCheck(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Open audio endpoints");
@@ -68,7 +68,7 @@ AudioOutput::~AudioOutput() { if (started) client->Stop(); }
 
 float *AudioOutput::buffer() {
     if (!available()) throw std::runtime_error("Audio playback queue exceeded its bounded capacity");
-    return blocks[head % blocks.size()].samples.data();
+    return blocks[head % activeSlots].samples.data();
 }
 
 AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard) {
@@ -85,7 +85,6 @@ AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard
     unsigned silence = 0;
     if (gap.blocks || gap.samples) {
         ++discontinuities;
-        const unsigned blockFrames = static_cast<unsigned>(blocks[0].samples.size() / 2);
         const bool singleBlockGap = gap.blocks == 1 && gap.samples == blockFrames;
         const auto depth = singleBlockGap ? queueDepth() : AudioQueueDepth{};
         if (singleBlockGap && depth.total() <= bufferFrames + blockFrames) {
@@ -95,7 +94,7 @@ AudioGap AudioOutput::submit(const MIOSWireAudioBlock &wire, bool measureDiscard
             stop(measureDiscard ? &gap.discarded : nullptr); tail = head;
         }
     }
-    Block &block = blocks[head % blocks.size()]; block.frames = wire.bytes / 8; block.offset = 0; block.silence = silence;
+    Block &block = blocks[head % activeSlots]; block.frames = wire.bytes / 8; block.offset = 0; block.silence = silence;
     lastSequence = wire.sequence; nextSample = wire.sample_position + block.frames; haveSequence = true;
     ++head; pump();
     return gap;
@@ -111,7 +110,7 @@ void AudioOutput::pump(bool expectMore) {
     BYTE *cursor = destination;
     DWORD flags = AUDCLNT_BUFFERFLAGS_SILENT;
     for (unsigned remaining = frames; remaining;) {
-        Block &block = blocks[tail % blocks.size()];
+        Block &block = blocks[tail % activeSlots];
         if (block.silence) {
             unsigned count = (std::min)(remaining, block.silence);
             if (!flags) std::memset(cursor, 0, count * 8);
@@ -135,7 +134,7 @@ void AudioOutput::pump(bool expectMore) {
 unsigned AudioOutput::pendingFrames() const {
     unsigned frames = 0;
     for (unsigned i = tail; i != head; ++i) {
-        const auto &block = blocks[i % blocks.size()];
+        const auto &block = blocks[i % activeSlots];
         frames += block.silence + block.frames - block.offset;
     }
     return frames;

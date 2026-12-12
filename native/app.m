@@ -10,7 +10,7 @@
 
 extern int exportCapabilities(NSString *cachePath);
 extern int readInitialMode(MIOSWireMode *);
-extern int serveAudio(void);
+extern int serveAudio(unsigned);
 extern int serveInput(void);
 extern int serveDaemon(const char *, const char *);
 extern int serveConnection(const char *, const char *, uint64_t);
@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
         if (argc == 4 && !strcmp(argv[1], "--connection")) return serveConnection(argv[2], argv[0], started-strtoull(argv[3],NULL,10));
         if (argc == 2 && !strcmp(argv[1], "--version")) { puts(MIOS_COMMIT); return 0; }
         if (argc == 2 && !strcmp(argv[1], "--capabilities")) return exportCapabilities(nil);
-        if (argc == 2 && !strcmp(argv[1], "--audio")) return serveAudio();
+        if ((argc == 2 || argc == 5) && !strcmp(argv[1], "--audio")) return serveAudio(argc == 5 ? 256 : 512);
         if (argc == 2 && !strcmp(argv[1], "--input")) return serveInput();
         if (argc < 2 || (argc > 3 && argc != 5) || strcmp(argv[1], "--stream")) {
             fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --audio | --input\n"); return 2;

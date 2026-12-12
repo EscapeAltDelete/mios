@@ -19,7 +19,8 @@ class AudioOutput {
     Microsoft::WRL::ComPtr<IAudioRenderClient> render;
     Microsoft::WRL::ComPtr<ISimpleAudioVolume> volume;
     Handle ready;
-    std::array<Block, 4> blocks;
+    std::array<Block, 8> blocks;
+    unsigned activeSlots, blockFrames;
     unsigned head = 0, tail = 0;
     uint64_t lastSequence = 0, nextSample = 0;
     bool haveSequence = false, started = false, starved = false;
@@ -34,7 +35,7 @@ public:
     AudioOutput(const AudioOutput &) = delete;
     AudioOutput &operator=(const AudioOutput &) = delete;
     HANDLE event() const { return ready.get(); }
-    bool available() const { return head - tail < blocks.size(); }
+    bool available() const { return head - tail < activeSlots; }
     float *buffer();
     AudioGap submit(const MIOSWireAudioBlock &, bool measureDiscard = false);
     void pump(bool expectMore = true);

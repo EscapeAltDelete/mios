@@ -331,6 +331,8 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
         error = posix_spawn_file_actions_adddup2(&actions, pipes[index][index ? 1 : 0], index);
     const char *mode = channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input";
     __attribute__((objc_precise_lifetime)) NSString *cache = channel == MIOS_VIDEO ? [state stringByAppendingPathComponent:@"encoder-capabilities.plist"] : nil;
+    if (channel==MIOS_AUDIO && access([state stringByAppendingPathComponent:@"flow-short-audio"].fileSystemRepresentation,F_OK)==0)
+        cache = @"short-audio";
     char launch[32], connectionTime[32];
     std::snprintf(launch,sizeof launch,"%llu",(unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     std::snprintf(connectionTime,sizeof connectionTime,"%llu",(unsigned long long)connectionLaunch);

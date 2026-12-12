@@ -24,7 +24,7 @@ extern int writeAll(const void *, size_t);
 extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
 
-enum { AudioFrames = 512, AudioSlots = 4 };
+enum { AudioFrames = 512, AudioSlots = 8 };
 typedef struct {
     MIOSWireAudioBlock wire;
     float samples[AudioFrames * 2];
@@ -33,6 +33,7 @@ typedef struct {
 typedef struct {
     AudioBlock blocks[AudioSlots];
     atomic_uint head, tail;
+    unsigned slots;
     atomic_int outcome;
     atomic_bool overflow;
     atomic_bool notified;
@@ -79,11 +80,11 @@ static void audioReceived(void *context, AudioQueueRef queue, AudioQueueBufferRe
     unsigned head = atomic_load_explicit(&capture->head, memory_order_relaxed);
     unsigned tail = atomic_load_explicit(&capture->tail, memory_order_acquire);
     uint64_t sequence = capture->sequence++;
-    if (head - tail == AudioSlots) {
+    if (head - tail == capture->slots) {
         atomic_fetch_add_explicit(&capture->dropped, bytes / 8, memory_order_relaxed);
         atomic_store_explicit(&capture->overflow, true, memory_order_release);
     } else {
-        AudioBlock *block = &capture->blocks[head % AudioSlots];
+        AudioBlock *block = &capture->blocks[head % capture->slots];
         block->wire = (MIOSWireAudioBlock){MIOS_AUDIO_BLOCK_MAGIC, bytes, sequence,
             (uint64_t)((__uint128_t)time->mHostTime * capture->timebase.numer / capture->timebase.denom),
             (uint64_t)time->mSampleTime};
@@ -94,7 +95,7 @@ static void audioReceived(void *context, AudioQueueRef queue, AudioQueueBufferRe
     if (status) finishAudio(capture, status);
 }
 
-int serveAudio(void) {
+int serveAudio(unsigned frames) {
     void *library = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW | RTLD_GLOBAL);
     void *audio = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW | RTLD_GLOBAL);
     if (!library || !audio) { fprintf(stderr, "Load native audio frameworks failed\n"); return 1; }
@@ -114,6 +115,7 @@ int serveAudio(void) {
     if (!format || !description || !tap) { fprintf(stderr, "System audio tap is unavailable\n"); return 1; }
     AudioCapture *capture = calloc(1, sizeof(*capture));
     if (!capture) { perror("Allocate audio capture"); return 1; }
+    capture->slots = (4 * AudioFrames) / frames;
     atomic_init(&capture->outcome, INT_MAX);
     atomic_init(&capture->head, 0); atomic_init(&capture->tail, 0); atomic_init(&capture->dropped, 0);
     atomic_init(&capture->overflow, false); atomic_init(&capture->notified, false);
@@ -126,7 +128,7 @@ int serveAudio(void) {
     if (!result) result = property(queue, 'qtob', (__bridge void *)tap, sizeof(void *));
     for (unsigned i = 0; !result && i < 3; ++i) {
         AudioQueueBufferRef buffer = NULL;
-        result = allocate(queue, AudioFrames * 8, &buffer);
+        result = allocate(queue, frames * 8, &buffer);
         if (!result) result = enqueue(queue, buffer, 0, NULL);
     }
     dispatch_queue_t control = dispatch_queue_create("mios.audio.control", DISPATCH_QUEUE_SERIAL);
@@ -160,7 +162,7 @@ int serveAudio(void) {
     });
     dispatch_source_set_cancel_handler(input, ^{ dispatch_semaphore_signal(stopped); });
     dispatch_resume(input);
-    MIOSWireAudioFormat wire = {MIOS_AUDIO_MAGIC, 48000, 2, 32, AudioFrames, 1};
+    MIOSWireAudioFormat wire = {MIOS_AUDIO_MAGIC, 48000, 2, 32, frames, 1};
     if (!result) result = writeAll(&wire, sizeof wire);
     bool started = false;
     while (!result && atomic_load_explicit(&capture->outcome, memory_order_acquire) == INT_MAX &&
@@ -176,13 +178,13 @@ int serveAudio(void) {
         if (atomic_exchange_explicit(&capture->overflow, false, memory_order_acq_rel)) {
             // Discard queued history after an overrun. The next sequence/sample-position gap exposes the discontinuity.
             uint64_t discarded = 0;
-            for (unsigned position = tail; position != head; ++position) discarded += capture->blocks[position % AudioSlots].wire.bytes / 8;
+            for (unsigned position = tail; position != head; ++position) discarded += capture->blocks[position % capture->slots].wire.bytes / 8;
             atomic_fetch_add_explicit(&capture->dropped, discarded, memory_order_relaxed);
             atomic_store_explicit(&capture->tail, head, memory_order_release);
             continue;
         }
         if (head == tail) { waitForAudio(capture); continue; }
-        AudioBlock *block = &capture->blocks[tail % AudioSlots];
+        AudioBlock *block = &capture->blocks[tail % capture->slots];
         struct iovec vectors[] = {{&block->wire, sizeof block->wire}, {block->samples, block->wire.bytes}};
         result = writeVectors(vectors, 2);
         if (result) { finishAudio(capture, result); break; }
