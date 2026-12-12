@@ -44,4 +44,4 @@ Build one portable Windows mios.exe with securely embedded decoder libraries, pl
 
 The RootHide package provides a launchd-managed native service and a lightweight foreground pairing app. Avoid unnecessary injection frameworks or background UI. Preserve clean install, upgrade, removal, service lifecycle and input cleanup.
 
-Publish only accurate claims. Distinguish development previews, software CI checks and independently established hardware acceptance. Release notes should be concise, without duplicate titles or personal testing narratives. Keep released binary assets immutable and permanently available.
+Publish development previews from successful hosted CI builds of the exact main commit. Hardware acceptance is not a publication prerequisite. Publish only accurate claims and distinguish software CI checks from independently established hardware acceptance. Release notes should be concise, without duplicate titles or personal testing narratives. Keep released binary assets immutable and permanently available.

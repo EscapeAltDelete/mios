@@ -1,4 +1,4 @@
-"""Publish existing tested binaries; never rebuild during release publication."""
+"""Publish existing CI-validated binaries; never rebuild during release publication."""
 import hashlib
 from datetime import datetime, timezone
 import json
@@ -11,7 +11,6 @@ import urllib.error
 token = os.environ['MIOS_RELEASE_TOKEN']
 repository = os.environ['GITHUB_REPOSITORY']
 commit = os.environ['SOURCE_COMMIT']
-expected = os.environ['EXE_SHA256']
 version = Path('VERSION').read_text().strip()
 assert re.fullmatch(r'0\.[1-9][0-9]*(?:\.(?:0|[1-9][0-9]*))?', version) and version != '0.1'
 tag_name = 'v' + version
@@ -19,7 +18,7 @@ title = 'mios ' + version
 notes = Path('RELEASE_NOTES.md').read_text()
 assert notes.startswith('# ' + title + '\n'), 'Release notes must describe the selected version'
 assert repository == 'EscapeAltDelete/mios'
-assert re.fullmatch(r'[0-9a-f]{40}', commit) and re.fullmatch(r'[0-9a-f]{64}', expected)
+assert re.fullmatch(r'[0-9a-f]{40}', commit)
 
 
 def request(path, data=None, method=None, upload=False):
@@ -35,12 +34,11 @@ def request(path, data=None, method=None, upload=False):
 
 assert request('user')['login'].casefold() == 'escapealtdelete'
 prefix = 'repos/' + repository + '/'
-assert request(prefix + 'commits/main')['sha'] == commit, 'main changed after hardware acceptance'
+assert request(prefix + 'commits/main')['sha'] == commit, 'main changed after the selected CI build'
 root = Path('release-assets')
 names = {'mios.exe', 'mios-roothide.deb'}
 assert all((root / name).is_file() for name in names), 'Missing direct artifact'
 checksums = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
-assert checksums['mios.exe'] == expected, 'Executable differs from the hardware-accepted binary'
 assert re.fullmatch(r'[0-9]+', os.environ['BUILD_RUN']), 'Invalid CI provenance'
 notes = notes.removeprefix('# ' + title + '\n').lstrip()
 

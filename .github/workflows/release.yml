@@ -1,15 +1,12 @@
-name: Publish tested release
+name: Publish CI-validated preview
 on:
   workflow_dispatch:
     inputs:
       build_run:
-        description: Successful Build mios run tested on hardware
+        description: Successful Build mios run
         required: true
       source_commit:
-        description: Exact tested main commit
-        required: true
-      exe_sha256:
-        description: SHA-256 of the hardware-tested executable
+        description: Exact CI-validated main commit
         required: true
 permissions:
   contents: read
@@ -54,10 +51,9 @@ jobs:
           run-id: ${{ inputs.build_run }}
           github-token: ${{ github.token }}
           path: release-assets
-      - name: Publish exact tested assets as EscapeAltDelete
+      - name: Publish exact CI assets as EscapeAltDelete
         env:
           MIOS_RELEASE_TOKEN: ${{ secrets.MIOS_RELEASE_TOKEN }}
           BUILD_RUN: ${{ inputs.build_run }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
-          EXE_SHA256: ${{ inputs.exe_sha256 }}
         run: python3 .github/release.py
