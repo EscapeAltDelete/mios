@@ -172,11 +172,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             CMTime host=CMClockGetTime(CMClockGetHostTimeClock());
             clockDelta=CMTimeConvertScale(host,1000000000,kCMTimeRoundingMethod_Default).value-(int64_t)nowNS();
         }
-        uint32_t id=IOSurfaceGetID(surface), seed=IOSurfaceGetSeed(surface);
+        uint32_t surfaceID=IOSurfaceGetID(surface), seed=IOSurfaceGetSeed(surface);
         for (unsigned i=0;i<8;++i) {
-            if (surfaceIDs[i]!=id && surfaceIDs[i]) continue;
-            if (surfaceIDs[i]==id) { ++observedSeeds; sameSeeds+=surfaceSeeds[i]==seed; }
-            surfaceIDs[i]=id; surfaceSeeds[i]=seed; break;
+            if (surfaceIDs[i]!=surfaceID && surfaceIDs[i]) continue;
+            if (surfaceIDs[i]==surfaceID) { ++observedSeeds; sameSeeds+=surfaceSeeds[i]==seed; }
+            surfaceIDs[i]=surfaceID; surfaceSeeds[i]=seed; break;
         }
         if (inFlight == 2 || submitting) {
             if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
