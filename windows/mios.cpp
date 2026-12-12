@@ -371,6 +371,31 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(nativeCounter(values, L"delivered"), "delivered"));
                 }
             }
+            constexpr std::string_view phase="MIOS_TRIAL_PHASE ";
+            constexpr std::string_view seed="MIOS_TRIAL_SEED ";
+            constexpr std::string_view worker="MIOS_TRIAL_WORKER ";
+            if (TraceLoggingProviderEnabled(trace,5,AVTimingKeyword)) {
+                if (text.starts_with(phase)) {
+                    auto v=JsonObject::Parse(widen(text.substr(phase.size())));
+                    TraceLoggingWrite(trace,"NativeEncoderPhases",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(v,L"create"),"create"),
+                        TraceLoggingUInt64(nativeCounter(v,L"configure"),"configure"),
+                        TraceLoggingUInt64(nativeCounter(v,L"prepare"),"prepare"),
+                        TraceLoggingUInt64(nativeCounter(v,L"validate"),"validate"));
+                } else if (text.starts_with(seed)) {
+                    auto v=JsonObject::Parse(widen(text.substr(seed.size())));
+                    TraceLoggingWrite(trace,"NativeSurfaceSeed",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(v,L"seen"),"seen"),
+                        TraceLoggingUInt64(nativeCounter(v,L"same"),"same"),
+                        TraceLoggingInt64(static_cast<int64_t>(v.GetNamedNumber(L"clock_delta")),"clock_delta"));
+                } else if (text.starts_with(worker)) {
+                    auto v=JsonObject::Parse(widen(text.substr(worker.size())));
+                    TraceLoggingWrite(trace,"NativeWorkerStartup",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                        TraceLoggingUInt64(nativeCounter(v,L"connection"),"connection"),
+                        TraceLoggingUInt64(nativeCounter(v,L"worker"),"worker"),
+                        TraceLoggingUInt64(nativeCounter(v,L"caps"),"caps"),TraceLoggingUInt32(33,"tag"));
+                }
+            }
             constexpr std::string_view clockPrefix = "MIOS_CLOCK {\"client_ns\":";
             if (text.starts_with(clockPrefix)) {
                 uint64_t echoed = 0;
@@ -478,8 +503,9 @@ void App::stream(Preferences prefs) {
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
                 stream.write(modeMessage, sizeof modeMessage);
+                const bool live = TraceLoggingProviderEnabled(trace,5,AVTimingKeyword);
                 const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
-                video.measure = diagnostics;
+                video.measure = diagnostics || live;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
                 }
@@ -556,11 +582,35 @@ void App::stream(Preferences prefs) {
                         TraceLoggingWrite(trace, "VideoTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
                             TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(source.arrival_ns, "source_ns"),
                             TraceLoggingUInt64(clockNS(), "gpu_completed_ns"), TraceLoggingUInt8(prefs.usb, "usb"));
+                    uint64_t ackTime = 0;
                     if (prefs.usb && !disconnect.load()) {
-                        uint64_t ackBegin = diagnostics ? clockNS() : 0;
+                        uint64_t ackBegin = diagnostics || live ? clockNS() : 0;
                         stream.write(&decoded, sizeof decoded);
+                        if (ackBegin) ackTime = clockNS()-ackBegin;
                         TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
+                    }
+                    if (live) {
+                        auto &t=video.timing;
+                        DXGI_FRAME_STATISTICS displayStats{};
+                        const HRESULT dxgi=video.presentationStatistics(displayStats);
+                        UINT presentId=0;
+                        if (FAILED(video.lastPresentCount(presentId))) presentId=0;
+                        uint64_t begin=0,end=0,frequency=0,gpuNS=0;
+                        if (video.gpuTiming(begin,end,frequency)==Video::GpuTimingState::ready)
+                            gpuNS=static_cast<uint64_t>((end-begin)*1e9/frequency);
+                        TraceLoggingWrite(trace,"LiveTransportTrial",TraceLoggingLevel(5),TraceLoggingKeyword(AVTimingKeyword),
+                            TraceLoggingUInt64(source.sequence,"seq"),TraceLoggingInt64(source.presentation_ns,"source_pts"),
+                            TraceLoggingUInt64(source.arrival_ns,"capture"),TraceLoggingUInt64(source.encode_end_ns,"encode_end"),
+                            TraceLoggingUInt64(t.receiveEnd,"decode"),TraceLoggingUInt64(t.signalEnd,"before_present"),
+                            TraceLoggingUInt64(t.presentEnd,"after_present"),TraceLoggingUInt64(t.presentWait,"waitable"),
+                            TraceLoggingUInt64(gpuNS,"gpu_blt"),TraceLoggingUInt64(ackTime,"usb_ack"),
+                            TraceLoggingUInt32(presentId,"present_id"),
+                            TraceLoggingUInt32(SUCCEEDED(dxgi)?displayStats.PresentCount:0,"display_id"),
+                            TraceLoggingUInt32(SUCCEEDED(dxgi)?displayStats.PresentRefreshCount:0,"present_refresh"),
+                            TraceLoggingUInt32(SUCCEEDED(dxgi)?displayStats.SyncRefreshCount:0,"sync_refresh"),
+                            TraceLoggingInt64(SUCCEEDED(dxgi)?displayStats.SyncQPCTime.QuadPart:0,"sync_qpc"),
+                            TraceLoggingUInt8(t.rendered,"rendered"));
                     }
                     if (diagnostics) {
                         uint64_t begin = 0, end = 0, frequency = 0;
