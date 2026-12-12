@@ -153,8 +153,8 @@ class Video {
 public:
     bool measure = false;
     struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; bool rendered = false; } timing;
-    uint64_t presentationCalls = 0;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
+    uint64_t presentationCalls = 0;
     uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0, gpuQueryCreations = 0;
     ID3D11Texture2D *decodedTexture(UINT &slice) const {
         slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(displayed->data[1]));
@@ -401,7 +401,9 @@ public:
         if (measure && frameTiming) timing.signalEnd = clockNS();
         check(swap->Present(0, 0), "Present completed frame");
         if (measure && frameTiming) timing.presentEnd = clockNS();
+#ifdef MIOS_VIDEO_DIAGNOSTICS
         ++presentationCalls;
+#endif
         if (!gpuComplete()) check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
     }
     void drain() {

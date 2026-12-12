@@ -60,7 +60,8 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     CFDictionaryRef attachment = attachments && CFArrayGetCount(attachments) ? CFArrayGetValueAtIndex(attachments, 0) : NULL;
     wire->keyframe = !attachment || !CFDictionaryContainsKey(attachment, kCMSampleAttachmentKey_NotSync) ||
         CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync) == kCFBooleanFalse;
-    size_t sets = 0, length = 0, total = CMBlockBufferGetDataLength(data);
+    const size_t encodedLength = CMBlockBufferGetDataLength(data);
+    size_t sets = 0, length = 0, total = encodedLength;
     const uint8_t *bytes = NULL;
     int headerLength = 0;
     if (parameterSet(format, 0, &bytes, &length, &sets, &headerLength) || headerLength != 4) return EINVAL;
@@ -78,7 +79,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
         error = appendAccessUnitVector(vectors, &used, start, sizeof start);
         if (!error) error = appendAccessUnitVector(vectors, &used, bytes, length);
     }
-    size_t offset = 0, encodedLength = CMBlockBufferGetDataLength(data);
+    size_t offset = 0;
     while (!error && offset < encodedLength) {
         uint32_t nal;
         if (encodedLength - offset < 4 || CMBlockBufferCopyDataBytes(data, offset, 4, &nal)) return EINVAL;
@@ -295,7 +296,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 }
 // Control methods hold condition, releasing it only while a VT API call is active.
 - (void)applyBitrate:(unsigned)value {
-    if (error) return;
     if (value != bitrate) {
         while (submitting && !error) [condition wait];
         if (error) return;
@@ -516,11 +516,9 @@ int captureSession(MIOSCaptureSettings *settings) {
     while (!status && !receiver->error && settings->reconfigure && receiver->acknowledged < receiver->submitted)
         [receiver->condition wait];
     [receiver->condition unlock];
-    if (input) {
-        dispatch_source_cancel(input);
-        if (inactivity) dispatch_source_cancel(inactivity);
-        dispatch_group_wait(inputClosed, DISPATCH_TIME_FOREVER);
-    }
+    dispatch_source_cancel(input);
+    dispatch_source_cancel(inactivity);
+    dispatch_group_wait(inputClosed, DISPATCH_TIME_FOREVER);
     settings->sequence = receiver->sequenceBase + receiver->submitted;
     if (status || receiver->error) {
         fprintf(stderr, "Encoder run failed: %d completed=%llu submitted=%llu acknowledged=%llu inflight=%u skipped=%llu\n",
