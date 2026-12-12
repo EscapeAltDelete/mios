@@ -47,7 +47,7 @@ jobs:
           mkdir -p out/staging/DEBIAN
           fixture=out/staging/Applications/MIOSMotion.app
           mkdir -p "$fixture"
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework UIKit -framework QuartzCore .github/physical-motion.m -o "$fixture/MIOSMotion"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework UIKit -framework QuartzCore -framework AVFoundation .github/physical-motion.m -o "$fixture/MIOSMotion"
           python3 - "$fixture/Info.plist" <<'PY'
           import plistlib,sys
           with open(sys.argv[1],"wb") as stream:
@@ -59,7 +59,7 @@ jobs:
           printf '%s\n' '#!/bin/sh' 'set -eu' 'uicache -p "$(jbroot /Applications/MIOSMotion.app)"' > out/staging/DEBIAN/postinst
           printf '%s\n' '#!/bin/sh' 'set -eu' 'killall MIOSMotion 2>/dev/null || true' 'uicache -u com.escapealtdelete.mios.physical-motion' > out/staging/DEBIAN/prerm
           chmod 755 out/staging/DEBIAN/postinst out/staging/DEBIAN/prerm
-          printf '%s\n' 'Package: com.escapealtdelete.mios.physical-motion' 'Version: 1.0' 'Architecture: iphoneos-arm64e' 'Maintainer: EscapeAltDelete' 'Description: Temporary device encoder diagnostics' > out/staging/DEBIAN/control
+          printf '%s\n' 'Package: com.escapealtdelete.mios.physical-motion' 'Version: 1.1' 'Architecture: iphoneos-arm64e' 'Maintainer: EscapeAltDelete' 'Description: Temporary device encoder diagnostics' > out/staging/DEBIAN/control
           tar -C out/staging/DEBIAN --format ustar --exclude='._*' -cJf out/control.tar.xz .
           tar -C out/staging --format ustar --exclude='./DEBIAN' --exclude='._*' -cJf out/data.tar.xz .
           printf '2.0\n' > out/debian-binary
