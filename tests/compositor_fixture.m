@@ -29,8 +29,13 @@
     (void)application; (void)options;
     if (notify_register_check(FIXTURE_ACTIVE,&activeToken) || notify_register_check(FIXTURE_NONCE,&nonceToken) ||
         notify_register_check(FIXTURE_GPU,&gpuToken) || notify_register_check(FIXTURE_PRESENT,&presentToken)) return NO;
-    NSString *workload = [NSString stringWithContentsOfFile:@"/var/mobile/Media/mios-keyframe-scene" encoding:NSASCIIStringEncoding error:NULL];
-    scene=(uint32_t)workload.intValue;
+    int sceneToken;
+    uint64_t workload = 0;
+    if (notify_register_check(FIXTURE_SCENE,&sceneToken)) return NO;
+    uint32_t status = notify_get_state(sceneToken,&workload);
+    notify_cancel(sceneToken);
+    if (status || workload > 2) return NO;
+    scene=(uint32_t)workload;
     nonce=arc4random_uniform(65535)+1;
     notify_set_state(activeToken,0);
     notify_set_state(nonceToken,nonce);
@@ -69,7 +74,7 @@
     alarm(8);
     self.link=[CADisplayLink displayLinkWithTarget:self selector:@selector(draw:)];
     [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,7*NSEC_PER_SEC),dispatch_get_main_queue(),^{ [self stop]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,7750*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ [self stop]; });
 }
 - (void)stop {
     notify_set_state(activeToken,0);
@@ -95,7 +100,8 @@
     [encoder setFragmentBytes:params length:sizeof params atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
-    int gpu=gpuToken, present=presentToken;
+    int gpu=gpuToken, present=presentToken, active=activeToken;
+    uint64_t workload=scene;
     int64_t offset=clockOffset;
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         if (completed.status==MTLCommandBufferStatusCompleted && completed.GPUEndTime>0) {
@@ -108,12 +114,12 @@
         if (shown.presentedTime>0) {
             uint64_t time=(uint64_t)((int64_t)(shown.presentedTime*1e9)+offset);
             notify_set_state(present,((uint64_t)number<<52)|(time&FIXTURE_CLOCK_MASK));
+            notify_set_state(active,((workload+1)<<52)|(time&FIXTURE_CLOCK_MASK));
             notify_post(FIXTURE_PRESENT);
         }
     }];
     [command presentDrawable:drawable];
     [command commit];
-    notify_set_state(activeToken,fixtureNow());
 }
 @end
 

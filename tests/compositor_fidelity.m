@@ -5,6 +5,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <time.h>
+#include <notify.h>
+#include <unistd.h>
+#include "compositor_fixture.h"
 
 unsigned miosBurstTrial;
 enum { Width = 1620, Height = 2160, Frames = 180 };
@@ -95,6 +98,24 @@ static int sampleEncode(VTCompressionSessionRef session) {
 
 int main(int argc,char **argv) {
     @autoreleasepool {
+        if (argc==3 && (!strcmp(argv[1],"scene") || !strcmp(argv[1],"visible"))) {
+            unsigned workload=(unsigned)strtoul(argv[2],NULL,10);
+            if (workload>2) return 2;
+            int active;
+            if (notify_register_check(FIXTURE_ACTIVE,&active)) return 1;
+            if (!strcmp(argv[1],"scene")) {
+                int scene;
+                if (notify_register_check(FIXTURE_SCENE,&scene)) return 1;
+                return notify_set_state(scene,workload) || notify_set_state(active,0);
+            }
+            for (unsigned attempt=0;attempt<20;++attempt) {
+                uint64_t value=0;
+                if (!notify_get_state(active,&value) && (value>>52)==workload+1 &&
+                    (fixtureNow()&FIXTURE_CLOCK_MASK)-(value&FIXTURE_CLOCK_MASK)<UINT64_C(2500000000)) return 0;
+                usleep(30000);
+            }
+            return 1;
+        }
         if (argc!=4) return 2;
         miosBurstTrial=(unsigned)strtoul(argv[1],NULL,10);
         texture=!strcmp(argv[2],"texture");
