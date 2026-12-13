@@ -26,7 +26,7 @@ jobs:
           common=(-arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror)
           probe="$root/usr/libexec/mios-compositor-probe"
           spawn="$root/usr/libexec/mios-compositor-spawn"
-          xcrun --sdk iphoneos clang "${common[@]}" -fobjc-arc -Iout -Inative -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox tests/compositor_probe.m native/io.m native/capabilities.m -o "$probe"
+          xcrun --sdk iphoneos clang "${common[@]}" -fobjc-arc -DMIOS_COMMIT="\"$GITHUB_SHA\"" -Iout -Inative -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox tests/compositor_probe.m native/io.m native/capabilities.m -o "$probe"
           xcrun --sdk iphoneos clang "${common[@]}" tests/compositor_spawn.c -o "$spawn"
           for executable in "$probe" "$spawn"; do
             codesign --force --sign - --timestamp=none --entitlements native/capture.entitlements "$executable"
@@ -63,3 +63,4 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
