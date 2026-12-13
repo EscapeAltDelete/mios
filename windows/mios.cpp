@@ -453,7 +453,7 @@ void App::stream(Preferences prefs) {
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
                 stream.write(modeMessage, sizeof modeMessage);
-                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
+                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 8);
                 video.measure = diagnostics;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
@@ -524,7 +524,7 @@ void App::stream(Preferences prefs) {
                         uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
                         PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
                     }
-                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword))
@@ -534,7 +534,7 @@ void App::stream(Preferences prefs) {
                     if (prefs.usb && !disconnect.load()) {
                         uint64_t ackBegin = diagnostics ? clockNS() : 0;
                         stream.write(&decoded, sizeof decoded);
-                        TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
                     }
                     if (diagnostics) {
@@ -559,7 +559,7 @@ void App::stream(Preferences prefs) {
                         uint64_t begin = intervalStart ? clockNS() : 0;
                         if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
                         const auto &timing = video.timing;
-                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
@@ -622,9 +622,9 @@ void App::stream(Preferences prefs) {
                     if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
-                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
+                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"), TraceLoggingUInt8(frame.keyframe != 0, "keyframe"));
                     // Submission can run with displayed still referenced. Only consume() can replace it after the fence.
                     if (!video.submit(frame)) {
                         finishReady();
@@ -633,7 +633,7 @@ void App::stream(Preferences prefs) {
                         if (!video.submit(frame)) throw std::runtime_error("Decoder still blocked after consuming its output");
                     }
                     pending[received++ % 2] = frame;
-                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
                     consume();
@@ -1836,7 +1836,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             std::filesystem::path path(rawArguments[2]);
             if (!path.is_absolute() || path.extension() != L".etl" || std::filesystem::exists(path))
                 throw std::runtime_error("Choose a new absolute .etl path for A/V timing");
-            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword);
+            recording.emplace(path, TraceLoggingProviderId(trace), CaptureResourcesKeyword | CaptureCreditTimingKeyword | AVTimingKeyword | 8);
         } else if (traceRequested) {
             GUID id;
             if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");
