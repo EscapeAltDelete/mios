@@ -232,8 +232,7 @@ void Transport::requestKeyframe(uint64_t now, bool idle) {
 bool Transport::next() {
     unsigned packets = 0;
     std::optional<uint64_t> partialVideo;
-    uint64_t partialDeadline = 0, firstFragment = 0, measuredSequence = UINT64_MAX;
-    const bool measureVideo = channel == MIOS_VIDEO && TraceLoggingProviderEnabled(trace, 5, 8);
+    uint64_t partialDeadline = 0;
     for (;;) {
         bool periodic = (++packets & 15) == 0;
         if (!receiver || packets == 1 || periodic)
@@ -248,26 +247,17 @@ bool Transport::next() {
             std::array<unsigned char, 1500> packet;
             int length = recv(datagram, reinterpret_cast<char *>(packet.data()), static_cast<int>(packet.size()), 0);
             if (length > 0) {
-                bool complete = receiver->receive(packet.data(), length);
-                if (measureVideo && receiver->assemblySequence() != measuredSequence) {
-                    measuredSequence = receiver->assemblySequence();
-                    firstFragment = clockNS();
-                }
-                if (complete) {
+                if (receiver->receive(packet.data(), length)) {
                     if (channel == MIOS_VIDEO) {
                         require(receiver->hasExternalStorage(), "Wi-Fi video arrived before packet storage was configured");
                         MIOSWireFrame frame; std::memcpy(&frame, receiver->data(), sizeof frame);
                         bool sequenceGap = lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1;
                         if (receiver->lost || sequenceGap) needKeyframe = true;
                         lastVideo = frame.sequence;
-                        if (TraceLoggingProviderEnabled(trace, 5, 8))
-                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                                TraceLoggingUInt64(frame.sequence, "source_sequence"), TraceLoggingUInt32(frame.bytes, "bytes"),
-                                TraceLoggingUInt32(frame.keyframe, "keyframe"), TraceLoggingUInt8(needKeyframe, "recovery_required"),
-                                TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(receiver->acceptedFragments, "accepted_fragments"),
-                                TraceLoggingUInt64(receiver->abandonedUnits, "abandoned_units"), TraceLoggingUInt64(receiver->missingFragments, "missing_fragments"),
-                                TraceLoggingUInt64(receiver->absentUnits, "absent_units"), TraceLoggingUInt64(receiver->lateFragments, "late_fragments"),
-                                TraceLoggingUInt64(firstFragment, "first_fragment_ns"));
+                        if (TraceLoggingProviderEnabled(trace, 5, 0))
+                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
+                                TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.keyframe, "keyframe"),
+                                TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
                         if (needKeyframe && !frame.keyframe) {
                             uint64_t now = GetTickCount64();
                             if (keyframeRetry.due(now, receiver->lostKeyframe || sequenceGap)) requestKeyframe(now);

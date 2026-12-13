@@ -318,15 +318,6 @@ void App::stream(Preferences prefs) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
-            unsigned index = 0, bytes = 0, candidate = 0, calls = 0;
-            unsigned long long pipe = 0, ssl = 0, socket = 0, ready = 0, idle = 0;
-            if (text.starts_with("MIOS_USB_PIPE ") && sscanf_s(text.c_str(), "MIOS_USB_PIPE %u %u %llu", &index, &bytes, &pipe) == 3)
-                TraceLoggingWrite(trace, "ProbeUsbPipe", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                    TraceLoggingUInt32(index, "index"), TraceLoggingUInt32(bytes, "bytes"), TraceLoggingUInt64(pipe, "pipe_ns"));
-            if (text.starts_with("MIOS_USB_RELAY ") && sscanf_s(text.c_str(), "MIOS_USB_RELAY %u %u %llu %llu %llu %llu %u", &index, &candidate, &ssl, &socket, &ready, &idle, &calls) == 7)
-                TraceLoggingWrite(trace, "ProbeUsbRelay", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                    TraceLoggingUInt32(index, "index"), TraceLoggingUInt32(candidate, "candidate"), TraceLoggingUInt64(ssl, "ssl_ns"),
-                    TraceLoggingUInt64(socket, "socket_ns"), TraceLoggingUInt64(ready, "output_poll_ns"), TraceLoggingUInt64(idle, "other_poll_ns"), TraceLoggingUInt32(calls, "ssl_calls"));
             std::lock_guard lock(errorMutex);
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
@@ -460,39 +451,9 @@ void App::stream(Preferences prefs) {
                 auto offered = std::make_unique<std::vector<Mode>>(available);
                 if (PostMessageW(window, ModesMessage, 0, reinterpret_cast<LPARAM>(offered.get()))) offered.release();
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
-                if (prefs.usb && GetEnvironmentVariableW(L"MIOS_DIAG_BENCH", nullptr, 0)) {
-                    modeMessage[4] = UINT32_MAX;
-                    stream.setTimeout(3000);
-                    stream.write(modeMessage, sizeof modeMessage);
-                    post(L"Connected");
-                    constexpr uint32_t sizes[] = {32768, 131072, 524288, 1048576, 2097152};
-                    std::vector<unsigned char> payload(sizes[4]), expected(sizes[4]);
-                    for (uint32_t i = 0; i < sizes[4]; ++i)
-                        expected[i] = static_cast<unsigned char>((i * 131u + (i >> 8) * 17u) ^ (i >> 3));
-                    for (uint64_t i = 0; i < 20; ++i) {
-                        uint32_t header[2];
-                        uint64_t begin = clockNS();
-                        stream.read(header, sizeof header);
-                        uint64_t body = clockNS();
-                        if (header[0] != i || header[1] != sizes[i % 5]) throw std::runtime_error("Invalid authenticated benchmark header");
-                        stream.read(payload.data(), header[1]);
-                        uint64_t end = clockNS();
-                        if (std::memcmp(payload.data(), expected.data(), header[1])) throw std::runtime_error("Authenticated benchmark payload changed");
-                        TraceLoggingWrite(trace, "ProbeUsbReceipt", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                            TraceLoggingUInt32(header[0], "index"), TraceLoggingUInt32(header[1], "bytes"),
-                            TraceLoggingUInt64(body - begin, "header_ns"), TraceLoggingUInt64(end - body, "payload_ns"));
-                        stream.write(&i, sizeof i);
-                    }
-                    char trailing;
-                    if (stream.read(&trailing, 1, true)) throw std::runtime_error("Unexpected benchmark data");
-                    post(L"USB benchmark complete");
-                    winrt::uninit_apartment();
-                    PostMessageW(window, FinishedMessage, 0, 0);
-                    return;
-                }
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
                 stream.write(modeMessage, sizeof modeMessage);
-                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 8);
+                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
                 video.measure = diagnostics;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
@@ -549,16 +510,13 @@ void App::stream(Preferences prefs) {
                 streaming = true;
                 PostMessageW(window, StreamStartedMessage, 0, 0);
                 uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = 0, frames = 0, bits = 0, encodeNS = 0, outputNS = 0, outputFrames = 0, outputBegin = 0;
-                wchar_t probeCredits[3]{};
-                GetEnvironmentVariableW(L"MIOS_DIAG_CREDITS", probeCredits, 3);
-                const unsigned credits = probeCredits[0] == L'3' ? 3 : 2;
-                MIOSWireFrame pending[3]{};
+                MIOSWireFrame pending[2]{};
                 bool announceFrame = true, gpuPending = false;
                 uint64_t announcedTransform = UINT64_MAX;
                 auto finish = [&]() {
                     if (!gpuPending) return;
                     video.waitForGPU();
-                    const auto &source = pending[decoded % credits];
+                    const auto &source = pending[decoded % 2];
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
                         post(L"Connected");
@@ -566,7 +524,7 @@ void App::stream(Preferences prefs) {
                         uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
                         PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
                     }
-                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
+                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword))
@@ -576,7 +534,7 @@ void App::stream(Preferences prefs) {
                     if (prefs.usb && !disconnect.load()) {
                         uint64_t ackBegin = diagnostics ? clockNS() : 0;
                         stream.write(&decoded, sizeof decoded);
-                        TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
                     }
                     if (diagnostics) {
@@ -599,9 +557,9 @@ void App::stream(Preferences prefs) {
                 auto consume = [&]() {
                     while (!gpuPending) {
                         uint64_t begin = intervalStart ? clockNS() : 0;
-                        if (!video.present(decoded < received ? &pending[decoded % credits] : nullptr)) break;
+                        if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
                         const auto &timing = video.timing;
-                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
@@ -636,7 +594,7 @@ void App::stream(Preferences prefs) {
                     bool modeChanged = false;
                     // Wi-Fi mode changes arrive as keyframes without the worker's pipe boundary.
                     if (!prefs.usb && !explicitBoundary && !announceFrame && received && frame.keyframe) {
-                        const auto &previous = pending[(received - 1) % credits];
+                        const auto &previous = pending[(received - 1) % 2];
                         modeChanged = frame.codec != previous.codec || frame.width != previous.width || frame.height != previous.height ||
                             frame.visible_width != previous.visible_width || frame.visible_height != previous.visible_height ||
                             frame.nominal_fps != previous.nominal_fps;
@@ -661,12 +619,12 @@ void App::stream(Preferences prefs) {
                     uint64_t payloadRead = diagnostics ? clockNS() : 0;
                     uint64_t waitBegin = diagnostics ? clockNS() : 0;
                     if (gpuPending && video.gpuComplete()) finish();
-                    if (received - decoded >= credits) finishReady();
+                    if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
-                    if (received - decoded >= credits) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
-                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"), TraceLoggingUInt8(frame.keyframe != 0, "keyframe"));
+                        TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
                     // Submission can run with displayed still referenced. Only consume() can replace it after the fence.
                     if (!video.submit(frame)) {
                         finishReady();
@@ -674,8 +632,8 @@ void App::stream(Preferences prefs) {
                         finishReady();
                         if (!video.submit(frame)) throw std::runtime_error("Decoder still blocked after consuming its output");
                     }
-                    pending[received++ % credits] = frame;
-                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    pending[received++ % 2] = frame;
+                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
                     consume();
@@ -1878,7 +1836,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             std::filesystem::path path(rawArguments[2]);
             if (!path.is_absolute() || path.extension() != L".etl" || std::filesystem::exists(path))
                 throw std::runtime_error("Choose a new absolute .etl path for A/V timing");
-            recording.emplace(path, TraceLoggingProviderId(trace), CaptureResourcesKeyword | CaptureCreditTimingKeyword | AVTimingKeyword | 8);
+            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword);
         } else if (traceRequested) {
             GUID id;
             if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");

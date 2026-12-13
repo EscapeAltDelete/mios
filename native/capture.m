@@ -105,7 +105,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     NSCondition *condition;
     dispatch_queue_t outputQueue;
     VTCompressionSessionRef session;
-    MIOSEncodeFrame frames[3];
+    MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, visibleWidth, visibleHeight, inFlight, expectedFPS;
     const MIOSNativeDisplay *display;
     uint64_t submitted, completed, acknowledged, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
@@ -136,7 +136,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 }
 - (void)dealloc {
     if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 2; ++i) {
         if (frames[i].source) CFRelease(frames[i].source);
         if (frames[i].encoded) CFRelease(frames[i].encoded);
     }
@@ -161,16 +161,16 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
                 sample ? CMSampleBufferDataIsReady(sample) : 0, pts.flags, (long long)pts.epoch);
             [condition signal]; [condition unlock]; return;
         }
-        if (inFlight == settings->credits || submitting) {
-            if (inFlight == settings->credits) ++skippedCredits; else ++skippedSubmitting;
+        if (inFlight == 2 || submitting) {
+            if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
             [condition unlock]; return;
         }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;
-        if (submitted && timestamp <= frames[(submitted - 1) % settings->credits].wire.presentation_ns) {
+        if (submitted && timestamp <= frames[(submitted - 1) % 2].wire.presentation_ns) {
             error = kCMSampleBufferError_InvalidMediaFormat;
             [condition signal]; [condition unlock]; return;
         }
-        MIOSEncodeFrame *frame = &frames[submitted++ % settings->credits];
+        MIOSEncodeFrame *frame = &frames[submitted++ % 2];
         *frame = (MIOSEncodeFrame){0};
         frame->source = (CMSampleBufferRef)CFRetain(sample);
         frame->wire = (MIOSWireFrame){.magic=MIOS_FRAME_MAGIC, .sequence=sequenceBase + submitted - 1, .presentation_ns=timestamp,
@@ -200,7 +200,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
                 colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
                 if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, transfer);
                 if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
-            } else if (frame->wire.transfer_function != frames[(submitted - 2) % settings->credits].wire.transfer_function) {
+            } else if (frame->wire.transfer_function != frames[(submitted - 2) % 2].wire.transfer_function) {
                 fprintf(stderr, "Display transfer function changed inside the encoded stream\n");
                 colorStatus = kCMSampleBufferError_InvalidMediaFormat;
             }
@@ -246,8 +246,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 - (void)drainOutput {
     for (;;) {
         [condition lock];
-        if (error || completed == submitted || !frames[completed % settings->credits].encoded) { [condition unlock]; return; }
-        MIOSEncodeFrame *frame = &frames[completed % settings->credits];
+        if (error || completed == submitted || !frames[completed % 2].encoded) { [condition unlock]; return; }
+        MIOSEncodeFrame *frame = &frames[completed % 2];
         CMSampleBufferRef sample = frame->encoded;
         frame->encoded = NULL;
         [condition unlock];
@@ -354,7 +354,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         (CGSize){receiver->visibleWidth, height} : (CGSize){display->width, display->height};
     configuration.pixelFormat = sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
-    configuration.imagePoolSize = settings->credits + 1; configuration.includePrivateContent = YES;
+    configuration.imagePoolSize = 3; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
     FigScreenCaptureController *controller = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
     if (!configuration || !controller) { fprintf(stderr, "Native display capture initialization failed\n"); return 1; }
