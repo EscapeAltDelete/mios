@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - tests/compositor_*
+      - native/capabilities.m
       - .github/workflows/compositor.yml
 permissions:
   contents: read

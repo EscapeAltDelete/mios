@@ -102,8 +102,10 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, V
         if (!VTSessionCopySupportedPropertyDictionary(*session, &supported) && supported) {
             for (NSString *key in (__bridge NSDictionary *)supported) {
                 if ([key rangeOfString:@"intra" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                    [key rangeOfString:@"refresh" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                    [key rangeOfString:@"refresh" options:NSCaseInsensitiveSearch].location != NSNotFound) {
                     ++refresh;
+                    fprintf(stderr, "MIOS_REFRESH_KEY %s\n", key.UTF8String);
+                }
             }
         }
         if (supported) CFRelease(supported);
