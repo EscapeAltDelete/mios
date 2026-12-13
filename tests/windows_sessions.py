@@ -82,13 +82,12 @@ def check_layout(window):
     for width in (1140, 800, 1320, 800):
         assert user.MoveWindow(window, 10, 10, width, 640, True)
         frame = bounds(window)
-        for ids in ((150, 152, 101, 104, 100),):
-            controls = [bounds(user.GetDlgItem(window, id)) for id in ids]
-            assert frame.left <= controls[0].left and controls[-1].right <= frame.right
-            assert len({rect.top for rect in controls}) == 1
-            assert all(a.right <= b.left for a, b in zip(controls, controls[1:]))
+        controls = [bounds(user.GetDlgItem(window, id)) for id in (150, 152, 101, 104, 100)]
+        assert frame.left <= controls[0].left and controls[-1].right <= frame.right
+        assert len({rect.top for rect in controls}) == 1
+        assert all(a.right <= b.left for a, b in zip(controls, controls[1:]))
         video = user.FindWindowExW(window, None, "mios.video", None)
-        assert bounds(video).top == bounds(user.GetDlgItem(window, 100)).bottom
+        assert bounds(video).top == controls[-1].bottom
         assert all(not user.GetDlgItem(window, id) for id in (102, 103, 105, 106))
     assert user.PostMessageW(window, 0x111, 101, 0)  # Settings
     settings = wait_for(lambda: user.FindWindowExW(None, None, "mios.settings", None))
@@ -159,7 +158,7 @@ with socketserver.TCPServer(("127.0.0.1", 27015), Mux) as mux:
                 assert user.IsWindowVisible(second) and user.IsWindowVisible(third)
                 assert user.PostMessageW(second, 0x10, 0, 0) and user.PostMessageW(third, 0x10, 0, 0)
                 assert process.wait(timeout=max(0.1, deadline - time.monotonic())) == 0
-                print("Independent windows, performance layout, settings, resizing, and selected-device routing passed")
+                print("Independent windows, performance layout, settings, resizing, fullscreen, and selected-device routing passed")
             finally:
                 if process.poll() is None:
                     process.kill()

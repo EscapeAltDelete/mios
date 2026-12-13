@@ -69,11 +69,13 @@ inline unsigned sourceRotation(uint64_t transform) {
     throw std::runtime_error("Unverified source orientation: " + std::to_string(transform));
 }
 
+inline constexpr auto nativeSourceColour = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+
 inline DXGI_COLOR_SPACE_TYPE sourceColourSpace(const MIOSWireFrame &frame) {
     if (frame.color_primaries != 1 || frame.ycbcr_matrix != 1 || frame.full_range ||
         (frame.transfer_function != 1 && frame.transfer_function != 13))
         throw std::runtime_error("Unsupported source colour metadata");
-    return DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+    return nativeSourceColour;
 }
 
 struct DisplaySettings {
@@ -98,7 +100,6 @@ class Video {
     ComPtr<ID3D11VideoProcessorOutputView> destination;
     ComPtr<ID3D11Texture2D> inputTexture;
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputViews;
-    DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
@@ -143,7 +144,7 @@ class Video {
 #endif
         videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
         videoContext->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, inputColour);
+        videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, nativeSourceColour);
         videoContext->VideoProcessorSetOutputColorSpace1(processor.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         D3D11_VIDEO_COLOR black{};
         black.RGBA.A = 1;
@@ -286,11 +287,7 @@ public:
         if (output->color_primaries != expected->color_primaries || output->color_trc != expected->transfer_function ||
             output->colorspace != expected->ycbcr_matrix || output->color_range != AVCOL_RANGE_MPEG)
             throw std::runtime_error("Decoded colour metadata does not match its source");
-        auto colour = sourceColourSpace(*expected);
-        if (inputColour != colour) {
-            inputColour = colour;
-            if (processor) videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, inputColour);
-        }
+        sourceColourSpace(*expected);
         av_frame_unref(displayed.get()); displayed.swap(output);
         displayedTransform = expected->transform_flags;
         render(displayed.get(), displayedTransform, true);

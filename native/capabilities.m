@@ -29,14 +29,15 @@ const MIOSNativeDisplay *nativeDisplay(void) {
 }
 
 NSDictionary *encoderProperties(unsigned width, unsigned height, NSNumber *fps, NSNumber *bitrate, bool hevc) {
-    NSMutableDictionary *properties = [@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
+    NSDictionary *base = @{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:fps,
         (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:fps,
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:bitrate,
-        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)} mutableCopy];
+        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)};
     unsigned codedWidth = MIOSCodedDimension(width), codedHeight = MIOSCodedDimension(height);
-    if (codedWidth == width && codedHeight == height) return properties;
+    if (codedWidth == width && codedHeight == height) return base;
+    NSMutableDictionary *properties = [base mutableCopy];
     // Pad odd dimensions instead of stretching or dropping native edge pixels.
     properties[(__bridge NSString *)kVTCompressionPropertyKey_PixelTransferProperties] = @{(__bridge NSString *)kVTPixelTransferPropertyKey_ScalingMode:(__bridge NSString *)kVTScalingMode_Letterbox,
         (__bridge NSString *)kVTPixelTransferPropertyKey_DestinationCleanAperture:@{

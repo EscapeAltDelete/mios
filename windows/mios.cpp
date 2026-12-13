@@ -8,9 +8,8 @@
 #include <ws2tcpip.h>
 #include <commctrl.h>
 #include <dwmapi.h>
-#include <shlobj.h>
+#include <shellapi.h>
 #include <uxtheme.h>
-#include <TraceLoggingProvider.h>
 #include <cmath>
 #include <tuple>
 #include <winrt/Windows.Data.Json.h>
@@ -216,8 +215,7 @@ struct App {
     DWORD zoomDistance = 0;
     uint64_t wheelDeadline = 0;
     unsigned controlRetries = 0, audioRetries = 0;
-    std::wstring videoStatus = L"Ready to connect";
-    std::wstring controlStatus, streamStats, captureStats;
+    std::wstring videoStatus, controlStatus, streamStats, captureStats;
 
     App(Sessions &owner, size_t id, Preferences prefs, bool primary):
         sessions(owner), sessionNumber(id), saveDefaults(primary), preferences(std::move(prefs)) {}
@@ -1029,8 +1027,7 @@ void App::showUSBDevices() {
     if (!previous && usbDevices.size() == 1) previous = usbDevices.front();
     selectChoice(choice, previous);
     if (!running && SendMessageW(GetDlgItem(window, QuickTransport), CB_GETCURSEL, 0, 0) == 0) {
-        setStatus(!usbError.empty() ? usbError.c_str() :
-            usbDevices.empty() ? L"No USB devices found." : L"");
+        setStatus(!usbError.empty() ? usbError : usbDevices.empty() ? L"No USB devices found." : L"");
     }
 }
 
@@ -1491,7 +1488,7 @@ void App::layoutSettings() {
 void App::showSettings() {
     if (!settings) {
         int dpi = static_cast<int>(GetDpiForWindow(window)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
-        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", L"", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", (sessionTitle() + L" · Settings").c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(550), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!settings) throw std::runtime_error("Create settings window failed");
         settingsFont = windowFont(settings);
@@ -1525,7 +1522,6 @@ void App::showSettings() {
         selectChoice(field(AspectField), preferences.stretch ? 1 : 0);
         fillModes(); layoutSettings(); theme();
     }
-    SetWindowTextW(settings, (sessionTitle() + L" · Settings").c_str());
     ShowWindow(settings, SW_SHOW); SetForegroundWindow(settings);
 }
 
@@ -1556,7 +1552,7 @@ void App::layoutPerformance() {
 void App::showPerformance() {
     if (!performance) {
         const int dpi = static_cast<int>(GetDpiForWindow(window));
-        performance = CreateWindowExW(WS_EX_TOOLWINDOW, L"mios.performance", L"", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        performance = CreateWindowExW(WS_EX_TOOLWINDOW, L"mios.performance", (sessionTitle() + L" · Performance").c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(530, dpi, 96), MulDiv(570, dpi, 96), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!performance) throw std::runtime_error("Create performance window failed");
         performanceFont = windowFont(performance);
@@ -1565,7 +1561,6 @@ void App::showPerformance() {
         layoutPerformance();
         theme();
     }
-    SetWindowTextW(performance, (sessionTitle() + L" · Performance").c_str());
     ShowWindow(performance, SW_SHOWNORMAL);
     SetForegroundWindow(performance);
 }
