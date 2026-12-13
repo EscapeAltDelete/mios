@@ -7,8 +7,6 @@
 #error The capture program must identify its source commit.
 #endif
 
-unsigned miosBurstTrial;
-
 extern int exportCapabilities(NSString *cachePath);
 extern int readInitialMode(MIOSWireMode *);
 extern int serveAudio(void);
@@ -30,12 +28,6 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --audio | --input\n"); return 2;
         }
         NSString *cache = argc == 3 ? [NSString stringWithUTF8String:argv[2]] : nil;
-        if (cache) {
-            NSString *state = [cache stringByDeletingLastPathComponent];
-            NSString *chosen = [NSString stringWithContentsOfFile:[state stringByAppendingPathComponent:@"burst-trial"] encoding:NSASCIIStringEncoding error:NULL];
-            miosBurstTrial = (unsigned)MAX(0, MIN(4, chosen.intValue));
-            cache = [state stringByAppendingPathComponent:@"burst-trial.plist"];
-        }
         if (writeAll(MIOS_CAPTURE_READY, sizeof MIOS_CAPTURE_READY - 1) || exportCapabilities(cache)) return 1;
         MIOSWireMode mode;
         int initial = readInitialMode(&mode);
