@@ -15,12 +15,14 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode, VTComp
 typedef enum { MIOSReadCommand, MIOSReadMode, MIOSReadClock } MIOSControlKind;
 typedef union { uint64_t word; MIOSWireMode mode; } MIOSControlData;
 typedef struct {
+    unsigned credits;
     MIOSControlData incoming;
     MIOSControlKind pending;
     size_t used;
 } MIOSControlState;
 
 typedef struct {
+    unsigned credits;
     unsigned height, fps, bitrate;
     bool hevc, reconfigure;
     _Atomic(bool) diagnostics;

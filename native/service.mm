@@ -320,6 +320,22 @@ struct VideoDatagrams {
     }
 };
 
+struct UsbProbeTiming {
+    uint64_t ssl = 0, socket = 0, writable = 0, other = 0, started = 0;
+    unsigned calls = 0;
+};
+static uint64_t usbProbeNow() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static long usbProbeSocket(BIO *bio, int operation, const char *, size_t, int, long, int result, size_t *) {
+    if ((operation & ~BIO_CB_RETURN) == BIO_CB_WRITE) {
+        const int saved = errno;
+        auto *timing = reinterpret_cast<UsbProbeTiming *>(BIO_get_callback_arg(bio));
+        if (operation & BIO_CB_RETURN) timing->socket += usbProbeNow() - timing->started;
+        else timing->started = usbProbeNow();
+        errno = saved;
+    }
+    return result;
+}
+
 static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls, NSString *state) {
     int pipes[3][2];
     for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
@@ -346,6 +362,20 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     size_t sent = 0, written = 0;
     bool outputOpen = true, errorsOpen = true, networkOpen = true;
     bool finishInput = false, relayDiagnostics = false, statusLineOpen = false;
+    NSString *usbProbe = channel == MIOS_VIDEO && !dtls ?
+        [NSString stringWithContentsOfFile:[state stringByAppendingPathComponent:@"targeted-benchmark"] encoding:NSASCIIStringEncoding error:NULL] : nil;
+    const bool directProbe = usbProbe.intValue == 1;
+    UsbProbeTiming probeTiming;
+    bool benchmark = false;
+    std::array<char, 192> benchmarkStatus{};
+    unsigned benchmarkStatusLength = 0;
+    auto writeRecord = [&] {
+        uint64_t begin = benchmark ? usbProbeNow() : 0;
+        int count = SSL_write(tls, outgoing.bytes.data() + sent, static_cast<int>(outgoing.size - sent));
+        if (count > 0) sent += static_cast<size_t>(count);
+        else require(SSL_get_error(tls, count) == SSL_ERROR_WANT_READ || SSL_get_error(tls, count) == SSL_ERROR_WANT_WRITE, "Write native service record");
+        if (benchmark) { probeTiming.ssl += usbProbeNow() - begin; ++probeTiming.calls; }
+    };
     unsigned formatRemaining = channel == MIOS_VIDEO ? sizeof MIOS_CAPTURE_READY - 1 + sizeof(MIOSWireCapabilities) :
         channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
     std::unique_ptr<SecureRTP> security;
@@ -364,7 +394,10 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 {input, static_cast<short>(written < incoming.size() ? POLLOUT : 0), 0},
                 {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0},
                 {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0}, {signalRead, POLLIN, 0}};
+            uint64_t waitBegin = benchmark ? usbProbeNow() : 0;
             int ready = SSL_pending(tls) && incoming.size() == written ? 1 : poll(fds, 5, -1);
+            if (benchmark && ready >= 0)
+                (sent < outgoing.size ? probeTiming.writable : probeTiming.other) += usbProbeNow() - waitBegin;
             if (ready < 0 && errno == EINTR) { if (terminateService) { networkOpen = false; break; } continue; }
             require(ready >= 0, "Wait for native service I/O");
             if (fds[4].revents) {
@@ -383,6 +416,29 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         else {
                             require(!finishInput, "Input after service shutdown");
                             auto begin = requests.begin() + sizeof request;
+                            if (usbProbe && !benchmark && request.size == 5 * sizeof(uint64_t)) {
+                                uint64_t command, sentinel;
+                                std::memcpy(&command, &*begin, sizeof command);
+                                std::memcpy(&sentinel, &*(begin + 4 * sizeof(uint64_t)), sizeof sentinel);
+                                if (command == MIOS_CONSUMER_MODE && sentinel == UINT32_MAX) {
+                                    benchmark = true;
+                                    BIO *socketBio = SSL_get_wbio(tls);
+                                    BIO_set_callback_arg(socketBio, reinterpret_cast<char *>(&probeTiming));
+                                    BIO_set_callback_ex(socketBio, usbProbeSocket);
+                                }
+                            } else if (benchmark && request.size == sizeof(uint64_t)) {
+                                uint64_t index;
+                                std::memcpy(&index, &*begin, sizeof index);
+                                require(index < 20 && !benchmarkStatusLength, "Invalid probe frame receipt");
+                                int length = std::snprintf(benchmarkStatus.data(), benchmarkStatus.size(),
+                                    "MIOS_USB_RELAY %u %u %llu %llu %llu %llu %u\n",
+                                    static_cast<unsigned>(index), static_cast<unsigned>(directProbe),
+                                    static_cast<unsigned long long>(probeTiming.ssl), static_cast<unsigned long long>(probeTiming.socket),
+                                    static_cast<unsigned long long>(probeTiming.writable), static_cast<unsigned long long>(probeTiming.other), probeTiming.calls);
+                                require(length > 0 && static_cast<size_t>(length) < benchmarkStatus.size(), "Format probe telemetry");
+                                benchmarkStatusLength = static_cast<unsigned>(length);
+                                probeTiming = {};
+                            }
                             if (dtls && channel == MIOS_VIDEO) workerControl.insert(workerControl.end(), begin, begin + request.size);
                             else {
                                 // The existing audio clock request also opts in to relay diagnostics.
@@ -407,10 +463,10 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                     }
                 } else if (SSL_get_error(tls, count) != SSL_ERROR_WANT_READ && SSL_get_error(tls, count) != SSL_ERROR_WANT_WRITE) { networkOpen = false; break; }
             }
-            if (sent < outgoing.size) {
-                int count = SSL_write(tls, outgoing.bytes.data() + sent, static_cast<int>(outgoing.size - sent));
-                if (count > 0) sent += static_cast<size_t>(count);
-                else require(SSL_get_error(tls, count) == SSL_ERROR_WANT_READ || SSL_get_error(tls, count) == SSL_ERROR_WANT_WRITE, "Write native service record");
+            if (sent < outgoing.size) writeRecord();
+            if (sent == outgoing.size && benchmarkStatusLength && !statusLineOpen) {
+                outgoing.copy(MIOS_STATUS, benchmarkStatus.data(), benchmarkStatusLength);
+                sent = 0; benchmarkStatusLength = 0;
             }
             if (fds[1].revents & (POLLOUT | POLLERR)) {
                 ssize_t count = write(input, incoming.data() + written, incoming.size() - written);
@@ -430,6 +486,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 if (!assemble) {
                     if (index == 3) statusLineOpen = bytes[count - 1] != '\n';
                     outgoing.finish(index == 3 ? MIOS_STATUS : MIOS_DATA, static_cast<unsigned>(count));
+                    if (index == 2 && benchmark && directProbe) writeRecord();
                     continue;
                 }
                 unsigned at = 0;
@@ -507,6 +564,10 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
             }
         }
     } catch (...) { networkOpen = false; }
+    if (benchmark) {
+        BIO_set_callback_ex(SSL_get_wbio(tls), nullptr);
+        BIO_set_callback_arg(SSL_get_wbio(tls), nullptr);
+    }
     if (terminateService) networkOpen = false;
     if (input >= 0) close(input);
     close(output); close(errors);
