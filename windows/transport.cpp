@@ -254,10 +254,13 @@ bool Transport::next() {
                         bool sequenceGap = lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1;
                         if (receiver->lost || sequenceGap) needKeyframe = true;
                         lastVideo = frame.sequence;
-                        if (TraceLoggingProviderEnabled(trace, 5, 0))
-                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
-                                TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.keyframe, "keyframe"),
-                                TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
+                        if (TraceLoggingProviderEnabled(trace, 5, 8))
+                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingKeyword(8),
+                                TraceLoggingUInt64(frame.sequence, "source_sequence"), TraceLoggingUInt32(frame.bytes, "bytes"),
+                                TraceLoggingUInt32(frame.keyframe, "keyframe"), TraceLoggingUInt8(needKeyframe, "recovery_required"),
+                                TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(receiver->acceptedFragments, "accepted_fragments"),
+                                TraceLoggingUInt64(receiver->abandonedUnits, "abandoned_units"), TraceLoggingUInt64(receiver->missingFragments, "missing_fragments"),
+                                TraceLoggingUInt64(receiver->absentUnits, "absent_units"), TraceLoggingUInt64(receiver->lateFragments, "late_fragments"));
                         if (needKeyframe && !frame.keyframe) {
                             uint64_t now = GetTickCount64();
                             if (keyframeRetry.due(now, receiver->lostKeyframe || sequenceGap)) requestKeyframe(now);
