@@ -15,7 +15,6 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode, VTComp
 typedef enum { MIOSReadCommand, MIOSReadMode, MIOSReadClock } MIOSControlKind;
 typedef union { uint64_t word; MIOSWireMode mode; } MIOSControlData;
 typedef struct {
-    unsigned credits;
     MIOSControlData incoming;
     MIOSControlKind pending;
     size_t used;

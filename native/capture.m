@@ -354,7 +354,7 @@ int captureSession(MIOSCaptureSettings *settings) {
         (CGSize){receiver->visibleWidth, height} : (CGSize){display->width, display->height};
     configuration.pixelFormat = sourceFormat;
     // Keep spare producer storage independent of downstream frame credits.
-    configuration.imagePoolSize = 3; configuration.includePrivateContent = YES;
+    configuration.imagePoolSize = settings->credits + 1; configuration.includePrivateContent = YES;
     configuration.minFrameInterval = CMTimeMake(1, (int32_t)fps); configuration.clientName = @"mios";
     FigScreenCaptureController *controller = [NSClassFromString(@"FigScreenCaptureController") screenCaptureControllerWithCaptureConfiguration:configuration];
     if (!configuration || !controller) { fprintf(stderr, "Native display capture initialization failed\n"); return 1; }

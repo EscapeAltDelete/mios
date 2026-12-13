@@ -163,6 +163,7 @@ public:
     std::vector<unsigned char> frame;
     uint16_t firstPacket = 0;
     size_t fragments() const { return received.size(); }
+    uint64_t assemblySequence() const { return initialized ? sourceSequence : UINT64_MAX; }
     std::optional<uint64_t> incompleteSequence() const {
         return initialized && count < received.size() ? std::optional{sourceSequence} : std::nullopt;
     }

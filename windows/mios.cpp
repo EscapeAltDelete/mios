@@ -846,15 +846,6 @@ void App::audioStream(Preferences prefs) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
-            unsigned index = 0, bytes = 0, candidate = 0, calls = 0;
-            unsigned long long pipe = 0, ssl = 0, socket = 0, ready = 0, idle = 0;
-            if (text.starts_with("MIOS_USB_PIPE ") && sscanf_s(text.c_str(), "MIOS_USB_PIPE %u %u %llu", &index, &bytes, &pipe) == 3)
-                TraceLoggingWrite(trace, "ProbeUsbPipe", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                    TraceLoggingUInt32(index, "index"), TraceLoggingUInt32(bytes, "bytes"), TraceLoggingUInt64(pipe, "pipe_ns"));
-            if (text.starts_with("MIOS_USB_RELAY ") && sscanf_s(text.c_str(), "MIOS_USB_RELAY %u %u %llu %llu %llu %llu %u", &index, &candidate, &ssl, &socket, &ready, &idle, &calls) == 7)
-                TraceLoggingWrite(trace, "ProbeUsbRelay", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                    TraceLoggingUInt32(index, "index"), TraceLoggingUInt32(candidate, "candidate"), TraceLoggingUInt64(ssl, "ssl_ns"),
-                    TraceLoggingUInt64(socket, "socket_ns"), TraceLoggingUInt64(ready, "output_poll_ns"), TraceLoggingUInt64(idle, "other_poll_ns"), TraceLoggingUInt32(calls, "ssl_calls"));
             constexpr std::string_view prefix = "MIOS_AUDIO_SEND_ERROR ";
             if (text.starts_with(prefix) && TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword)) {
                 auto values = JsonObject::Parse(widen(text.substr(prefix.size())));
