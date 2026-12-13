@@ -6,15 +6,9 @@ vertex float4 vertexMain(uint id [[vertex_id]]) {
 }
 
 fragment float4 fragmentMain(float4 at [[position]],constant uint4 &params [[buffer(0)]]) {
-    float2 position=at.xy/float2(params.xy)*float2(8,6);
-    uint2 cell=uint2(position);
-    float2 within=fract(position);
-    uint index=cell.y*8+cell.x;
-    uint word=index<16 ? params.w : index<32 ? params.z : params.z^65535;
-    if (all(abs(within-.5)<.2)) {
-        float bit=float((word>>(index%16))&1);
-        return float4(bit,bit,bit,1);
-    }
-    float shade=.42+.32*sin(float(params.z)*.2+float(cell.x)*.54+float(cell.y)*.45);
-    return float4(shade,.7-shade*.3,.8-shade*.6,1);
+    uint2 pixel=uint2(at.xy)+uint2(4,2)*params.z;
+    uint detail=((pixel.x*17+pixel.y*83)^((pixel.x>>3)*71+(pixel.y>>3)*29)) & 127;
+    float shade=float(32+detail+((pixel.x/72+pixel.y/64)&1)*64)/255.0;
+    float accent=float(((pixel.x/48)^(pixel.y/32))&3)*0.07;
+    return float4(shade+accent,shade*.82+.07,shade*.77+.15-accent*.5,1);
 }
