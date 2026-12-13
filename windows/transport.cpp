@@ -187,9 +187,11 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             uint32_t port = 0; rawRead(&port, sizeof port); require(port > 0 && port <= 65535, "Invalid authenticated DTLS port");
             datagram = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); require(datagram != INVALID_SOCKET, "Create media datagram socket failed");
             if (requested == MIOS_VIDEO) {
-                constexpr int receiveBuffer = 512 * 1024;
+                const int receiveBuffer = GetEnvironmentVariableW(L"MIOS_WIFI_BUFFER_PROBE", nullptr, 0) ? 2 * 1024 * 1024 : 512 * 1024;
                 if (setsockopt(datagram, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&receiveBuffer), sizeof receiveBuffer) == SOCKET_ERROR)
                     throw std::runtime_error("Set video datagram receive capacity failed: socket error " + std::to_string(WSAGetLastError()));
+                TraceLoggingWrite(trace, "WifiSocketCapacity", TraceLoggingLevel(5), TraceLoggingKeyword(8),
+                    TraceLoggingUInt32(receiveBuffer, "requested"), TraceLoggingInt32(datagramReceiveCapacity(), "actual"));
             }
             endpoint.sin_port = htons(static_cast<u_short>(port)); require(connect(datagram, reinterpret_cast<sockaddr *>(&endpoint), sizeof endpoint) == 0, "Connect DTLS media failed");
             udpReady.reset(WSACreateEvent());
@@ -232,7 +234,8 @@ void Transport::requestKeyframe(uint64_t now, bool idle) {
 bool Transport::next() {
     unsigned packets = 0;
     std::optional<uint64_t> partialVideo;
-    uint64_t partialDeadline = 0;
+    uint64_t partialDeadline = 0, firstFragment = 0, measuredSequence = UINT64_MAX, readiness = 0;
+    const bool measureVideo = channel == MIOS_VIDEO && TraceLoggingProviderEnabled(trace, 5, 8);
     for (;;) {
         bool periodic = (++packets & 15) == 0;
         if (!receiver || packets == 1 || periodic)
@@ -247,17 +250,28 @@ bool Transport::next() {
             std::array<unsigned char, 1500> packet;
             int length = recv(datagram, reinterpret_cast<char *>(packet.data()), static_cast<int>(packet.size()), 0);
             if (length > 0) {
-                if (receiver->receive(packet.data(), length)) {
+                bool complete = receiver->receive(packet.data(), length);
+                if (measureVideo && receiver->assemblySequence() != measuredSequence) {
+                    measuredSequence = receiver->assemblySequence();
+                    firstFragment = clockNS(); readiness = 0;
+                }
+                if (complete) {
                     if (channel == MIOS_VIDEO) {
                         require(receiver->hasExternalStorage(), "Wi-Fi video arrived before packet storage was configured");
                         MIOSWireFrame frame; std::memcpy(&frame, receiver->data(), sizeof frame);
                         bool sequenceGap = lastVideo != UINT64_MAX && frame.sequence != lastVideo + 1;
                         if (receiver->lost || sequenceGap) needKeyframe = true;
                         lastVideo = frame.sequence;
-                        if (TraceLoggingProviderEnabled(trace, 5, 0))
-                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
-                                TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.keyframe, "keyframe"),
-                                TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
+                        if (TraceLoggingProviderEnabled(trace, 5, 8))
+                            TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingKeyword(8),
+                                TraceLoggingUInt64(frame.sequence, "source_sequence"), TraceLoggingUInt32(frame.bytes, "bytes"),
+                                TraceLoggingUInt32(frame.keyframe, "keyframe"), TraceLoggingUInt8(needKeyframe, "recovery_required"),
+                                TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(receiver->acceptedFragments, "accepted_fragments"),
+                                TraceLoggingUInt64(receiver->abandonedUnits, "abandoned_units"), TraceLoggingUInt64(receiver->missingFragments, "missing_fragments"),
+                                TraceLoggingUInt64(receiver->absentUnits, "absent_units"), TraceLoggingUInt64(receiver->lateFragments, "late_fragments"),
+                                TraceLoggingUInt64(firstFragment, "first_fragment_ns"),
+                                TraceLoggingUInt64(readiness, "udp_ready_wait_ns"),
+                                TraceLoggingUInt64(receiver->reorderedFragments, "reordered_fragments"));
                         if (needKeyframe && !frame.keyframe) {
                             uint64_t now = GetTickCount64();
                             if (keyframeRetry.due(now, receiver->lostKeyframe || sequenceGap)) requestKeyframe(now);
@@ -308,7 +322,9 @@ bool Transport::next() {
                     if (retryDeadline) timeout = std::min(timeout, static_cast<DWORD>(retryDeadline > now ? retryDeadline - now : 0));
                     if (partialDeadline) timeout = std::min(timeout, static_cast<DWORD>(partialDeadline > now ? partialDeadline - now : 0));
                 }
+                uint64_t beforeWait = measureVideo && firstFragment ? clockNS() : 0;
                 DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
+                if (beforeWait && event == WAIT_OBJECT_0 + 2) readiness += clockNS() - beforeWait;
                 if (event == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
                 if (event == WAIT_OBJECT_0 + a) { onActivity(); continue; }
                 if (event == WAIT_OBJECT_0 + c) { onCompletion(); continue; }
