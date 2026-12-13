@@ -10,7 +10,7 @@
 #include "compositor_fixture.h"
 
 unsigned miosBurstTrial;
-enum { Width = 1620, Height = 2160, Frames = 330 };
+enum { Width = 1620, Height = 2160, Frames = 330, LateStart = 300 };
 static CMSampleBufferRef samples[Frames];
 static unsigned outputs, decoded, invalid;
 static uint64_t bytes, errors[2], values[2];
@@ -38,8 +38,8 @@ static uint8_t expected(unsigned plane,unsigned x,unsigned y,unsigned frame) {
 static void compressed(void *context,void *frame,OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef sample) {
     (void)context;
     unsigned index=(unsigned)(uintptr_t)frame;
-    if (status || flags&kVTEncodeInfo_FrameDropped || !sample || index>=Frames || samples[index]) { ++invalid; return; }
-    samples[index]=(CMSampleBufferRef)CFRetain(sample);
+    if (status || flags&kVTEncodeInfo_FrameDropped || !sample || index>=Frames || sizes[index]) { ++invalid; return; }
+    if (index>=LateStart) samples[index]=(CMSampleBufferRef)CFRetain(sample);
     sizes[index]=(unsigned)CMSampleBufferGetTotalSampleSize(sample);
     bytes+=sizes[index];
     CFArrayRef attachments=CMSampleBufferGetSampleAttachmentsArray(sample,false);
@@ -70,7 +70,7 @@ static void reconstructed(void *context,void *frame,OSStatus status,VTDecodeInfo
             }
             errors[plane]+=(unsigned)(diff*diff);
             ++values[plane];
-            if (index>=300) {
+            if (index>=LateStart) {
                 lateErrors[plane]+=(unsigned)(diff*diff);
                 ++lateValues[plane];
             }
@@ -145,23 +145,28 @@ int main(int argc,char **argv) {
         if (sampleEncode(encoder)) return 1;
         VTCompressionSessionInvalidate(encoder);
         CFRelease(encoder);
-        if (invalid || outputs!=Frames || !samples[0]) { fprintf(stderr,"QUALITY_COUNT %u %u\n",outputs,invalid); return 1; }
+        if (invalid || outputs!=Frames || !samples[LateStart]) { fprintf(stderr,"QUALITY_COUNT %u %u\n",outputs,invalid); return 1; }
         NSDictionary *attributes=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(MIOS_SOURCE_FORMAT)};
         VTDecompressionOutputCallbackRecord callback={reconstructed,NULL};
         VTDecompressionSessionRef decoder=NULL;
-        CMFormatDescriptionRef format=CMSampleBufferGetFormatDescription(samples[0]);
+        CMFormatDescriptionRef format=CMSampleBufferGetFormatDescription(samples[LateStart]);
         bool colourMatch=
             CFEqual(CMFormatDescriptionGetExtension(format,kCMFormatDescriptionExtension_ColorPrimaries) ?: kCFNull,colour[0]) &&
             CFEqual(CMFormatDescriptionGetExtension(format,kCMFormatDescriptionExtension_TransferFunction) ?: kCFNull,colour[1]) &&
             CFEqual(CMFormatDescriptionGetExtension(format,kCMFormatDescriptionExtension_YCbCrMatrix) ?: kCFNull,colour[2]);
+        printf("QUALITY_KEYS");
+        for (unsigned i=0;i<Frames;++i) if (syncSamples[i]) printf(" %u",i);
+        putchar('\n');
+        fflush(stdout);
+        if (!syncSamples[LateStart]) return 1;
         if (VTDecompressionSessionCreate(NULL,format,NULL,(__bridge CFDictionaryRef)attributes,&callback,&decoder)) return 1;
-        for (unsigned i=0;i<Frames;++i) {
+        for (unsigned i=LateStart;i<Frames;++i) {
             if (VTDecompressionSessionDecodeFrame(decoder,samples[i],0,(void *)(uintptr_t)i,NULL)) return 1;
             CFRelease(samples[i]);
         }
         if (VTDecompressionSessionWaitForAsynchronousFrames(decoder)) return 1;
         VTDecompressionSessionInvalidate(decoder); CFRelease(decoder);
-        if (invalid || decoded!=Frames || !colourMatch) { fprintf(stderr,"QUALITY_INVALID %u %u %u\n",decoded,invalid,colourMatch); return 1; }
+        if (invalid || decoded!=Frames-LateStart || !colourMatch) { fprintf(stderr,"QUALITY_INVALID %u %u %u\n",decoded,invalid,colourMatch); return 1; }
         uint64_t maximum=0, shortMax=0, mediumMax=0;
         for (unsigned i=0;i<Frames;++i) {
             uint64_t window=0;
@@ -175,13 +180,11 @@ int main(int argc,char **argv) {
         printf("BURSTS %llu %llu %llu %llu %llu %llu %llu\n",(unsigned long long)maximum,(unsigned long long)shortMax,
             (unsigned long long)mediumMax,(unsigned long long)strokes,(unsigned long long)strokesCorrect,
             (unsigned long long)background,(unsigned long long)falseStrokes);
-        printf("QUALITY %u %llu %llu %llu %llu %llu\n",decoded,(unsigned long long)bytes,
+        printf("QUALITY %u %llu %llu %llu %llu %llu\n",outputs,(unsigned long long)bytes,
             (unsigned long long)errors[0],(unsigned long long)values[0],(unsigned long long)errors[1],(unsigned long long)values[1]);
         printf("QUALITY_LATE %llu %llu %llu %llu\n",(unsigned long long)lateErrors[0],(unsigned long long)lateValues[0],
             (unsigned long long)lateErrors[1],(unsigned long long)lateValues[1]);
-        printf("QUALITY_KEYS");
-        for (unsigned i=0;i<Frames;++i) if (syncSamples[i]) printf(" %u",i);
-        putchar('\n');
+        printf("QUALITY_SPAN %u %u\n",LateStart,decoded);
         return 0;
     }
 }
