@@ -350,16 +350,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
         channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
     std::unique_ptr<SecureRTP> security;
     std::unique_ptr<RTPSender> sender;
-    if (dtls) {
-        const bool largeVideo = channel == MIOS_VIDEO && [NSFileManager.defaultManager
-            fileExistsAtPath:[state stringByAppendingPathComponent:@"wifi-large-probe"]];
-        if (largeVideo) {
-            const int enabled = 1;
-            require(setsockopt(udp, IPPROTO_IP, IP_DONTFRAG, &enabled, sizeof enabled) == 0, "Require unfragmented video datagrams");
-        }
-        security = std::make_unique<SecureRTP>(dtls, true);
-        sender = std::make_unique<RTPSender>(*security, largeVideo);
-    }
+    if (dtls) { security = std::make_unique<SecureRTP>(dtls, true); sender = std::make_unique<RTPSender>(*security); }
     const auto sendBatch = dtls && channel == MIOS_VIDEO ?
         reinterpret_cast<SendUDPBatch>(dlsym(RTLD_DEFAULT, "sendmsg_x")) : nullptr;
     std::unique_ptr<VideoDatagrams> datagrams(sendBatch ? new VideoDatagrams : nullptr);
