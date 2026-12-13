@@ -34,7 +34,8 @@ edit("        uint64_t returned = settings->diagnostics ? nowNS() : 0;", """    
 edit("    frame->wire.encode_end_ns = nowNS();", """    frame->wire.encode_end_ns = nowNS();
     if (frame->observation) frame->observation->output=frame->wire.encode_end_ns;""")
 edit("        int exportError = exportAccessUnit(sample, &frame->wire);", """        if (frame->observation) frame->observation->exported=nowNS();
-        int exportError = exportAccessUnit(sample, &frame->wire);""")
+        (void)exportAccessUnit;
+        int exportError=0;""")
 edit("        } else ++completed;","        } else { ++completed; acknowledged=completed; }")
 edit("    OSStatus status = VTCompressionSessionCreate(", """    uint64_t phase=nowNS();
     OSStatus listStatus=0;

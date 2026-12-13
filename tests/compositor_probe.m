@@ -105,7 +105,9 @@ int main(int argc,char **argv) {
         if (pipe(control) || dup2(control[0],STDIN_FILENO)<0) return 2;
         close(control[0]);
         signal(SIGPIPE,SIG_IGN);
+        uint64_t displayStarted=fixtureNow();
         const MIOSNativeDisplay *display=nativeDisplay();
+        fprintf(stderr,"DISPLAY %llu\n",(unsigned long long)(fixtureNow()-displayStarted));
         if (!display) return 2;
         MIOSCaptureSettings settings={.height=display->height,.fps=display->maximumFPS,.bitrate=41000000,.hevc=hevc};
         const int writer=control[1];
@@ -135,6 +137,14 @@ int main(int argc,char **argv) {
                 (unsigned long long)o->mark,presented,rendered,(unsigned long long)timestamp,(unsigned long long)done,
                 o->credits,(unsigned)o->busy,(unsigned)o->asynchronous);
         }
+        unsigned renderedRecords=0,presentedRecords=0,lastObserved=0;
+        for (unsigned number=1;number<FixtureSize;++number) {
+            uint64_t ready=atomic_load(&fixtureData.frames[number].gpuEnd), shown=atomic_load(&fixtureData.frames[number].presented);
+            if (ready) ++renderedRecords;
+            if (shown) ++presentedRecords;
+            if (ready || shown) lastObserved=number;
+        }
+        fprintf(stderr,"REFERENCE %u %u %u\n",lastObserved,renderedRecords,presentedRecords);
         fprintf(stderr,"POOL unique=%u\n",surfaceCount);
         if (!createOnly) {
             notify_cancel(activeToken); notify_cancel(nonceToken); notify_cancel(gpuToken); notify_cancel(presentToken);
