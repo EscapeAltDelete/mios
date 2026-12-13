@@ -99,7 +99,7 @@ class Video {
     ComPtr<ID3D11Texture2D> inputTexture;
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputViews;
     DXGI_COLOR_SPACE_TYPE inputColour = DXGI_COLOR_SPACE_CUSTOM;
-    Microsoft::WRL::Wrappers::Event completed, presentationReady;
+    Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
     UINT configuredWidth = 0, configuredHeight = 0, configuredRotation = UINT_MAX;
@@ -152,7 +152,7 @@ class Video {
 
 public:
     bool measure = false;
-    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentBegin = 0, presentEnd = 0, waitBegin = 0, waitEnd = 0; UINT presentId = 0; bool rendered = false, beforeFence = false, afterFence = false; } timing;
+    struct { uint64_t receiveBegin = 0, receiveEnd = 0, renderBegin = 0, bltEnd = 0, signalEnd = 0, presentEnd = 0; bool rendered = false; } timing;
 #ifdef MIOS_VIDEO_DIAGNOSTICS
     uint64_t presentationCalls = 0;
     uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0, gpuQueryCreations = 0;
@@ -204,11 +204,6 @@ public:
         ComPtr<IDXGISwapChain2> latency;
         check(swap.As(&latency), "Get swap chain latency control");
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
-        if (GetEnvironmentVariableW(L"MIOS_PRESENT_WAIT", nullptr, 0)) {
-            HANDLE ready = latency->GetFrameLatencyWaitableObject();
-            if (!ready) throw std::runtime_error("Get presentation readiness event");
-            presentationReady.Attach(ready);
-        }
     }
     void configure(const MIOSWireFrame &frame) {
         if (!frame.width || !frame.height || frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -381,13 +376,6 @@ public:
             videoContext->VideoProcessorSetStreamRotation(processor.Get(), 0, TRUE, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(rotation));
             configuredRotation = rotation;
         }
-        if (presentationReady.IsValid()) {
-            if (measure && frameTiming) timing.waitBegin = clockNS();
-            HANDLE waits[] = {stop, presentationReady.Get()};
-            if (WaitForMultipleObjects(2, waits, FALSE, 5000) != WAIT_OBJECT_0 + 1)
-                throw std::runtime_error("Wait for presentation readiness ended");
-            if (measure && frameTiming) timing.waitEnd = clockNS();
-        }
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE; stream.pInputSurface = input.Get();
         if (measure && frameTiming) {
@@ -410,17 +398,9 @@ public:
         if (measure && frameTiming) timing.bltEnd = clockNS();
         fenceDeadline = GetTickCount64() + 5000;
         check(fenceContext->Signal(fence.Get(), ++fenceValue), "Signal decoded texture consumption");
-        if (measure && frameTiming) {
-            timing.signalEnd = clockNS();
-            timing.beforeFence = gpuComplete();
-            timing.presentBegin = clockNS();
-        }
+        if (measure && frameTiming) timing.signalEnd = clockNS();
         check(swap->Present(0, 0), "Present completed frame");
-        if (measure && frameTiming) {
-            timing.presentEnd = clockNS();
-            timing.afterFence = gpuComplete();
-            check(swap->GetLastPresentCount(&timing.presentId), "Read present ID");
-        }
+        if (measure && frameTiming) timing.presentEnd = clockNS();
 #ifdef MIOS_VIDEO_DIAGNOSTICS
         ++presentationCalls;
 #endif
