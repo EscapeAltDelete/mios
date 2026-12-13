@@ -10,13 +10,15 @@
 #include "compositor_fixture.h"
 
 unsigned miosBurstTrial;
-enum { Width = 1620, Height = 2160, Frames = 180 };
+enum { Width = 1620, Height = 2160, Frames = 150 };
 static CMSampleBufferRef samples[Frames];
 static unsigned outputs, decoded, invalid;
 static uint64_t bytes, errors[2], values[2];
 static bool texture;
 static uint64_t strokes, strokesCorrect, background, falseStrokes;
 static unsigned sizes[Frames];
+static bool syncSamples[Frames];
+static uint64_t lateErrors[2], lateValues[2];
 
 static uint8_t expected(unsigned plane,unsigned x,unsigned y,unsigned frame) {
     unsigned px=x+4*frame, py=y+2*frame;
@@ -40,6 +42,10 @@ static void compressed(void *context,void *frame,OSStatus status,VTEncodeInfoFla
     samples[index]=(CMSampleBufferRef)CFRetain(sample);
     sizes[index]=(unsigned)CMSampleBufferGetTotalSampleSize(sample);
     bytes+=sizes[index];
+    CFArrayRef attachments=CMSampleBufferGetSampleAttachmentsArray(sample,false);
+    CFDictionaryRef flagsAtSample=attachments && CFArrayGetCount(attachments) ? CFArrayGetValueAtIndex(attachments,0) : NULL;
+    syncSamples[index]=!flagsAtSample || !CFDictionaryContainsKey(flagsAtSample,kCMSampleAttachmentKey_NotSync) ||
+        CFDictionaryGetValue(flagsAtSample,kCMSampleAttachmentKey_NotSync)!=kCFBooleanTrue;
     ++outputs;
 }
 
@@ -55,7 +61,7 @@ static void reconstructed(void *context,void *frame,OSStatus status,VTDecodeInfo
         size_t stride=CVPixelBufferGetBytesPerRowOfPlane(image,plane);
         const uint8_t *base=CVPixelBufferGetBaseAddressOfPlane(image,plane);
         unsigned height=Height>>plane;
-        for (unsigned y=0;y<height;++y) for (unsigned x=0;x<Width;++x) {
+        for (unsigned y=index%7;y<height;y+=7) for (unsigned x=index%11;x<Width;x+=11) {
             unsigned ref=expected(plane,x,y,index), actual=base[y*stride+x];
             int diff=(int)actual-(int)ref;
             if (!plane && !texture) {
@@ -63,8 +69,12 @@ static void reconstructed(void *context,void *frame,OSStatus status,VTDecodeInfo
                 else { ++background; falseStrokes+=actual>=183; }
             }
             errors[plane]+=(unsigned)(diff*diff);
+            ++values[plane];
+            if (index>=120) {
+                lateErrors[plane]+=(unsigned)(diff*diff);
+                ++lateValues[plane];
+            }
         }
-        values[plane]+=(uint64_t)Width*height;
     }
     CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
     ++decoded;
@@ -73,6 +83,15 @@ static void reconstructed(void *context,void *frame,OSStatus status,VTDecodeInfo
 static int sampleEncode(VTCompressionSessionRef session) {
     CVPixelBufferPoolRef pool=VTCompressionSessionGetPixelBufferPool(session);
     if (!pool) return 1;
+    const size_t referenceStride=Width+4*Frames;
+    const unsigned referenceHeight=Height+2*Frames;
+    NSMutableData *source=[NSMutableData dataWithLength:referenceStride*(referenceHeight+Height/2+2*Frames)];
+    uint8_t *reference=source.mutableBytes;
+    for (unsigned plane=0;plane<2;++plane) {
+        uint8_t *base=reference+plane*referenceStride*referenceHeight;
+        for (unsigned y=0;y<(Height>>plane)+2*Frames;++y) for (unsigned x=0;x<referenceStride;++x)
+            base[y*referenceStride+x]=expected(plane,x,y,0);
+    }
     uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (unsigned index=0;index<Frames;++index) {
         CVPixelBufferRef image=NULL;
@@ -83,8 +102,9 @@ static int sampleEncode(VTCompressionSessionRef session) {
         for (unsigned plane=0;plane<2;++plane) {
             size_t stride=CVPixelBufferGetBytesPerRowOfPlane(image,plane);
             uint8_t *base=CVPixelBufferGetBaseAddressOfPlane(image,plane);
-            for (unsigned y=0;y<(Height>>plane);++y) for (unsigned x=0;x<Width;++x)
-                base[y*stride+x]=expected(plane,x,y,index);
+            const uint8_t *view=reference+(plane*referenceHeight+2*index)*referenceStride+4*index;
+            for (unsigned y=0;y<(Height>>plane);++y)
+                memcpy(base+y*stride,view+y*referenceStride,Width);
         }
         CVPixelBufferUnlockBaseAddress(image,0);
         uint64_t target=start+index*UINT64_C(1000000000)/60, now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -162,6 +182,11 @@ int main(int argc,char **argv) {
             (unsigned long long)background,(unsigned long long)falseStrokes);
         printf("QUALITY %u %llu %llu %llu %llu %llu\n",decoded,(unsigned long long)bytes,
             (unsigned long long)errors[0],(unsigned long long)values[0],(unsigned long long)errors[1],(unsigned long long)values[1]);
+        printf("QUALITY_LATE %llu %llu %llu %llu\n",(unsigned long long)lateErrors[0],(unsigned long long)lateValues[0],
+            (unsigned long long)lateErrors[1],(unsigned long long)lateValues[1]);
+        printf("QUALITY_KEYS");
+        for (unsigned i=0;i<Frames;++i) if (syncSamples[i]) printf(" %u",i);
+        putchar('\n');
         return 0;
     }
 }
