@@ -319,6 +319,9 @@ void App::stream(Preferences prefs) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
+            if (text == "MIOS_TRIAL_ENCODER 0" || text == "MIOS_TRIAL_ENCODER 1")
+                TraceLoggingWrite(trace, "H264TrialMode", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
+                    TraceLoggingUInt8(text.back() == '1', "low_latency"));
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
             }
