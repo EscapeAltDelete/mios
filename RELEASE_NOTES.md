@@ -1,7 +1,6 @@
-# mios 0.5.9
+# mios 0.5.10
 
-- Reuse verified iPad encoder capabilities across unrelated updates. Each connection still validates the selected hardware encoder afresh.
-- Share encoder setup between capability discovery and live capture, and share frame layout validation across Windows decoding paths.
-- Query WASAPI stream latency only when the audio acceptance test needs it.
+- Remove redundant Windows renderer state and status-message copies, and reuse the existing application directory reference.
+- Simplify native hardware encoder specifications and avoid scheduling output jobs for failed or cancelled frames. Existing encoder settings and keyframe cadence are unchanged.
 
 Update the Windows executable and RootHide package together. Existing pairing records are retained.
