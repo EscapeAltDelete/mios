@@ -1,13 +1,18 @@
 #import "../native/capture.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <signal.h>
-#import <sys/mman.h>
-#import <sys/stat.h>
+#import <notify.h>
 #import "compositor_fixture.h"
 #import <fcntl.h>
 #import <unistd.h>
 
-static const FixtureData *fixture;
+static FixtureData fixtureData;
+static int activeToken, nonceToken, gpuToken, presentToken;
+static dispatch_queue_t fixtureQueue;
+static bool fixtureActive(void) {
+    uint64_t live=0, now=fixtureNow();
+    return !notify_get_state(activeToken,&live) && live && now>=live && now-live<100000000;
+}
 static bool marker, bypass, createOnly, enumerated;
 static unsigned sampleCount, surfaceCount;
 static uint32_t surfaces[32];
@@ -19,10 +24,8 @@ static struct Observation {
 } samples[768];
 
 static uint64_t readMarker(CVPixelBufferRef image, struct Observation *observation) {
-    uint64_t live=atomic_load(&fixture->active), now=fixtureNow();
-    if (!live || now<live || now-live>100000000) return 0;
-    uint32_t nonce=atomic_load(&fixture->nonce);
-    if (!nonce) return 0;
+    uint64_t nonce=0;
+    if (!fixtureActive() || notify_get_state(nonceToken,&nonce) || !nonce) return 0;
     size_t width=CVPixelBufferGetWidthOfPlane(image,0), height=CVPixelBufferGetHeightOfPlane(image,0);
     size_t stride=CVPixelBufferGetBytesPerRowOfPlane(image,0);
     if (width<64 || height<64 || stride<width) return 0;
@@ -32,7 +35,7 @@ static uint64_t readMarker(CVPixelBufferRef image, struct Observation *observati
     if (status) return 0;
     const uint8_t *luma=CVPixelBufferGetBaseAddressOfPlane(image,0);
     uint32_t code[3]={0};
-    bool valid=luma && atomic_load(&fixture->active);
+    bool valid=luma && fixtureActive();
     for (unsigned index=0;valid && index<FixtureColumns*FixtureRows;++index) {
         size_t x=width*(2*(index%FixtureColumns)+1)/(2*FixtureColumns);
         size_t y=height*(2*(index/FixtureColumns)+1)/(2*FixtureRows);
@@ -61,20 +64,25 @@ static void probeProperties(VTCompressionSessionRef session) {
 
 #include "compositor_capture.inc"
 
+static void receiveTimestamp(int token,bool wasPresented) {
+    uint64_t value=0;
+    if (notify_get_state(token,&value)) return;
+    unsigned number=(unsigned)(value>>52);
+    if (!number || number>=FixtureSize) return;
+    uint64_t now=fixtureNow();
+    uint64_t time=(now&~FIXTURE_CLOCK_MASK)|(value&FIXTURE_CLOCK_MASK);
+    if (time>now && time-now>FIXTURE_CLOCK_MASK/2) time-=FIXTURE_CLOCK_MASK+1;
+    if (wasPresented) atomic_store(&fixtureData.frames[number].presented,time);
+    else atomic_store(&fixtureData.frames[number].gpuEnd,time);
+}
+
 static int openFixture(void) {
-    for (unsigned tries=0;tries<24;++tries) {
-        int fd=open(FIXTURE_PATH,O_RDONLY|O_NOFOLLOW);
-        struct stat info;
-        if (fd>=0) {
-            if (fstat(fd,&info)==0 && S_ISREG(info.st_mode) && info.st_size==(off_t)sizeof(FixtureData) && !fixture)
-                fixture=mmap(NULL,sizeof(FixtureData),PROT_READ,MAP_SHARED,fd,0);
-            close(fd);
-            if (fixture==MAP_FAILED) fixture=NULL;
-            if (fixture) {
-                uint64_t live=atomic_load(&fixture->active), now=fixtureNow();
-                if (live && now>=live && now-live<100000000) return 0;
-            }
-        }
+    fixtureQueue=dispatch_queue_create("mios.marker-probe",DISPATCH_QUEUE_SERIAL);
+    if (notify_register_check(FIXTURE_ACTIVE,&activeToken) || notify_register_check(FIXTURE_NONCE,&nonceToken) ||
+        notify_register_dispatch(FIXTURE_GPU,&gpuToken,fixtureQueue,^(int token){receiveTimestamp(token,false);}) ||
+        notify_register_dispatch(FIXTURE_PRESENT,&presentToken,fixtureQueue,^(int token){receiveTimestamp(token,true);})) return 1;
+    for (unsigned tries=0;tries<32;++tries) {
+        if (fixtureActive()) return 0;
         usleep(100000);
     }
     return 1;
@@ -112,11 +120,11 @@ int main(int argc,char **argv) {
             unsigned presented=0, rendered=0;
             uint64_t timestamp=0, done=0;
             if (o->mark) {
-                timestamp=atomic_load(&fixture->frames[o->mark].presented);
-                done=atomic_load(&fixture->frames[o->mark].gpuEnd);
+                timestamp=atomic_load(&fixtureData.frames[o->mark].presented);
+                done=atomic_load(&fixtureData.frames[o->mark].gpuEnd);
                 for (unsigned frame=1;frame<FixtureSize;++frame) {
-                    uint64_t p=atomic_load(&fixture->frames[frame].presented);
-                    uint64_t g=atomic_load(&fixture->frames[frame].gpuEnd);
+                    uint64_t p=atomic_load(&fixtureData.frames[frame].presented);
+                    uint64_t g=atomic_load(&fixtureData.frames[frame].gpuEnd);
                     if (p && p<=o->arrival) presented=frame;
                     if (g && g<=o->arrival) rendered=frame;
                 }
@@ -128,7 +136,9 @@ int main(int argc,char **argv) {
                 o->credits,(unsigned)o->busy,(unsigned)o->asynchronous);
         }
         fprintf(stderr,"POOL unique=%u\n",surfaceCount);
-        if (fixture) munmap((void *)fixture,sizeof(FixtureData));
+        if (!createOnly) {
+            notify_cancel(activeToken); notify_cancel(nonceToken); notify_cancel(gpuToken); notify_cancel(presentToken);
+        }
         return result;
     }
 }

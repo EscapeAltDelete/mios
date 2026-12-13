@@ -43,11 +43,8 @@ jobs:
                              "UIDeviceFamily":[1,2],"UILaunchScreen":{},"UIRequiresFullScreen":True,
                              "UIStatusBarHidden":True,"UIViewControllerBasedStatusBarAppearance":False,
                              "UISupportedInterfaceOrientations":["UIInterfaceOrientationPortrait"]},stream)
-          with open("out/fixture-entitlements.plist","wb") as stream:
-              plistlib.dump({"platform-application":True,"com.apple.private.security.no-sandbox":True,
-                             "com.apple.private.security.no-container":True},stream)
           PY
-          codesign --force --sign - --timestamp=none --entitlements out/fixture-entitlements.plist "$fixture"
+          codesign --force --sign - --timestamp=none "$fixture"
           printf '%s\n' '#!/bin/sh' 'set -eu' 'uicache -p "$(jbroot /Applications/MIOSFrameMarker.app)"' > "$root/DEBIAN/postinst"
           printf '%s\n' '#!/bin/sh' 'set -eu' 'killall MIOSFrameMarker 2>/dev/null || true' 'uicache -u com.escapealtdelete.mios.frame-marker' > "$root/DEBIAN/prerm"
           chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
@@ -63,4 +60,3 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-

@@ -2,9 +2,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>
-#import <fcntl.h>
-#import <sys/mman.h>
-#import <unistd.h>
+#import <notify.h>
 #import "compositor_fixture.h"
 
 @interface FixtureView : UIView
@@ -22,20 +20,19 @@
     CAMetalLayer *metalLayer;
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
-    FixtureData *data;
+    int activeToken, nonceToken, gpuToken, presentToken;
     uint32_t nonce, serial;
     int64_t clockOffset;
 }
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     (void)application; (void)options;
-    int fd=open(FIXTURE_PATH,O_CREAT|O_EXCL|O_RDWR|O_NOFOLLOW,0600);
-    if (fd<0) return NO;
-    if (ftruncate(fd,sizeof(FixtureData))) { close(fd); return NO; }
-    data=mmap(NULL,sizeof(FixtureData),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
-    close(fd);
-    if (data==MAP_FAILED) {data=NULL; return NO;}
+    if (notify_register_check(FIXTURE_ACTIVE,&activeToken) || notify_register_check(FIXTURE_NONCE,&nonceToken) ||
+        notify_register_check(FIXTURE_GPU,&gpuToken) || notify_register_check(FIXTURE_PRESENT,&presentToken)) return NO;
     nonce=arc4random_uniform(65535)+1;
-    atomic_store(&data->nonce,nonce);
+    notify_set_state(activeToken,0);
+    notify_set_state(nonceToken,nonce);
+    notify_set_state(gpuToken,0);
+    notify_set_state(presentToken,0);
     uint64_t begin=fixtureNow();
     double ca=CACurrentMediaTime();
     clockOffset=(int64_t)((begin+fixtureNow())/2)-(int64_t)(ca*1e9);
@@ -65,13 +62,13 @@
 }
 - (void)applicationDidBecomeActive:(UIApplication *)application {
     (void)application;
-    if (!data || !pipeline) return;
+    if (!pipeline) return;
     self.link=[CADisplayLink displayLinkWithTarget:self selector:@selector(draw:)];
     [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,11*NSEC_PER_SEC),dispatch_get_main_queue(),^{ [self stop]; });
 }
 - (void)stop {
-    if (data) atomic_store(&data->active,0);
+    notify_set_state(activeToken,0);
     [self.link invalidate];
     self.link=nil;
 }
@@ -93,18 +90,25 @@
     [encoder setFragmentBytes:params length:sizeof params atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
-    FixtureFrame *frame=&data->frames[number];
+    int gpu=gpuToken, present=presentToken;
     int64_t offset=clockOffset;
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        if (completed.status==MTLCommandBufferStatusCompleted && completed.GPUEndTime>0)
-            atomic_store(&frame->gpuEnd,(uint64_t)((int64_t)(completed.GPUEndTime*1e9)+offset));
+        if (completed.status==MTLCommandBufferStatusCompleted && completed.GPUEndTime>0) {
+            uint64_t time=(uint64_t)((int64_t)(completed.GPUEndTime*1e9)+offset);
+            notify_set_state(gpu,((uint64_t)number<<52)|(time&FIXTURE_CLOCK_MASK));
+            notify_post(FIXTURE_GPU);
+        }
     }];
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-        if (shown.presentedTime>0) atomic_store(&frame->presented,(uint64_t)((int64_t)(shown.presentedTime*1e9)+offset));
+        if (shown.presentedTime>0) {
+            uint64_t time=(uint64_t)((int64_t)(shown.presentedTime*1e9)+offset);
+            notify_set_state(present,((uint64_t)number<<52)|(time&FIXTURE_CLOCK_MASK));
+            notify_post(FIXTURE_PRESENT);
+        }
     }];
     [command presentDrawable:drawable];
     [command commit];
-    atomic_store(&data->active,fixtureNow());
+    notify_set_state(activeToken,fixtureNow());
 }
 @end
 

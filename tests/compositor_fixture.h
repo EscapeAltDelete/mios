@@ -3,7 +3,11 @@
 #include <stdint.h>
 #include <time.h>
 
-#define FIXTURE_PATH "/var/tmp/mios-compositor-trial/frames"
+#define FIXTURE_ACTIVE "com.escapealtdelete.mios.marker.active"
+#define FIXTURE_NONCE "com.escapealtdelete.mios.marker.nonce"
+#define FIXTURE_GPU "com.escapealtdelete.mios.marker.gpu"
+#define FIXTURE_PRESENT "com.escapealtdelete.mios.marker.present"
+#define FIXTURE_CLOCK_MASK ((UINT64_C(1)<<52)-1)
 enum { FixtureSize = 1024, FixtureColumns = 8, FixtureRows = 6 };
 
 typedef struct {
