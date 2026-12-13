@@ -223,8 +223,6 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
 }
 
 void Transport::requestKeyframe(uint64_t now, bool idle) {
-    TraceLoggingWrite(trace, "TrialKeyframeRequest", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-        TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt8(idle, "idle"));
     uint64_t request = MIOS_CONSUMER_KEYFRAME;
     write(&request, sizeof request);
     keyframeRetry.requested(now, idle);
@@ -249,14 +247,6 @@ bool Transport::next() {
             std::array<unsigned char, 1500> packet;
             int length = recv(datagram, reinterpret_cast<char *>(packet.data()), static_cast<int>(packet.size()), 0);
             if (length > 0) {
-                if (channel == MIOS_VIDEO && GetEnvironmentVariableW(L"MIOS_TEST_LOSS", nullptr, 0)) {
-                    static unsigned receivedPackets = 0;
-                    if (++receivedPackets == 2200 || receivedPackets == 3600) {
-                        TraceLoggingWrite(trace, "TrialDatagramDropped", TraceLoggingLevel(5), TraceLoggingKeyword(8),
-                            TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt32(receivedPackets, "packet"));
-                        continue;
-                    }
-                }
                 if (receiver->receive(packet.data(), length)) {
                     if (channel == MIOS_VIDEO) {
                         require(receiver->hasExternalStorage(), "Wi-Fi video arrived before packet storage was configured");
