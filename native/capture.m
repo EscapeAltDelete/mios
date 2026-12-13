@@ -110,6 +110,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, visibleWidth, visibleHeight, inFlight, expectedFPS;
     const MIOSNativeDisplay *display;
+    uint64_t fullCreditsStart, fullCreditsNS;
     uint64_t submitted, completed, acknowledged, sequenceBase, callbacks, skippedCredits, skippedSubmitting, encoderDropped;
     MIOSCaptureSettings *settings;
     CMVideoCodecType codec;
@@ -178,7 +179,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         frame->wire = (MIOSWireFrame){.magic=MIOS_FRAME_MAGIC, .sequence=sequenceBase + submitted - 1, .presentation_ns=timestamp,
             .arrival_ns=arrival, .codec=codec, .width=(uint16_t)outputWidth, .height=(uint16_t)outputHeight,
             .visible_width=(uint16_t)visibleWidth, .visible_height=(uint16_t)visibleHeight, .nominal_fps=expectedFPS, .transform_flags=flags};
-        ++inFlight;
+        if (++inFlight == 2 && settings->diagnostics) fullCreditsStart = nowNS();
         submitting = true;
         bool keyframeRequested = forceKeyframe;
         forceKeyframe = false;
@@ -286,13 +287,14 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     if (status) return status;
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage)) return errno;
-    fprintf(stderr, "MIOS_RESOURCES {\"native_ns\":%llu,\"footprint_bytes\":%llu,\"user_cpu_ns\":%llu,\"system_cpu_ns\":%llu,\"submitted\":%llu,\"completed\":%llu,\"acknowledged\":%llu,\"capture_skipped_busy\":%llu,\"inflight\":%u,\"capture_callbacks\":%llu,\"skipped_credits\":%llu,\"skipped_submitting\":%llu,\"encoder_dropped\":%llu}\n",
+    fprintf(stderr, "MIOS_RESOURCES {\"native_ns\":%llu,\"footprint_bytes\":%llu,\"user_cpu_ns\":%llu,\"system_cpu_ns\":%llu,\"submitted\":%llu,\"completed\":%llu,\"acknowledged\":%llu,\"capture_skipped_busy\":%llu,\"inflight\":%u,\"capture_callbacks\":%llu,\"skipped_credits\":%llu,\"skipped_submitting\":%llu,\"encoder_dropped\":%llu,\"full_credits_ns\":%llu}\n",
         (unsigned long long)nowNS(), (unsigned long long)memory.phys_footprint,
         (unsigned long long)usage.ru_utime.tv_sec * 1000000000 + (unsigned long long)usage.ru_utime.tv_usec * 1000,
         (unsigned long long)usage.ru_stime.tv_sec * 1000000000 + (unsigned long long)usage.ru_stime.tv_usec * 1000,
         (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged,
         (unsigned long long)(skippedCredits + skippedSubmitting), inFlight,
-        (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)skippedSubmitting, (unsigned long long)encoderDropped);
+        (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)skippedSubmitting, (unsigned long long)encoderDropped,
+        (unsigned long long)(fullCreditsNS + (fullCreditsStart ? nowNS() - fullCreditsStart : 0)));
     return 0;
 }
 // Control methods hold condition, releasing it only while a VT API call is active.
@@ -450,6 +452,10 @@ int captureSession(MIOSCaptureSettings *settings) {
                             (unsigned long long)sequence, (unsigned long long)nowNS(), receiver->inFlight);
                         ++receiver->acknowledged;
                         receiver->inFlight = receiver->submitted - MIN(receiver->completed, receiver->acknowledged);
+                        if (receiver->inFlight < 2 && receiver->fullCreditsStart) {
+                            receiver->fullCreditsNS += nowNS() - receiver->fullCreditsStart;
+                            receiver->fullCreditsStart = 0;
+                        }
                     }
                     control->used = 0;
                     if (!receiver->error && control->pending == MIOSReadCommand) lastControl = nowNS();
