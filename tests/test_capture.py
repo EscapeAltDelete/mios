@@ -42,8 +42,9 @@ class CaptureContracts(unittest.TestCase):
             with self.subTest(module=name):
                 self.assertNotIn("kCVPixelBufferWidthKey", source)
                 self.assertNotIn("kCVPixelBufferHeightKey", source)
-                self.assertIn("kCVPixelBufferIOSurfacePropertiesKey", source)
-                self.assertIn("kCVPixelBufferPixelFormatTypeKey", source)
+                self.assertIn("createHardwareEncoder(", source)
+        self.assertIn("kCVPixelBufferIOSurfacePropertiesKey", PROBE)
+        self.assertIn("kCVPixelBufferPixelFormatTypeKey", PROBE)
 
     def test_output_geometry_remains_negotiated_not_source_dimensions(self):
         self.assertIn("MIOSScaledWidth(display->width, display->height, height)", CAPTURE)

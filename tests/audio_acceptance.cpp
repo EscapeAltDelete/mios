@@ -434,7 +434,7 @@ int wmain(int argc, wchar_t **argv) {
             report << "{\"blocks\":" << blocks << ",\"submitted_frames\":" << output.submittedFrames
                 << ",\"discontinuities\":" << output.discontinuities << ",\"empty_buffer_observations\":" << output.emptyBufferObservations
                 << ",\"device_default_period_frames\":" << output.defaultPeriodFrames << ",\"buffer_capacity_frames\":" << output.bufferFrames
-                << ",\"reported_stream_latency_100ns\":" << output.streamLatency;
+                << ",\"reported_stream_latency_100ns\":" << output.streamLatency();
             if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << loopbackRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities
                 << ",\"playback_gain\":" << gain << ",\"paced_delivery\":" << (paced ? "true" : "false")

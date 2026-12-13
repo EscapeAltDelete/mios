@@ -59,9 +59,14 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     if (!ready.get()) throw std::runtime_error("Create audio playback event failed");
     audioCheck(client->SetEventHandle(ready.get()), "Set audio playback event");
     audioCheck(client->GetBufferSize(&bufferFrames), "Read native audio buffer capacity");
-    audioCheck(client->GetStreamLatency(&streamLatency), "Read native audio stream latency");
     audioCheck(client->GetService(IID_PPV_ARGS(&render)), "Open native audio render buffer");
     audioCheck(client->GetService(IID_PPV_ARGS(&volume)), "Open stream volume control");
+}
+
+REFERENCE_TIME AudioOutput::streamLatency() const {
+    REFERENCE_TIME latency = 0;
+    audioCheck(client->GetStreamLatency(&latency), "Read native audio stream latency");
+    return latency;
 }
 
 AudioOutput::~AudioOutput() { if (started) client->Stop(); }

@@ -1,8 +1,6 @@
 #import "display.h"
 #import "capture.h"
-#import <VideoToolbox/VideoToolbox.h>
 #import <mach/mach_time.h>
-#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
@@ -15,7 +13,7 @@ extern int writeVectors(struct iovec *, int);
 extern void cancelOutput(void);
 extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
 
-static const OSType sourceFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+static const OSType sourceFormat = MIOS_SOURCE_FORMAT;
 
 typedef struct {
     MIOSWireFrame wire;
@@ -214,7 +212,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         uint64_t returned = settings->diagnostics ? nowNS() : 0;
         [condition lock];
         submitting = false;
-        if (settings->diagnostics) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
+        if (returned) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
             (unsigned long long)frame->wire.sequence, (unsigned long long)returned);
         if (status || (information & kVTEncodeInfo_FrameDropped)) {
             if ((information & kVTEncodeInfo_FrameDropped) && !frame->dropped) { frame->dropped = true; ++encoderDropped; }
@@ -334,7 +332,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
 
 int captureSession(MIOSCaptureSettings *settings) {
     unsigned height = settings->height, fps = settings->fps, bitrate = settings->bitrate;
-    bool hevc = settings->hevc, lowLatency = !hevc;
     const MIOSNativeDisplay *display = nativeDisplay();
     if (!display) return 1;
     if (height > display->height || fps > display->maximumFPS) {
@@ -350,31 +347,9 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (receiver->visibleWidth < 2) { fprintf(stderr, "Requested output width is too small\n"); return 1; }
     receiver->outputWidth = MIOSCodedDimension(receiver->visibleWidth);
     receiver->outputHeight = MIOSCodedDimension(height);
-    receiver->codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-    const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
-    const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
-    if (!requireHardware || !usingHardware) { fprintf(stderr, "Required native hardware encoder controls absent\n"); return 1; }
-    NSMutableDictionary *specification = [@{(__bridge NSString *)*requireHardware:@YES} mutableCopy];
-    if (lowLatency) {
-        const CFStringRef *lowLatencyKey = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
-        if (!lowLatencyKey) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
-        specification[(__bridge NSString *)*lowLatencyKey] = @YES;
-    }
-    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(sourceFormat),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
-    OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)receiver->outputWidth, (int32_t)receiver->outputHeight,
-        receiver->codec, (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, encoded, (__bridge void *)receiver, &receiver->session);
-    if (status) { fprintf(stderr, "Native hardware encoder creation: %d\n", status); return 1; }
-    NSDictionary *properties = encoderProperties(receiver->visibleWidth, receiver->visibleHeight, @(fps), @(bitrate), hevc);
-    status = VTSessionSetProperties(receiver->session, (__bridge CFDictionaryRef)properties);
-    if (!status) status = VTCompressionSessionPrepareToEncodeFrames(receiver->session);
-    if (status) { fprintf(stderr, "Native hardware encoder configuration: %d\n", status); return 1; }
-    CFTypeRef hardware = NULL;
-    status = VTSessionCopyProperty(receiver->session, *usingHardware, kCFAllocatorDefault, &hardware);
-    bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
-    if (hardware) CFRelease(hardware);
-    if ((!status && !accelerated) || (status && (!lowLatency || status != kVTPropertyNotSupportedErr))) { fprintf(stderr, "Required hardware encoding was not established: %d\n", status); return 1; }
-    if (status) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
+    receiver->codec = settings->hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+    const MIOSWireMode mode = {receiver->codec, height, fps, bitrate};
+    if (!createHardwareEncoder(receiver->visibleWidth, height, mode, encoded, (__bridge void *)receiver, &receiver->session)) return 1;
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = receiver->visibleWidth == receiver->outputWidth && height == receiver->outputHeight ?
         (CGSize){receiver->visibleWidth, height} : (CGSize){display->width, display->height};
@@ -489,7 +464,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (receiver->error) cancelOutput();
     controller.delegate = nil;
     [controller stopCapture];
-    status = VTCompressionSessionCompleteFrames(receiver->session, kCMTimeInvalid);
+    OSStatus status = VTCompressionSessionCompleteFrames(receiver->session, kCMTimeInvalid);
     if (status) cancelOutput();
     dispatch_sync(receiver->outputQueue, ^{});
     [receiver->condition lock];

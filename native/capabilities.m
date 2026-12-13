@@ -6,6 +6,10 @@
 #import "capture.h"
 #import "display.h"
 
+#ifndef MIOS_ENCODER_FINGERPRINT
+#error The encoder capability cache must identify its build inputs.
+#endif
+
 const MIOSNativeDisplay *nativeDisplay(void) {
     static MIOSNativeDisplay display;
     static dispatch_once_t once;
@@ -28,7 +32,7 @@ const MIOSNativeDisplay *nativeDisplay(void) {
     return display.width ? &display : NULL;
 }
 
-NSDictionary *encoderProperties(unsigned width, unsigned height, NSNumber *fps, NSNumber *bitrate, bool hevc) {
+static NSDictionary *encoderProperties(unsigned width, unsigned height, NSNumber *fps, NSNumber *bitrate, bool hevc) {
     NSDictionary *base = @{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:fps,
@@ -46,6 +50,57 @@ NSDictionary *encoderProperties(unsigned width, unsigned height, NSNumber *fps, 
             (__bridge NSString *)kCVImageBufferCleanApertureHorizontalOffsetKey:@(-((double)codedWidth - width) / 2),
             (__bridge NSString *)kCVImageBufferCleanApertureVerticalOffsetKey:@(-((double)codedHeight - height) / 2)}};
     return properties;
+}
+
+static struct EncoderControls {
+    const CFStringRef *requireHardware, *usingHardware, *lowLatency;
+} encoderControls(void) {
+    static struct EncoderControls controls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        controls.requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
+        controls.usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
+        controls.lowLatency = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
+    });
+    return controls;
+}
+
+bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, VTCompressionOutputCallback callback,
+    void *context, VTCompressionSessionRef *session) {
+    const struct EncoderControls controls = encoderControls();
+    bool lowLatency = mode.codec == kCMVideoCodecType_H264;
+    if (!controls.requireHardware || !controls.usingHardware || (lowLatency && !controls.lowLatency)) {
+        if (callback) fprintf(stderr, "Required native hardware encoder controls absent\n");
+        return false;
+    }
+    NSMutableDictionary *specification = [@{(__bridge NSString *)*controls.requireHardware:@YES} mutableCopy];
+    if (lowLatency) specification[(__bridge NSString *)*controls.lowLatency] = @YES;
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(MIOS_SOURCE_FORMAT),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
+    OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)MIOSCodedDimension(width),
+        (int32_t)MIOSCodedDimension(height), (CMVideoCodecType)mode.codec, (__bridge CFDictionaryRef)specification,
+        (__bridge CFDictionaryRef)attributes, NULL, callback, context, session);
+    if (status) {
+        if (callback) fprintf(stderr, "Native hardware encoder creation: %d\n", status);
+        return false;
+    }
+    NSDictionary *properties = encoderProperties(width, height, @((unsigned)mode.fps), @((unsigned)mode.bitrate), !lowLatency);
+    status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)properties);
+    if (!status) status = VTCompressionSessionPrepareToEncodeFrames(*session);
+    if (status) {
+        if (callback) fprintf(stderr, "Native hardware encoder configuration: %d\n", status);
+        return false;
+    }
+    CFTypeRef hardware = NULL;
+    status = VTSessionCopyProperty(*session, *controls.usingHardware, kCFAllocatorDefault, &hardware);
+    bool accelerated = !status && hardware && CFEqual(hardware, kCFBooleanTrue);
+    if (hardware) CFRelease(hardware);
+    if (lowLatency && status == kVTPropertyNotSupportedErr) {
+        if (callback) fprintf(stderr, "MIOS_INFO Hardware was required at creation; the low-latency encoder's hardware-status query returned %d\n", status);
+        return true;
+    }
+    if (!accelerated && callback) fprintf(stderr, "Required hardware encoding was not established: %d\n", status);
+    return accelerated;
 }
 
 int exportCapabilities(NSString *cachePath) {
@@ -69,7 +124,7 @@ int exportCapabilities(NSString *cachePath) {
         size_t modelSize = sizeof model, buildSize = sizeof build;
         if (!sysctlbyname("hw.machine", model, &modelSize, NULL, 0) &&
             !sysctlbyname("kern.osversion", build, &buildSize, NULL, 0)) {
-            cacheKey = @[@MIOS_COMMIT, @(model), @(build), @(display->width), @(display->height), @(display->maximumFPS)];
+            cacheKey = @[@MIOS_ENCODER_FINGERPRINT, @(model), @(build), @(display->width), @(display->height), @(display->maximumFPS)];
             NSDictionary *cached = [NSDictionary dictionaryWithContentsOfFile:cachePath];
             NSData *response = cached[@"response"];
             if ([cacheKey isEqual:cached[@"key"]] && [response isKindOfClass:NSData.class] && response.length == sizeof(MIOSWireCapabilities))
@@ -85,44 +140,24 @@ int exportCapabilities(NSString *cachePath) {
     NSMutableArray *bitrates = [NSMutableArray arrayWithArray:@[@10000000, @20000000, @40000000]];
     uint64_t estimate = (uint64_t)display->width * display->height * display->maximumFPS / 5;
     if (estimate > 40000000 && estimate <= UINT32_MAX) [bitrates addObject:@(estimate / 1000000 * 1000000)];
-    const CFStringRef *requireHardware = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
-    const CFStringRef *usingHardware = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder");
-    const CFStringRef *lowLatencyKey = dlsym(RTLD_DEFAULT, "kVTVideoEncoderSpecification_EnableLowLatencyRateControl");
-    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
-    if (requireHardware && usingHardware) for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
-    for (NSNumber *height in heights) for (NSNumber *fps in rates) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
-        VTCompressionSessionRef session = NULL;
-        bool lowLatency = codec.unsignedIntValue == kCMVideoCodecType_H264;
-        NSMutableDictionary *specification = [@{(__bridge NSString *)*requireHardware:@YES} mutableCopy];
-        if (lowLatency) {
-            if (!lowLatencyKey) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
-            specification[(__bridge NSString *)*lowLatencyKey] = @YES;
-        }
-        unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
-        if (visibleWidth < 2) continue;
-        int32_t outputHeight = (int32_t)MIOSCodedDimension(visibleHeight), outputWidth = (int32_t)MIOSCodedDimension(visibleWidth);
-        OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, outputWidth, outputHeight, codec.unsignedIntValue,
-            (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)attributes, NULL, NULL, NULL, &session);
-        bool available = false;
-        if (!status) {
-            NSDictionary *properties = encoderProperties(visibleWidth, visibleHeight, fps, bitrate, !lowLatency);
-            status = VTSessionSetProperties(session, (__bridge CFDictionaryRef)properties);
-            if (!status) status = VTCompressionSessionPrepareToEncodeFrames(session);
-            CFTypeRef hardware = NULL;
-            OSStatus propertyStatus = VTSessionCopyProperty(session, *usingHardware,
-                kCFAllocatorDefault, &hardware);
-            bool accelerated = !propertyStatus && hardware && CFEqual(hardware, kCFBooleanTrue);
-            if (hardware) CFRelease(hardware);
-            available = !status && (accelerated || (lowLatency && propertyStatus == kVTPropertyNotSupportedErr));
-        }
-        if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
-        complete &= available;
-        if (available) {
-            if (result.count == MIOS_MAX_ENCODER_MODES) return 1;
-            result.modes[result.count++] = (MIOSWireMode){codec.unsignedIntValue, visibleHeight, fps.unsignedIntValue, bitrate.unsignedIntValue};
-        }
-    } }
+    const struct EncoderControls controls = encoderControls();
+    if (controls.requireHardware && controls.usingHardware) {
+        if (!controls.lowLatency) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
+        for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
+        for (NSNumber *height in heights) for (NSNumber *fps in rates) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
+            unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
+            if (visibleWidth < 2) continue;
+            const MIOSWireMode mode = {codec.unsignedIntValue, visibleHeight, fps.unsignedIntValue, bitrate.unsignedIntValue};
+            VTCompressionSessionRef session = NULL;
+            bool available = createHardwareEncoder(visibleWidth, visibleHeight, mode, NULL, NULL, &session);
+            if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
+            complete &= available;
+            if (available) {
+                if (result.count == MIOS_MAX_ENCODER_MODES) return 1;
+                result.modes[result.count++] = mode;
+            }
+        } }
+    }
     // A failed probe can reflect temporary hardware contention rather than a missing mode.
     if (cacheKey && complete && result.count &&
         ![@{@"key":cacheKey, @"response":[NSData dataWithBytes:&result length:sizeof result]}

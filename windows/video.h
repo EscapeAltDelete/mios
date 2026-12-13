@@ -69,6 +69,14 @@ inline unsigned sourceRotation(uint64_t transform) {
     throw std::runtime_error("Unverified source orientation: " + std::to_string(transform));
 }
 
+inline bool validVideoLayout(const MIOSWireFrame &frame) {
+    return frame.width && frame.height && frame.width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+        frame.height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && frame.visible_width && frame.visible_height &&
+        frame.visible_width <= frame.width && frame.visible_height <= frame.height &&
+        frame.nominal_fps && frame.nominal_fps <= INT32_MAX &&
+        (frame.codec == MIOS_CODEC_H264 || frame.codec == MIOS_CODEC_HEVC);
+}
+
 inline constexpr auto nativeSourceColour = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 
 inline DXGI_COLOR_SPACE_TYPE sourceColourSpace(const MIOSWireFrame &frame) {
@@ -207,9 +215,7 @@ public:
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
     }
     void configure(const MIOSWireFrame &frame) {
-        if (!frame.width || !frame.height || frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            !frame.visible_width || !frame.visible_height || frame.visible_width > frame.width || frame.visible_height > frame.height ||
-            !frame.nominal_fps || frame.nominal_fps > INT32_MAX) throw std::runtime_error("Invalid hardware video dimensions or frame rate");
+        if (!validVideoLayout(frame)) throw std::runtime_error("Invalid hardware video layout");
         if (decoder && frame.codec == codec && frame.width == width && frame.height == height &&
             frame.visible_width == visibleWidth && frame.visible_height == visibleHeight && frame.nominal_fps == frameRate) {
             if (draining) { avcodec_flush_buffers(decoder.get()); draining = false; started = false; }

@@ -298,11 +298,8 @@ static void validate(const MIOSWireFrame &frame, uint64_t sequence) {
     if (frame.sequence != sequence || (frame.magic != MIOS_FRAME_MAGIC && frame.magic != MIOS_BOUNDARY_MAGIC))
         throw std::runtime_error("Invalid frame sequence or stream message");
     if (frame.magic == MIOS_BOUNDARY_MAGIC) { if (frame.bytes) throw std::runtime_error("Invalid stream boundary"); return; }
-    if (!frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT || !frame.width || !frame.height ||
-        frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || frame.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        !frame.visible_width || !frame.visible_height || frame.visible_width > frame.width || frame.visible_height > frame.height ||
-        !frame.nominal_fps || frame.nominal_fps > INT32_MAX ||
-        (frame.codec != MIOS_CODEC_H264 && frame.codec != MIOS_CODEC_HEVC)) throw std::runtime_error("Invalid encoded frame layout");
+    if (!frame.bytes || frame.bytes > MIOS_MAX_ACCESS_UNIT || !validVideoLayout(frame))
+        throw std::runtime_error("Invalid encoded frame layout");
 }
 
 static uint64_t nativeCounter(const JsonObject &values, const wchar_t *name) {
