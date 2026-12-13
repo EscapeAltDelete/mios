@@ -65,10 +65,15 @@ static struct EncoderControls {
     return controls;
 }
 
+extern unsigned miosBurstTrial;
+
 bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, VTCompressionOutputCallback callback,
     void *context, VTCompressionSessionRef *session) {
     const struct EncoderControls controls = encoderControls();
-    bool lowLatency = mode.codec == kCMVideoCodecType_H264;
+    bool h264 = mode.codec == kCMVideoCodecType_H264;
+    bool lowLatency = h264 && miosBurstTrial == 0;
+    double limitWindow = h264 && miosBurstTrial == 2 ? .1 : h264 && miosBurstTrial == 3 ? .25 : 0;
+
     if (!controls.requireHardware || !controls.usingHardware || (lowLatency && !controls.lowLatency)) {
         if (callback) fprintf(stderr, "Required native hardware encoder controls absent\n");
         return false;
@@ -84,8 +89,22 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, V
         if (callback) fprintf(stderr, "Native hardware encoder creation: %d\n", status);
         return false;
     }
-    NSDictionary *properties = encoderProperties(width, height, @((unsigned)mode.fps), @((unsigned)mode.bitrate), !lowLatency);
+    NSDictionary *properties = encoderProperties(width, height, @((unsigned)mode.fps), @((unsigned)mode.bitrate), !h264);
     status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)properties);
+    if (!status && callback) {
+        CFDictionaryRef supported = NULL;
+        OSStatus listStatus = VTSessionCopySupportedPropertyDictionary(*session, &supported);
+        bool advertised = !listStatus && supported && CFDictionaryContainsKey(supported, kVTCompressionPropertyKey_DataRateLimits);
+        if (supported) CFRelease(supported);
+        NSArray *limits = limitWindow ? @[@((uint64_t)(mode.bitrate * limitWindow / 8)), @(limitWindow)] : nil;
+        OSStatus applied = limits ? VTSessionSetProperty(*session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits) : 0;
+        CFTypeRef actual = NULL;
+        OSStatus read = VTSessionCopyProperty(*session, kVTCompressionPropertyKey_DataRateLimits, kCFAllocatorDefault, &actual);
+        bool matched = limits && !read && actual && CFEqual(actual, (__bridge CFArrayRef)limits);
+        if (actual) CFRelease(actual);
+        fprintf(stderr, "MIOS_BURST_MODE %u %u %d %d %u\n", miosBurstTrial, (unsigned)advertised, applied, read, (unsigned)matched);
+        if (limits && (applied || !matched)) return false;
+    }
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(*session);
     if (status) {
         if (callback) fprintf(stderr, "Native hardware encoder configuration: %d\n", status);
@@ -142,7 +161,7 @@ int exportCapabilities(NSString *cachePath) {
     if (estimate > 40000000 && estimate <= UINT32_MAX) [bitrates addObject:@(estimate / 1000000 * 1000000)];
     const struct EncoderControls controls = encoderControls();
     if (controls.requireHardware && controls.usingHardware) {
-        if (!controls.lowLatency) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
+        if (!miosBurstTrial && !controls.lowLatency) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
         for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
         for (NSNumber *height in heights) for (NSNumber *fps in rates) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
             unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
