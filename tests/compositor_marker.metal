@@ -13,7 +13,7 @@ fragment float4 fragmentMain(float4 at [[position]],constant uint4 &params [[buf
     uint mixed=params.z^(params.w*0x9e3779b9u);
     mixed=(mixed^(mixed>>16))*0x7feb352du;
     uint word=index<16 ? params.w : index<32 ? params.z : (mixed^(mixed>>15))&65535u;
-    if (all(abs(within-.5)<.2)) {
+    if (all(abs(within-.5)<.4)) {
         float bit=float((word>>(index%16))&1);
         return float4(bit,bit,bit,1);
     }

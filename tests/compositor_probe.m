@@ -19,13 +19,15 @@ static uint32_t surfaces[32];
 
 static struct Observation {
     uint64_t arrival, before, returned, output, exported, lockNS, mark;
-    unsigned credits;
+    unsigned credits, markerCheck;
     bool busy, asynchronous, dropped;
 } samples[768];
 
 static uint64_t readMarker(CVPixelBufferRef image, struct Observation *observation) {
     uint64_t nonce=0;
+    observation->markerCheck=1;
     if (!fixtureActive() || notify_get_state(nonceToken,&nonce) || !nonce) return 0;
+    observation->markerCheck=2;
     size_t width=CVPixelBufferGetWidthOfPlane(image,0), height=CVPixelBufferGetHeightOfPlane(image,0);
     size_t stride=CVPixelBufferGetBytesPerRowOfPlane(image,0);
     if (width<64 || height<64 || stride<width) return 0;
@@ -39,13 +41,22 @@ static uint64_t readMarker(CVPixelBufferRef image, struct Observation *observati
     for (unsigned index=0;valid && index<FixtureColumns*FixtureRows;++index) {
         size_t x=width*(2*(index%FixtureColumns)+1)/(2*FixtureColumns);
         size_t y=height*(2*(index/FixtureColumns)+1)/(2*FixtureRows);
-        unsigned value=luma[y*stride+x];
-        if (value>48 && value<192) valid=false;
-        if (value>=192) code[index/16]|=1u<<(index%16);
-        if (index==15 && code[0]!=nonce) valid=false;
+        size_t delta=width/(12*FixtureColumns);
+        const uint8_t *row=luma+y*stride;
+        unsigned white=(row[x-delta]>=192)+(row[x]>=192)+(row[x+delta]>=192);
+        unsigned black=(row[x-delta]<=48)+(row[x]<=48)+(row[x+delta]<=48);
+        if (white<2 && black<2) {valid=false; observation->markerCheck=3;}
+        if (white>=2) code[index/16]|=1u<<(index%16);
+        if (index==15 && code[0]!=nonce) {valid=false; observation->markerCheck=4;}
     }
     CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
-    return valid && code[1]<FixtureSize && code[2]==fixtureChecksum(code[1],(uint32_t)nonce) ? code[1] : 0;
+    if (!valid) return 0;
+    if (!code[1] || code[1]>=FixtureSize || code[2]!=fixtureChecksum(code[1],(uint32_t)nonce)) {
+        observation->markerCheck=5;
+        return 0;
+    }
+    observation->markerCheck=6;
+    return code[1];
 }
 
 static void probeProperties(VTCompressionSessionRef session) {
@@ -153,11 +164,11 @@ int main(int argc,char **argv) {
                     if (g && g<=o->arrival) rendered=frame;
                 }
             }
-            fprintf(stderr,"SAMPLE %llu %llu %llu %llu %llu %llu %llu %u %u %llu %llu %u %u %u\n",
+            fprintf(stderr,"SAMPLE %llu %llu %llu %llu %llu %llu %llu %u %u %llu %llu %u %u %u %u\n",
                 (unsigned long long)o->arrival,(unsigned long long)o->before,(unsigned long long)o->returned,
                 (unsigned long long)o->output,(unsigned long long)o->exported,(unsigned long long)o->lockNS,
                 (unsigned long long)o->mark,presented,rendered,(unsigned long long)timestamp,(unsigned long long)done,
-                o->credits,(unsigned)o->busy,(unsigned)o->asynchronous);
+                o->credits,(unsigned)o->busy,(unsigned)o->asynchronous,o->markerCheck);
         }
         unsigned renderedRecords=0,presentedRecords=0,lastObserved=0;
         for (unsigned number=1;number<FixtureSize;++number) {
