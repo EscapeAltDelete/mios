@@ -319,9 +319,6 @@ void App::stream(Preferences prefs) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
-            if (text == "MIOS_TRIAL_ENCODER 0" || text == "MIOS_TRIAL_ENCODER 1")
-                TraceLoggingWrite(trace, "H264TrialMode", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
-                    TraceLoggingUInt8(text.back() == '1', "low_latency"));
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
             }
@@ -625,7 +622,7 @@ void App::stream(Preferences prefs) {
                     if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
                     // Submission can run with displayed still referenced. Only consume() can replace it after the fence.

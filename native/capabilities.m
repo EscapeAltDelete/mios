@@ -65,13 +65,10 @@ static struct EncoderControls {
     return controls;
 }
 
-extern bool miosTrialStandardH264;
-
 bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, VTCompressionOutputCallback callback,
     void *context, VTCompressionSessionRef *session) {
     const struct EncoderControls controls = encoderControls();
-    bool lowLatency = mode.codec == kCMVideoCodecType_H264 && !miosTrialStandardH264;
-    if (callback) fprintf(stderr, "MIOS_TRIAL_ENCODER %u\n", (unsigned)lowLatency);
+    bool lowLatency = mode.codec == kCMVideoCodecType_H264;
     if (!controls.requireHardware || !controls.usingHardware || (lowLatency && !controls.lowLatency)) {
         if (callback) fprintf(stderr, "Required native hardware encoder controls absent\n");
         return false;
@@ -87,7 +84,7 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, V
         if (callback) fprintf(stderr, "Native hardware encoder creation: %d\n", status);
         return false;
     }
-    NSDictionary *properties = encoderProperties(width, height, @((unsigned)mode.fps), @((unsigned)mode.bitrate), mode.codec == kCMVideoCodecType_HEVC);
+    NSDictionary *properties = encoderProperties(width, height, @((unsigned)mode.fps), @((unsigned)mode.bitrate), !lowLatency);
     status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)properties);
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(*session);
     if (status) {
@@ -145,7 +142,7 @@ int exportCapabilities(NSString *cachePath) {
     if (estimate > 40000000 && estimate <= UINT32_MAX) [bitrates addObject:@(estimate / 1000000 * 1000000)];
     const struct EncoderControls controls = encoderControls();
     if (controls.requireHardware && controls.usingHardware) {
-        if (!miosTrialStandardH264 && !controls.lowLatency) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
+        if (!controls.lowLatency) { fprintf(stderr, "Native low-latency encoder control absent\n"); return 1; }
         for (NSNumber *codec in @[@(kCMVideoCodecType_H264), @(kCMVideoCodecType_HEVC)])
         for (NSNumber *height in heights) for (NSNumber *fps in rates) for (NSNumber *bitrate in bitrates) { @autoreleasepool {
             unsigned visibleHeight = height.unsignedIntValue, visibleWidth = MIOSScaledWidth(display->width, display->height, visibleHeight);
