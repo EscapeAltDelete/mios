@@ -322,7 +322,7 @@ void App::stream(Preferences prefs) {
             if (text.starts_with("MIOS_BURST_MODE ")) {
                 unsigned arm = 0, supported = 0, matched = 0;
                 int applied = 0, read = 0;
-                if (std::sscanf(text.c_str(), "MIOS_BURST_MODE %u %u %d %d %u", &arm, &supported, &applied, &read, &matched) == 5)
+                if (sscanf_s(text.c_str(), "MIOS_BURST_MODE %u %u %d %d %u", &arm, &supported, &applied, &read, &matched) == 5)
                     TraceLoggingWrite(trace, "BurstTrialMode", TraceLoggingLevel(5), TraceLoggingKeyword(8),
                         TraceLoggingUInt32(arm, "arm"), TraceLoggingUInt32(supported, "supported"), TraceLoggingInt32(applied, "applied"),
                         TraceLoggingInt32(read, "readback_status"), TraceLoggingUInt32(matched, "matched"));
