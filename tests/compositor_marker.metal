@@ -10,7 +10,9 @@ fragment float4 fragmentMain(float4 at [[position]],constant uint4 &params [[buf
     uint2 cell=uint2(position);
     float2 within=fract(position);
     uint index=cell.y*8+cell.x;
-    uint word=index<16 ? params.w : index<32 ? params.z : params.z^65535;
+    uint mixed=params.z^(params.w*0x9e3779b9u);
+    mixed=(mixed^(mixed>>16))*0x7feb352du;
+    uint word=index<16 ? params.w : index<32 ? params.z : (mixed^(mixed>>15))&65535u;
     if (all(abs(within-.5)<.2)) {
         float bit=float((word>>(index%16))&1);
         return float4(bit,bit,bit,1);

@@ -45,7 +45,7 @@ static uint64_t readMarker(CVPixelBufferRef image, struct Observation *observati
         if (index==15 && code[0]!=nonce) valid=false;
     }
     CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
-    return valid && code[1]<FixtureSize && (code[1]^code[2])==65535 ? code[1] : 0;
+    return valid && code[1]<FixtureSize && code[2]==fixtureChecksum(code[1],(uint32_t)nonce) ? code[1] : 0;
 }
 
 static void probeProperties(VTCompressionSessionRef session) {

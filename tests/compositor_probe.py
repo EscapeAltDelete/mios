@@ -18,7 +18,7 @@ edit("        if (inFlight == 2 || submitting) {", """        struct Observation
             unsigned slot=0;
             while (slot<surfaceCount && surfaces[slot]!=id) ++slot;
             if (slot==surfaceCount && surfaceCount<sizeof surfaces/sizeof *surfaces) surfaces[surfaceCount++]=id;
-            if (marker && sampleCount%4==0) observation->mark=readMarker(image,observation);
+            if (marker && sampleCount%5==0) observation->mark=readMarker(image,observation);
         }
         if (bypass) { [condition unlock]; return; }
         if (inFlight == 2 || submitting) {""")

@@ -20,6 +20,12 @@ typedef struct {
     FixtureFrame frames[FixtureSize];
 } FixtureData;
 
+static inline uint32_t fixtureChecksum(uint32_t number,uint32_t nonce) {
+    uint32_t mixed=number^(nonce*0x9e3779b9u);
+    mixed=(mixed^(mixed>>16))*0x7feb352du;
+    return (mixed^(mixed>>15))&65535u;
+}
+
 static inline uint64_t fixtureNow(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
