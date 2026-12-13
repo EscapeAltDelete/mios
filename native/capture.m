@@ -229,20 +229,19 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     [condition lock];
     CMSampleBufferRef source = frame->source;
     frame->source = NULL;
-    bool cancelled = frame->finished;
-    if (!cancelled) {
+    bool ready = false;
+    if (!frame->finished) {
         if (status || (flags & kVTEncodeInfo_FrameDropped) || !sample) {
             if ((flags & kVTEncodeInfo_FrameDropped) && !frame->dropped) { frame->dropped = true; ++encoderDropped; }
             error = status ? status : kCMSampleBufferError_DataFailed;
             frame->finished = true;
             --inFlight;
             [condition signal];
-        } else frame->encoded = (CMSampleBufferRef)CFRetain(sample);
+        } else { frame->encoded = (CMSampleBufferRef)CFRetain(sample); ready = true; }
     }
     [condition unlock];
     if (source) CFRelease(source);
-    if (cancelled) return;
-    dispatch_async(outputQueue, ^{ @autoreleasepool { [self drainOutput]; } });
+    if (ready) dispatch_async(outputQueue, ^{ @autoreleasepool { [self drainOutput]; } });
 }
 - (void)drainOutput {
     for (;;) {

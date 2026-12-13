@@ -111,7 +111,7 @@ class Video {
     Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
-    UINT configuredWidth = 0, configuredHeight = 0, configuredRotation = UINT_MAX;
+    UINT configuredRotation = UINT_MAX;
     bool configuredStretch = false;
     uint32_t codec = 0;
     bool draining = false, started = false;
@@ -225,6 +225,7 @@ public:
         av_frame_unref(displayed.get()); av_frame_unref(output.get());
         inputViews.clear(); inputTexture.Reset(); decoder.reset();
         if (width != frame.width || height != frame.height || frameRate != frame.nominal_fps) { processor.Reset(); enumerator.Reset(); }
+        if (visibleWidth != frame.visible_width || visibleHeight != frame.visible_height) configuredRotation = UINT_MAX;
         width = frame.width; height = frame.height; visibleWidth = frame.visible_width; visibleHeight = frame.visible_height; frameRate = frame.nominal_fps; codec = frame.codec;
         D3D11_VIDEO_DECODER_DESC description{};
         description.Guid = codec == MIOS_CODEC_HEVC ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
@@ -280,8 +281,7 @@ public:
     bool present(const MIOSWireFrame *expected) {
         if (!started) return false;
         gpuTimingPending = false;
-        if (measure) timing = {};
-        if (measure) timing.receiveBegin = clockNS();
+        if (measure) { timing = {}; timing.receiveBegin = clockNS(); }
         int status = avcodec_receive_frame(decoder.get(), output.get());
         if (measure) timing.receiveEnd = clockNS();
         if (status == AVERROR(EAGAIN) || (status == AVERROR_EOF && draining)) return false;
@@ -364,11 +364,10 @@ public:
         }
         unsigned rotation = (sourceRotation(transform) + (display ? display->rotation.load() : 0)) % 4;
         bool stretch = display && display->stretch.load();
-        bool newSource = configuredRotation == UINT_MAX || configuredWidth != visibleWidth || configuredHeight != visibleHeight;
+        bool newSource = configuredRotation == UINT_MAX;
         if (newSource) {
             RECT source{0, 0, static_cast<LONG>(visibleWidth), static_cast<LONG>(visibleHeight)};
             videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source);
-            configuredWidth = visibleWidth; configuredHeight = visibleHeight;
         }
         if (newSource || configuredRotation != rotation || configuredStretch != stretch) {
             RECT target = displayRect(visibleWidth, visibleHeight, w, h, rotation, stretch);

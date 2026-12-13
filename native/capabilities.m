@@ -73,8 +73,8 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, V
         if (callback) fprintf(stderr, "Required native hardware encoder controls absent\n");
         return false;
     }
-    NSMutableDictionary *specification = [@{(__bridge NSString *)*controls.requireHardware:@YES} mutableCopy];
-    if (lowLatency) specification[(__bridge NSString *)*controls.lowLatency] = @YES;
+    NSDictionary *specification = lowLatency ? @{(__bridge NSString *)*controls.requireHardware:@YES, (__bridge NSString *)*controls.lowLatency:@YES} :
+        @{(__bridge NSString *)*controls.requireHardware:@YES};
     NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(MIOS_SOURCE_FORMAT),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}, (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)MIOSCodedDimension(width),

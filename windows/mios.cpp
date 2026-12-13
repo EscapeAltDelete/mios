@@ -1660,7 +1660,7 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
             return 0;
         case InputStatusMessage: {
             std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l));
-            app->controlStatus = *text; app->updatePerformance(); return 0;
+            app->controlStatus = std::move(*text); app->updatePerformance(); return 0;
         }
         case InputFinishedMessage:
             app->releaseInput(); app->input.reset();
@@ -1669,8 +1669,8 @@ static LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM w, LPARAM l) 
                 app->startControl();
             return 0;
         case AudioStatusMessage: {
-            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->audioStatus = *text;
-            if (app->settings) SetWindowTextW(app->field(AudioStatusField), text->c_str());
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(l)); app->audioStatus = std::move(*text);
+            if (app->settings) SetWindowTextW(app->field(AudioStatusField), app->audioStatus.c_str());
             app->updatePerformance();
             return 0;
         }

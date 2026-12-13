@@ -221,7 +221,7 @@ const std::filesystem::path &applicationDirectory() {
 // Decoder DLLs stay loaded for the process lifetime after delay-import binding.
 // Unloading them while the executable retains resolved import pointers is unsafe.
 void RuntimeLibraries::load() {
-    auto root = applicationDirectory();
+    const auto &root = applicationDirectory();
     directories.push_back(directory(root.parent_path(), false)); directories.push_back(directory(root));
     auto mutex = extractionMutex();
     std::unique_ptr<void, decltype(&ReleaseMutex)> unlock(mutex.get(), ReleaseMutex);
@@ -253,7 +253,8 @@ void RuntimeLibraries::load() {
     cleanCaches(root, version.filename().wstring());
 }
 void RuntimeLibraries::install(const std::filesystem::path &source, const std::string &utilHash, const std::string &codecHash) {
-    directories.push_back(directory(applicationDirectory().parent_path(), false)); directories.push_back(directory(applicationDirectory()));
+    const auto &root = applicationDirectory();
+    directories.push_back(directory(root.parent_path(), false)); directories.push_back(directory(root));
     auto mutex = extractionMutex(); std::unique_ptr<void, decltype(&ReleaseMutex)> unlock(mutex.get(), ReleaseMutex);
     std::array<std::string, 2> hashes{validHash(utilHash), validHash(codecHash)};
     std::array<Handle, 2> inputs;
@@ -261,7 +262,7 @@ void RuntimeLibraries::install(const std::filesystem::path &source, const std::s
         inputs[index] = readFile(source / specs[index].name, false);
         if (!inputs[index].get() || fileHash(inputs[index].get()) != hashes[index]) throw std::runtime_error("Replacement decoder does not match the explicitly supplied SHA-256");
     }
-    auto id = hashPair(hashes); auto version = applicationDirectory() / (L"runtime-" + std::wstring(id.begin(), id.end()));
+    auto id = hashPair(hashes); auto version = root / (L"runtime-" + std::wstring(id.begin(), id.end()));
     directories.push_back(directory(version));
     for (size_t index = 0; index < 2; ++index) {
         auto path = version / specs[index].name; auto existing = readFile(path);
@@ -271,14 +272,15 @@ void RuntimeLibraries::install(const std::filesystem::path &source, const std::s
         files[index] = std::move(copied);
     }
     loadLibraries(version);
-    auto selection = applicationDirectory() / L"decoder.txt"; auto pending = applicationDirectory() / L"decoder.pending";
+    auto selection = root / L"decoder.txt"; auto pending = root / L"decoder.pending";
     auto previous = readFile(pending, true, true); if (previous.get()) { remove(previous.get()); previous.reset(); }
     auto old = readFile(selection); old.reset();
     std::string text = hashes[0] + '\n' + hashes[1]; writeFile(pending, text.data(), static_cast<DWORD>(text.size()));
     required(MoveFileExW(pending.c_str(), selection.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH), "Select verified replacement decoder");
 }
 void RuntimeLibraries::reset() {
-    directories.push_back(directory(applicationDirectory().parent_path(), false)); directories.push_back(directory(applicationDirectory()));
+    const auto &root = applicationDirectory();
+    directories.push_back(directory(root.parent_path(), false)); directories.push_back(directory(root));
     auto mutex = extractionMutex(); std::unique_ptr<void, decltype(&ReleaseMutex)> unlock(mutex.get(), ReleaseMutex);
-    auto selection = readFile(applicationDirectory() / L"decoder.txt", true, true); if (selection.get()) remove(selection.get());
+    auto selection = readFile(root / L"decoder.txt", true, true); if (selection.get()) remove(selection.get());
 }
