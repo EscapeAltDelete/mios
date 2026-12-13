@@ -37,6 +37,7 @@ jobs:
               plistlib.dump({"CFBundleIdentifier":"com.escapealtdelete.mios.frame-marker","CFBundleExecutable":"MIOSFrameMarker",
                              "CFBundleName":"MIOS Frame Marker","CFBundlePackageType":"APPL","CFBundleVersion":"1",
                              "UIDeviceFamily":[1,2],"UILaunchScreen":{},"UIRequiresFullScreen":True,
+                             "CFBundleURLTypes":[{"CFBundleURLSchemes":["miosfixture"]}],
                              "UIStatusBarHidden":True,"UIViewControllerBasedStatusBarAppearance":False,
                              "UISupportedInterfaceOrientations":["UIInterfaceOrientationPortrait"]},stream)
           PY

@@ -26,16 +26,11 @@
     int64_t clockOffset;
 }
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
-    (void)application; (void)options;
     if (notify_register_check(FIXTURE_ACTIVE,&activeToken) || notify_register_check(FIXTURE_NONCE,&nonceToken) ||
         notify_register_check(FIXTURE_GPU,&gpuToken) || notify_register_check(FIXTURE_PRESENT,&presentToken)) return NO;
-    int sceneToken;
-    uint64_t workload = 0;
-    if (notify_register_check(FIXTURE_SCENE,&sceneToken)) return NO;
-    uint32_t status = notify_get_state(sceneToken,&workload);
-    notify_cancel(sceneToken);
-    if (status || workload > 2) return NO;
-    scene=(uint32_t)workload;
+    application.idleTimerDisabled=YES;
+    scene=UINT32_MAX;
+    [self selectScene:options[UIApplicationLaunchOptionsURLKey]];
     nonce=arc4random_uniform(65535)+1;
     notify_set_state(activeToken,0);
     notify_set_state(nonceToken,nonce);
@@ -68,6 +63,19 @@
     [self.window makeKeyAndVisible];
     return YES;
 }
+- (BOOL)selectScene:(NSURL *)url {
+    if (![url.scheme isEqualToString:@"miosfixture"] || ![url.host isEqualToString:@"scene"] || url.path.length != 2)
+        return NO;
+    unichar value=[url.path characterAtIndex:1];
+    if (value<'0' || value>'2') return NO;
+    scene=value-'0';
+    serial=0;
+    return YES;
+}
+- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary *)options {
+    (void)application; (void)options;
+    return [self selectScene:url];
+}
 - (void)applicationDidBecomeActive:(UIApplication *)application {
     (void)application;
     if (!pipeline) return;
@@ -85,7 +93,7 @@
 - (void)draw:(CADisplayLink *)link {
     (void)link;
     if (serial+1>=FixtureSize) { [self stop]; return; }
-    if (scene==2 && serial) return;
+    if (scene>2 || (scene==2 && serial)) return;
     id<CAMetalDrawable> drawable=[metalLayer nextDrawable];
     if (!drawable) return;
     uint32_t number=++serial;

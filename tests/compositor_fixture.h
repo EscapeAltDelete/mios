@@ -4,7 +4,6 @@
 #include <time.h>
 
 #define FIXTURE_ACTIVE "com.escapealtdelete.mios.marker.active"
-#define FIXTURE_SCENE "com.escapealtdelete.mios.marker.scene"
 #define FIXTURE_NONCE "com.escapealtdelete.mios.marker.nonce"
 #define FIXTURE_GPU "com.escapealtdelete.mios.marker.gpu"
 #define FIXTURE_PRESENT "com.escapealtdelete.mios.marker.present"
