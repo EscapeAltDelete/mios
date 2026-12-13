@@ -214,7 +214,7 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             return AV_PIX_FMT_NONE;
         };
         check(avcodec_open2(decoder, implementation, nullptr) >= 0, "Open bundled software decoder");
-        RTPSender rtp(sender); RTPReceiver assembly(receiver, false);
+        RTPSender rtp(sender, true); RTPReceiver assembly(receiver, false);
         assembly.setStorage([&](unsigned size) {
             check(av_new_packet(packet, static_cast<int>(size)) == 0, "Allocate reference-counted RTP input");
             return packet->data;
