@@ -1,6 +1,7 @@
-# mios 0.5.8
+# mios 0.5.9
 
-- Simplify the Windows interface with a compact single-row toolbar, removing redundant buttons, the heading, subtitle and padding above the mirrored display. USB discovery remains automatic.
-- Improve borderless fullscreen to cover the entire monitor. Press F11 to toggle fullscreen or Escape to exit. Additional sessions remain available from the window title-bar menu.
+- Reuse verified iPad encoder capabilities across unrelated updates. Each connection still validates the selected hardware encoder afresh.
+- Share encoder setup between capability discovery and live capture, and share frame layout validation across Windows decoding paths.
+- Query WASAPI stream latency only when the audio acceptance test needs it.
 
 Update the Windows executable and RootHide package together. Existing pairing records are retained.
