@@ -319,6 +319,20 @@ void App::stream(Preferences prefs) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded); apartment = true;
         auto errorLine = [&](const std::string &text) {
             std::lock_guard lock(errorMutex);
+            if (text.starts_with("MIOS_BURST_MODE ")) {
+                unsigned arm = 0, supported = 0, matched = 0;
+                int applied = 0, read = 0;
+                if (sscanf_s(text.c_str(), "MIOS_BURST_MODE %u %u %d %d %u", &arm, &supported, &applied, &read, &matched) == 5)
+                    TraceLoggingWrite(trace, "BurstTrialMode", TraceLoggingLevel(5), TraceLoggingKeyword(8),
+                        TraceLoggingUInt32(arm, "arm"), TraceLoggingUInt32(supported, "supported"), TraceLoggingInt32(applied, "applied"),
+                        TraceLoggingInt32(read, "readback_status"), TraceLoggingUInt32(matched, "matched"));
+            }
+            if (text.starts_with("MIOS_SUBMIT ")) {
+                auto values = JsonObject::Parse(widen(text.substr(12)));
+                TraceLoggingWrite(trace, "NativeEncoderReturned", TraceLoggingLevel(5), TraceLoggingKeyword(8),
+                    TraceLoggingUInt64(nativeCounter(values, L"sequence"), "source_sequence"),
+                    TraceLoggingUInt64(nativeCounter(values, L"return_ns"), "return_ns"));
+            }
             if (TraceLoggingProviderEnabled(trace, 5, 0)) {
                 TraceLoggingWrite(trace, "DeviceStatus", TraceLoggingLevel(5), TraceLoggingString(text.c_str(), "message"), TraceLoggingUInt64(clockNS(), "client_ns"));
             }
@@ -335,7 +349,10 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(nativeCounter(values, L"sequence"), "source_sequence"),
                         TraceLoggingUInt64(nativeCounter(values, L"begin_ns"), "begin_ns"),
                         TraceLoggingUInt64(nativeCounter(values, L"end_ns"), "end_ns"),
-                        TraceLoggingUInt64(nativeCounter(values, L"bytes"), "bytes"));
+                        TraceLoggingUInt64(nativeCounter(values, L"bytes"), "bytes"),
+                        TraceLoggingUInt64(nativeCounter(values, L"arrival_ns"), "arrival_ns"),
+                        TraceLoggingUInt8(nativeCounter(values, L"key") != 0, "key"),
+                        TraceLoggingUInt8(nativeCounter(values, L"forced") != 0, "forced"));
                 } else if (text.starts_with("MIOS_RELAY ")) {
                     auto values = JsonObject::Parse(widen(text.substr(11)));
                     TraceLoggingWrite(trace, "NativeDatagramsSent", TraceLoggingLevel(5), TraceLoggingKeyword(CaptureCreditTimingKeyword),
@@ -524,7 +541,7 @@ void App::stream(Preferences prefs) {
                         uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
                         PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
                     }
-                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword))
@@ -559,7 +576,7 @@ void App::stream(Preferences prefs) {
                         uint64_t begin = intervalStart ? clockNS() : 0;
                         if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
                         const auto &timing = video.timing;
-                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
@@ -622,7 +639,7 @@ void App::stream(Preferences prefs) {
                     if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
                     // Submission can run with displayed still referenced. Only consume() can replace it after the fence.
@@ -633,7 +650,7 @@ void App::stream(Preferences prefs) {
                         if (!video.submit(frame)) throw std::runtime_error("Decoder still blocked after consuming its output");
                     }
                     pending[received++ % 2] = frame;
-                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
                     consume();
@@ -1836,7 +1853,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             std::filesystem::path path(rawArguments[2]);
             if (!path.is_absolute() || path.extension() != L".etl" || std::filesystem::exists(path))
                 throw std::runtime_error("Choose a new absolute .etl path for A/V timing");
-            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword);
+            recording.emplace(path, TraceLoggingProviderId(trace), 15);
         } else if (traceRequested) {
             GUID id;
             if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");

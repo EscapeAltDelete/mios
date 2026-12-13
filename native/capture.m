@@ -19,7 +19,7 @@ typedef struct {
     MIOSWireFrame wire;
     CMSampleBufferRef source;
     CMSampleBufferRef encoded;
-    bool finished, dropped;
+    bool finished, dropped, requestedKeyframe;
 } MIOSEncodeFrame;
 
 static uint64_t nowNS(void) {
@@ -179,6 +179,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         ++inFlight;
         submitting = true;
         bool keyframeRequested = forceKeyframe;
+        frame->requestedKeyframe = keyframeRequested;
         forceKeyframe = false;
         [condition unlock];
         OSStatus colorStatus = noErr;
@@ -263,13 +264,17 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         } else ++completed;
         uint64_t exportedSequence = frame->wire.sequence;
         uint32_t exportedBytes = frame->wire.bytes;
+        uint32_t keyframe = frame->wire.keyframe;
+        bool requestedKeyframe = frame->requestedKeyframe;
+        uint64_t sourceArrival = frame->wire.arrival_ns;
         frame->finished = true;
         inFlight = submitted - MIN(completed, acknowledged);
         [condition signal];
         [condition unlock];
-        if (exportBegin) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
+        if (exportBegin) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u,\"key\":%u,\"forced\":%u,\"arrival_ns\":%llu}\n",
             (unsigned long long)exportedSequence,
-            (unsigned long long)exportBegin, (unsigned long long)exportEnd, exportedBytes);
+            (unsigned long long)exportBegin, (unsigned long long)exportEnd, exportedBytes, keyframe,
+            (unsigned)requestedKeyframe, (unsigned long long)sourceArrival);
         if (exportError) return;
     }
 }

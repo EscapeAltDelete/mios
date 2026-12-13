@@ -1,0 +1,57 @@
+name: Build temporary compositor and encoder probes
+on:
+  push:
+    branches: [main]
+    paths:
+      - tests/compositor_*
+      - .github/workflows/compositor.yml
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 8
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build signed probes and uniquely numbered Metal fixture
+        run: |
+          root=out/staging
+          fixture="$root/Applications/MIOSFrameMarker.app"
+          mkdir -p "$fixture" "$root/DEBIAN" "$root/usr/libexec"
+          common=(-arch arm64 -miphoneos-version-min=17.0 -O2 -Wall -Wextra -Werror)
+          probe="$root/usr/libexec/mios-h264-fidelity"
+          xcrun --sdk iphoneos clang "${common[@]}" -fobjc-arc -DMIOS_ENCODER_FINGERPRINT="\"$GITHUB_SHA\"" -framework Foundation -framework IOSurface -framework MediaToolbox -framework CoreMedia -framework CoreVideo -framework VideoToolbox tests/compositor_fidelity.m native/io.m native/capabilities.m -o "$probe"
+          codesign --force --sign - --timestamp=none --entitlements native/capture.entitlements "$probe"
+          codesign --verify --strict "$probe"
+          xcrun --sdk iphoneos clang "${common[@]}" -fobjc-arc -framework UIKit -framework QuartzCore -framework Metal tests/compositor_fixture.m -o "$fixture/MIOSFrameMarker"
+          xcrun --sdk iphoneos metal -mios-version-min=17.0 -c tests/compositor_marker.metal -o out/Marker.air
+          xcrun --sdk iphoneos metallib out/Marker.air -o "$fixture/Marker.metallib"
+          python3 - "$fixture/Info.plist" <<'PY'
+          import plistlib,sys
+          with open(sys.argv[1],"wb") as stream:
+              plistlib.dump({"CFBundleIdentifier":"com.escapealtdelete.mios.frame-marker","CFBundleExecutable":"MIOSFrameMarker",
+                             "CFBundleName":"MIOS Frame Marker","CFBundlePackageType":"APPL","CFBundleVersion":"1",
+                             "UIDeviceFamily":[1,2],"UILaunchScreen":{},"UIRequiresFullScreen":True,
+                             "UIStatusBarHidden":True,"UIViewControllerBasedStatusBarAppearance":False,
+                             "UISupportedInterfaceOrientations":["UIInterfaceOrientationPortrait"]},stream)
+          PY
+          codesign --force --sign - --timestamp=none "$fixture"
+          printf '%s\n' '#!/bin/sh' 'set -eu' 'uicache -p "$(jbroot /Applications/MIOSFrameMarker.app)"' > "$root/DEBIAN/postinst"
+          printf '%s\n' '#!/bin/sh' 'set -eu' 'killall MIOSFrameMarker 2>/dev/null || true' 'uicache -u com.escapealtdelete.mios.frame-marker' > "$root/DEBIAN/prerm"
+          chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
+          printf '%s\n' 'Package: com.escapealtdelete.mios.compositor-trial' 'Version: 1.0' 'Architecture: iphoneos-arm64e' 'Maintainer: EscapeAltDelete' 'Description: Temporary numeric compositor investigation' > "$root/DEBIAN/control"
+          tar -C "$root/DEBIAN" --format ustar --exclude='._*' -cJf out/control.tar.xz .
+          tar -C "$root" --format ustar --exclude='./DEBIAN' --exclude='._*' -cJf out/data.tar.xz .
+          printf '2.0\n' > out/debian-binary
+          (cd out && ar -cr compositor-trial.deb debian-binary control.tar.xz data.tar.xz)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: compositor-trial
+          path: out/compositor-trial.deb
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error

@@ -65,6 +65,8 @@ static struct EncoderControls {
     return controls;
 }
 
+extern unsigned miosBurstTrial;
+
 bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, VTCompressionOutputCallback callback,
     void *context, VTCompressionSessionRef *session) {
     const struct EncoderControls controls = encoderControls();
@@ -86,6 +88,28 @@ bool createHardwareEncoder(unsigned width, unsigned height, MIOSWireMode mode, V
     }
     NSDictionary *properties = encoderProperties(width, height, @((unsigned)mode.fps), @((unsigned)mode.bitrate), !lowLatency);
     status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)properties);
+    if (!status && callback && lowLatency) {
+        const unsigned seconds[] = {1, 2, 5, 10, 0};
+        unsigned interval = seconds[miosBurstTrial] ? seconds[miosBurstTrial] * (unsigned)mode.fps : UINT16_MAX;
+        NSNumber *limit = @(interval);
+        OSStatus applied = VTSessionSetProperty(*session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)limit);
+        CFTypeRef actual = NULL;
+        OSStatus read = VTSessionCopyProperty(*session, kVTCompressionPropertyKey_MaxKeyFrameInterval, kCFAllocatorDefault, &actual);
+        bool matched = !read && actual && CFEqual(actual, (__bridge CFNumberRef)limit);
+        if (actual) CFRelease(actual);
+        CFDictionaryRef supported = NULL;
+        unsigned refresh = 0;
+        if (!VTSessionCopySupportedPropertyDictionary(*session, &supported) && supported) {
+            for (NSString *key in (__bridge NSDictionary *)supported) {
+                if ([key rangeOfString:@"intra" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [key rangeOfString:@"refresh" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                    ++refresh;
+            }
+        }
+        if (supported) CFRelease(supported);
+        fprintf(stderr, "MIOS_BURST_MODE %u %u %d %d %u\n", miosBurstTrial, refresh, applied, read, (unsigned)matched);
+        if (applied || !matched) return false;
+    }
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(*session);
     if (status) {
         if (callback) fprintf(stderr, "Native hardware encoder configuration: %d\n", status);
