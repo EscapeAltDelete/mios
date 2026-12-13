@@ -88,6 +88,27 @@ static int openFixture(void) {
     return 1;
 }
 
+extern int exportCapabilities(NSString *);
+
+static int capabilityPhase(bool rebuild) {
+    NSString *path=@"/var/tmp/mios-compositor-trial/capabilities.plist";
+    if (rebuild && unlink(path.fileSystemRepresentation) && errno!=ENOENT) return 1;
+    int previous=dup(STDOUT_FILENO), body[2];
+    if (previous<0 || pipe(body) || dup2(body[1],STDOUT_FILENO)<0) return 1;
+    close(body[1]);
+    uint64_t before=fixtureNow();
+    int status=exportCapabilities(path);
+    uint64_t elapsed=fixtureNow()-before;
+    if (dup2(previous,STDOUT_FILENO)<0) return 1;
+    close(previous);
+    MIOSWireCapabilities response;
+    ssize_t size=read(body[0],&response,sizeof response);
+    close(body[0]);
+    if (status || size!=(ssize_t)sizeof response || response.version!=MIOS_CAPTURE_PROTOCOL || !response.count) return 1;
+    fprintf(stderr,"CAPABILITY %llu %u\n",(unsigned long long)elapsed,response.count);
+    return 0;
+}
+
 int main(int argc,char **argv) {
     @autoreleasepool {
         if (argc==2 && !strcmp(argv[1],"entry")) { printf("%llu\n",(unsigned long long)fixtureNow()); return 0; }
@@ -97,7 +118,8 @@ int main(int argc,char **argv) {
         marker=!strcmp(argv[2],"marker") || !strcmp(argv[2],"bypass");
         bypass=!strcmp(argv[2],"bypass");
         enumerated=!strcmp(argv[2],"enumerate");
-        createOnly=!strcmp(argv[2],"create") || enumerated;
+        bool fresh=!strcmp(argv[2],"probe-cold"), cached=!strcmp(argv[2],"probe-cached");
+        createOnly=!strcmp(argv[2],"create") || enumerated || fresh || cached;
         if (!marker && !createOnly && strcmp(argv[2],"clean")) return 2;
         alarm(12);
         if (!createOnly && openFixture()) { fprintf(stderr,"Fixture inactive\n"); return 3; }
@@ -108,7 +130,7 @@ int main(int argc,char **argv) {
         uint64_t displayStarted=fixtureNow();
         const MIOSNativeDisplay *display=nativeDisplay();
         fprintf(stderr,"DISPLAY %llu\n",(unsigned long long)(fixtureNow()-displayStarted));
-        if (!display) return 2;
+        if (!display || ((fresh || cached) && capabilityPhase(fresh))) return 2;
         MIOSCaptureSettings settings={.height=display->height,.fps=display->maximumFPS,.bitrate=41000000,.hevc=hevc};
         const int writer=control[1];
         if (!createOnly) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_global_queue(QOS_CLASS_DEFAULT,0), ^{
