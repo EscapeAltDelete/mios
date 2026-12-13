@@ -10,7 +10,7 @@ Download **mios.exe** and **mios-roothide.deb** from the [latest preview](https:
 
 USB requires Apple's official Windows device software. Wi-Fi works independently. No SSH setup is required. Video, audio and display options are available in Settings; Ctrl+Alt+Esc immediately disables remote control until reconnection.
 
-Click **New session** to open another independent mirror window. Mix USB and Wi-Fi devices, or open several sessions on the same transport. Click **Refresh USB** after attaching another device if it hasn't appeared yet.
+Right-click the window title bar and choose **New session** to open another independent mirror window. USB devices are discovered automatically. Press **F11** for borderless monitor fullscreen and **Esc** or **F11** to return to the window.
 
 Use the wheel or a two-finger scroll over the mirror to scroll remotely. A Windows pinch gesture sends two touches to the iOS app under the pointer. Zoom is available in views that support pinch-to-zoom on the device.
 

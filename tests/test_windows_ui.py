@@ -117,12 +117,26 @@ class NativeWindowsUIContracts(unittest.TestCase):
     def test_performance_window_gets_live_samples_instead_of_footer(self):
         layout = section(SOURCE, "void App::layout() {", "void App::theme() {")
         stream = section(SOURCE, "void App::stream(Preferences prefs)", "void App::startControl()")
-        self.assertIn("static_cast<int>(rect.bottom) - (fullscreen ? 0 : scale(128))", layout)
+        self.assertIn("static_cast<int>(rect.bottom) - videoTop", layout)
+        self.assertIn("videoTop = fullscreen ? 0 : row + rowHeight", layout)
         self.assertIn("post(stats, StreamStatsMessage)", stream)
         self.assertIn("nextResources = now + 1000", stream)
         self.assertIn("if (!showResources) nextResources = 0", stream)
         self.assertIn("for (HWND surface : {window, settings, performance})", SOURCE)
         self.assertNotIn("MessageBoxW(window, details->c_str()", SOURCE)
+
+    def test_compact_toolbar_and_fullscreen(self):
+        for removed in ("ReconnectButton", "UsbRefreshButton", "NewSessionButton",
+                        "FullscreenButton", "titleFont", "Choose a USB device and connect."):
+            self.assertNotIn(removed, SOURCE)
+        fullscreen = section(SOURCE, "void App::toggleFullscreen() {", "void App::layout() {")
+        self.assertIn("monitor.rcMonitor.bottom - monitor.rcMonitor.top", fullscreen)
+        self.assertIn("WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN", fullscreen)
+        self.assertIn("DWMWCP_DONOTROUND", fullscreen)
+        self.assertIn("SetWindowPlacement(window, &placement)", fullscreen)
+        self.assertIn("message.wParam == VK_F11", SOURCE)
+        self.assertIn("message.wParam == VK_ESCAPE && app.fullscreen", SOURCE)
+        self.assertIn("SetWindowTextW(window, (sessionTitle()", SOURCE)
 
     def test_native_pinch_and_wheel_use_touch_contacts(self):
         controls = section(SOURCE, "static LRESULT CALLBACK videoProc(", "static uint16_t keyUsage(")
