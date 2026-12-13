@@ -167,7 +167,6 @@ public:
         return initialized && count < received.size() ? std::optional{sourceSequence} : std::nullopt;
     }
     bool lost = false, lostKeyframe = false;
-    uint64_t acceptedFragments = 0, abandonedUnits = 0, missingFragments = 0, absentUnits = 0, lateFragments = 0;
     explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
     void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }
     bool hasExternalStorage() const { return static_cast<bool>(allocate); }
@@ -184,13 +183,6 @@ public:
         unsigned parts = rtp16(packet + 22 + metadataSize), index = rtp16(packet + 20 + metadataSize);
         if (!parts || index >= parts || parts > bytes) return false;
         if (!initialized || seq > sourceSequence) {
-            if (initialized) {
-                if (count != received.size()) {
-                    ++abandonedUnits;
-                    missingFragments += received.size() - count;
-                }
-                absentUnits += seq - sourceSequence - 1;
-            }
             if (initialized && keyframe && count != received.size()) lostKeyframe = true;
             if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
             sourceSequence = seq; initialized = true; count = 0;
@@ -202,7 +194,6 @@ public:
             if (!audio) std::memcpy(&key, data() + offsetof(MIOSWireFrame, keyframe), sizeof key);
             keyframe = key != 0;
         }
-        if (seq < sourceSequence) ++lateFragments;
         if (seq != sourceSequence || parts != received.size() || frameBytes != metadataSize + bytes ||
             received[index] || std::memcmp(data(), packet + 16, metadataSize)) return false;
         unsigned offset = static_cast<unsigned>(packet[16 + metadataSize]) << 24 | static_cast<unsigned>(packet[17 + metadataSize]) << 16 |
@@ -231,7 +222,6 @@ public:
         std::memcpy(data() + metadataSize + offset, prefix.data(), prefixSize);
         std::memcpy(data() + metadataSize + offset + prefixSize, payload, size);
         received[index] = true; ranges[index] = {offset, offset + prefixSize + size}; ++count;
-        ++acceptedFragments;
         if (count != parts) return false;
         unsigned end = 0;
         for (const auto &range : ranges) { if (range.first != end || range.second <= end) { lost = true; return false; } end = range.second; }

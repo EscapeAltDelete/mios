@@ -247,7 +247,7 @@ struct App {
     std::wstring sessionTitle() const { return L"Session " + std::to_wstring(sessionNumber); }
     void setStatus(std::wstring text) {
         videoStatus = std::move(text);
-        SetWindowTextW(window, (sessionTitle() + (videoStatus.empty() ? L"" : L" Â· " + videoStatus)).c_str());
+        SetWindowTextW(window, (sessionTitle() + (videoStatus.empty() ? L"" : L" · " + videoStatus)).c_str());
         updatePerformance();
     }
     void fillModes(bool preserveSelection = false);
@@ -276,7 +276,7 @@ struct App {
         stopControl(true);
         disconnect = true;
         SetEvent(streaming.load() ? command.get() : cancel.get());
-        setStatus(L"Disconnectingâ€¦");
+        setStatus(L"Disconnecting…");
     }
     void toggleFullscreen();
 };
@@ -393,7 +393,7 @@ void App::stream(Preferences prefs) {
             if (!text.empty() && text.rfind("MIOS_", 0) != 0 &&
                 (text.rfind("Encoder run failed:", 0) != 0 || lastError.empty())) lastError = text;
         };
-        post(L"Connecting to native mios serviceâ€¦");
+        post(L"Connecting to native mios service…");
         Transport stream(prefs.connection, prefs.usb, MIOS_VIDEO, cancel.get(), errorLine, window);
         stream.setTimeout(15000);
         try {
@@ -453,7 +453,7 @@ void App::stream(Preferences prefs) {
                 uint64_t modeMessage[5] = {MIOS_CONSUMER_MODE, prefs.mode.codec, prefs.mode.height, prefs.mode.fps, prefs.mode.bitrate};
                 if (!prefs.usb) stream.setVideoStorage([&video](unsigned size) { return video.input(size); });
                 stream.write(modeMessage, sizeof modeMessage);
-                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 8);
+                const bool diagnostics = TraceLoggingProviderEnabled(trace, 5, 0);
                 video.measure = diagnostics;
                 if (diagnostics) {
                     uint64_t request = MIOS_CONSUMER_DIAGNOSTICS; stream.write(&request, sizeof request);
@@ -524,7 +524,7 @@ void App::stream(Preferences prefs) {
                         uint64_t geometry = source.visible_width | static_cast<uint64_t>(source.visible_height) << 16 | static_cast<uint64_t>(rotation) << 32;
                         PostMessageW(window, GeometryMessage, static_cast<WPARAM>(geometry), 0);
                     }
-                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
+                    TraceLoggingWrite(trace, "FrameConsumed", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                         TraceLoggingUInt64(clockNS(), "client_ns"), TraceLoggingUInt64(source.arrival_ns, "native_arrival_ns"),
                         TraceLoggingUInt64(source.encode_start_ns, "native_encode_start_ns"), TraceLoggingUInt64(source.encode_end_ns, "native_encode_end_ns"));
                     if (TraceLoggingProviderEnabled(trace, 5, AVTimingKeyword))
@@ -559,7 +559,7 @@ void App::stream(Preferences prefs) {
                         uint64_t begin = intervalStart ? clockNS() : 0;
                         if (!video.present(decoded < received ? &pending[decoded % 2] : nullptr)) break;
                         const auto &timing = video.timing;
-                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(decoded, "sequence"),
+                        TraceLoggingWrite(trace, "FrameOutput", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
                             TraceLoggingUInt64(timing.receiveBegin, "receive_begin_ns"), TraceLoggingUInt64(timing.receiveEnd, "receive_end_ns"),
                             TraceLoggingUInt64(timing.renderBegin, "render_begin_ns"), TraceLoggingUInt64(timing.bltEnd, "blt_end_ns"),
                             TraceLoggingUInt64(timing.signalEnd, "signal_end_ns"), TraceLoggingUInt64(timing.presentEnd, "present_end_ns"), TraceLoggingUInt8(timing.rendered, "rendered"));
@@ -622,7 +622,7 @@ void App::stream(Preferences prefs) {
                     if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
                     // Submission can run with displayed still referenced. Only consume() can replace it after the fence.
@@ -633,7 +633,7 @@ void App::stream(Preferences prefs) {
                         if (!video.submit(frame)) throw std::runtime_error("Decoder still blocked after consuming its output");
                     }
                     pending[received++ % 2] = frame;
-                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingKeyword(8), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameSubmitted", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
                     consume();
@@ -648,7 +648,7 @@ void App::stream(Preferences prefs) {
                         if (outputFrames) swprintf_s(outputDuration, L"%.1f ms", outputNS / (outputFrames * 1e6));
                         else wcscpy_s(outputDuration, L"pending");
                         const bool rotated = sourceRotation(frame.transform_flags) % 2 != 0;
-                        swprintf_s(stats, L"%s  Â·  %s %u Ã— %u\n%.1f decoded fps  Â·  %.1f Mbps\nEncode %.1f ms  Â·  Output/render/ACK %s",
+                        swprintf_s(stats, L"%s  ·  %s %u × %u\n%.1f decoded fps  ·  %.1f Mbps\nEncode %.1f ms  ·  Output/render/ACK %s",
                             prefs.usb ? L"USB" : L"Wi-Fi", frame.codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC",
                             rotated ? frame.visible_height : frame.visible_width, rotated ? frame.visible_width : frame.visible_height,
                             (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
@@ -953,7 +953,7 @@ bool App::readTarget() {
         target.host = content(GetDlgItem(window, QuickHost));
         IN_ADDR address{};
         if (InetPtonW(AF_INET, target.host.c_str(), &address) != 1) {
-            setStatus(L"Enter the deviceâ€™s Wi-Fi IPv4 address.");
+            setStatus(L"Enter the device’s Wi-Fi IPv4 address.");
             SetFocus(GetDlgItem(window, QuickHost));
             return false;
         }
@@ -980,7 +980,7 @@ void App::connect() {
     { std::lock_guard lock(mutex); change.reset(); }
     disconnect = false; streaming = false; running = true; modes.clear(); fillModes();
     controlStatus.clear(); streamStats.clear(); captureStats.clear();
-    setStatus(L"Connectingâ€¦");
+    setStatus(L"Connecting…");
     SetWindowTextW(GetDlgItem(window, ConnectButton), L"Disconnect");
     worker = std::thread([this, prefs = preferences] { stream(prefs); });
 }
@@ -1042,7 +1042,7 @@ void App::fillModes(bool preserveSelection) {
     for (auto codec : codecs) addChoice(field(CodecField), codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC", codec);
     for (const auto &mode : modes) if (mode.codec == current[0]) sizes.insert(mode.dimensions());
     if (!sizes.empty() && !sizes.contains(static_cast<uint64_t>(current[1]))) current[1] = static_cast<LPARAM>(*sizes.rbegin());
-    for (auto size : sizes) addChoice(field(SizeField), std::to_wstring(size >> 32) + L" Ã— " + std::to_wstring(size & UINT32_MAX), static_cast<LPARAM>(size));
+    for (auto size : sizes) addChoice(field(SizeField), std::to_wstring(size >> 32) + L" × " + std::to_wstring(size & UINT32_MAX), static_cast<LPARAM>(size));
     for (const auto &mode : modes)
         if (mode.codec == current[0] && mode.dimensions() == static_cast<uint64_t>(current[1])) rates.insert(mode.fps);
     if (!rates.empty() && !rates.contains(static_cast<unsigned>(current[2]))) current[2] = *rates.rbegin();
@@ -1075,7 +1075,7 @@ void App::apply() {
     SetEvent(redraw.get());
     preferences = next;
     if (!running) setStatus(L"Settings saved. Ready to connect.");
-    else if (streamChanged) setStatus(L"Applying stream settingsâ€¦");
+    else if (streamChanged) setStatus(L"Applying stream settings…");
 }
 
 void App::applyAudio() {
@@ -1485,7 +1485,7 @@ void App::layoutSettings() {
 void App::showSettings() {
     if (!settings) {
         int dpi = static_cast<int>(GetDpiForWindow(window)); auto scale = [dpi](int n) { return MulDiv(n, dpi, 96); };
-        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", (sessionTitle() + L" Â· Settings").c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        settings = CreateWindowExW(WS_EX_CONTROLPARENT, L"mios.settings", (sessionTitle() + L" · Settings").c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(660), scale(550), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!settings) throw std::runtime_error("Create settings window failed");
         settingsFont = windowFont(settings);
@@ -1495,7 +1495,7 @@ void App::showSettings() {
         TCITEMW tab{}; tab.mask = TCIF_TEXT; tab.pszText = const_cast<wchar_t *>(L"Video");
         TabCtrl_InsertItem(field(SettingsTab), 0, &tab);
         tab.pszText = const_cast<wchar_t *>(L"Audio"); TabCtrl_InsertItem(field(SettingsTab), 1, &tab);
-        control(settings, 420, L"STATIC", L"Hardware video  Â·  Choose a mode supported by the device and your GPU.", 0, settingsFont);
+        control(settings, 420, L"STATIC", L"Hardware video  ·  Choose a mode supported by the device and your GPU.", 0, settingsFont);
         control(settings, 421, L"STATIC", L"System audio starts automatically after pairing. Configure volume and output here.", 0, settingsFont);
         const wchar_t *labels[] = {L"Codec", L"Resolution", L"Frame rate", L"Bitrate", L"Orientation", L"Scaling"};
         for (int i = 0; i <= AspectField - CodecField; ++i) {
@@ -1513,9 +1513,9 @@ void App::showSettings() {
         SendMessageW(field(MuteField), BM_SETCHECK, preferences.mute ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(field(VolumeField), TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         SendMessageW(field(VolumeField), TBM_SETPOS, TRUE, preferences.volume);
-        for (unsigned rotation = 0; rotation < 4; ++rotation) addChoice(field(RotationField), std::to_wstring(rotation * 90) + L"Â°", rotation);
+        for (unsigned rotation = 0; rotation < 4; ++rotation) addChoice(field(RotationField), std::to_wstring(rotation * 90) + L"°", rotation);
         selectChoice(field(RotationField), preferences.rotation);
-        addChoice(field(AspectField), L"Fit â€” preserve aspect ratio", 0); addChoice(field(AspectField), L"Fill â€” stretch to window", 1);
+        addChoice(field(AspectField), L"Fit — preserve aspect ratio", 0); addChoice(field(AspectField), L"Fill — stretch to window", 1);
         selectChoice(field(AspectField), preferences.stretch ? 1 : 0);
         fillModes(); layoutSettings(); theme();
     }
@@ -1529,9 +1529,9 @@ void App::updatePerformance() {
     connection += L"\n" + audioStatus;
     SetDlgItemTextW(performance, PerformanceStatus, connection.c_str());
     SetDlgItemTextW(performance, PerformanceStream, (L"Stream\n" + (streamStats.empty()
-        ? std::wstring(running ? L"Waiting for stream samplesâ€¦" : L"Connect to view stream statistics.") : streamStats)).c_str());
+        ? std::wstring(running ? L"Waiting for stream samples…" : L"Connect to view stream statistics.") : streamStats)).c_str());
     SetDlgItemTextW(performance, PerformanceCapture, (L"Device capture\n" + (captureStats.empty()
-        ? std::wstring(running ? L"Waiting for device countersâ€¦" : L"Connect to view device counters.") : captureStats)).c_str());
+        ? std::wstring(running ? L"Waiting for device counters…" : L"Connect to view device counters.") : captureStats)).c_str());
 }
 
 void App::layoutPerformance() {
@@ -1549,7 +1549,7 @@ void App::layoutPerformance() {
 void App::showPerformance() {
     if (!performance) {
         const int dpi = static_cast<int>(GetDpiForWindow(window));
-        performance = CreateWindowExW(WS_EX_TOOLWINDOW, L"mios.performance", (sessionTitle() + L" Â· Performance").c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        performance = CreateWindowExW(WS_EX_TOOLWINDOW, L"mios.performance", (sessionTitle() + L" · Performance").c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(530, dpi, 96), MulDiv(570, dpi, 96), window, nullptr, GetModuleHandleW(nullptr), this);
         if (!performance) throw std::runtime_error("Create performance window failed");
         performanceFont = windowFont(performance);
@@ -1836,7 +1836,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             std::filesystem::path path(rawArguments[2]);
             if (!path.is_absolute() || path.extension() != L".etl" || std::filesystem::exists(path))
                 throw std::runtime_error("Choose a new absolute .etl path for A/V timing");
-            recording.emplace(path, TraceLoggingProviderId(trace), CaptureResourcesKeyword | CaptureCreditTimingKeyword | AVTimingKeyword | 8);
+            recording.emplace(path, TraceLoggingProviderId(trace), AVTimingKeyword);
         } else if (traceRequested) {
             GUID id;
             if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Create private trace identifier failed");
