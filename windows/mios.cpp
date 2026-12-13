@@ -625,7 +625,7 @@ void App::stream(Preferences prefs) {
                     if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
-                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "sequence"),
+                    TraceLoggingWrite(trace, "FrameReceived", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword), TraceLoggingUInt64(frame.sequence, "sequence"),
                         TraceLoggingUInt64(headerRead, "header_ns"), TraceLoggingUInt64(payloadRead, "payload_ns"),
                         TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.codec, "codec"), TraceLoggingUInt16(frame.height, "height"), TraceLoggingUInt64(frame.transform_flags, "transform"), TraceLoggingInt64(frame.presentation_ns, "source_pts_ns"));
                     // Submission can run with displayed still referenced. Only consume() can replace it after the fence.
