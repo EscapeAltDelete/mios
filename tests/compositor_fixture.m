@@ -93,7 +93,7 @@
 - (void)draw:(CADisplayLink *)link {
     (void)link;
     if (serial+1>=FixtureSize) { [self stop]; return; }
-    if (scene>2 || (scene==2 && serial)) return;
+    if (scene>2 || (scene==2 && serial>=24)) return;
     id<CAMetalDrawable> drawable=[metalLayer nextDrawable];
     if (!drawable) return;
     uint32_t number=++serial;
