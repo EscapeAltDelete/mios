@@ -172,8 +172,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
                 sample ? CMSampleBufferDataIsReady(sample) : 0, pts.flags, (long long)pts.epoch);
             return;
         }
-        if (inFlight >= settings->captureCap || submitting) {
-            if (inFlight >= settings->captureCap) ++skippedCredits; else ++skippedSubmitting;
+        if (inFlight == 2 || submitting) {
+            if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
             [condition unlock]; return;
         }
         int64_t timestamp = CMTimeConvertScale(pts, 1000000000, kCMTimeRoundingMethod_Default).value;

@@ -15,7 +15,7 @@ WINDOWS = (ROOT / "windows/mios.cpp").read_text(encoding="utf-8")
 class CaptureContracts(unittest.TestCase):
     def test_capture_accepts_render_buffers_with_other_valid_dimensions(self):
         start = CAPTURE.index("void)screenCaptureController:")
-        end = CAPTURE.index("if (inFlight >= settings->captureCap || submitting)", start)
+        end = CAPTURE.index("if (inFlight == 2 || submitting)", start)
         validation = CAPTURE[start:end]
         self.assertIn("CVPixelBufferGetWidth(image) < 2", validation)
         self.assertIn("CVPixelBufferGetHeight(image) < 2", validation)
@@ -24,7 +24,7 @@ class CaptureContracts(unittest.TestCase):
 
     def test_source_pixel_format_readiness_and_timestamps_remain_checked(self):
         start = CAPTURE.index("void)screenCaptureController:")
-        end = CAPTURE.index("if (inFlight >= settings->captureCap || submitting)", start)
+        end = CAPTURE.index("if (inFlight == 2 || submitting)", start)
         validation = CAPTURE[start:end]
         for required in (
             "CVPixelBufferGetIOSurface(image)",

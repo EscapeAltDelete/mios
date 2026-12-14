@@ -329,7 +329,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     int error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
     for (int index = 0; index < 3 && !error; ++index)
         error = posix_spawn_file_actions_adddup2(&actions, pipes[index][index ? 1 : 0], index);
-    const char *mode = channel == MIOS_VIDEO ? (dtls ? "--stream" : "--stream-usb") : channel == MIOS_AUDIO ? "--audio" : "--input";
+    const char *mode = channel == MIOS_VIDEO ? "--stream" : channel == MIOS_AUDIO ? "--audio" : "--input";
     __attribute__((objc_precise_lifetime)) NSString *cache = channel == MIOS_VIDEO ? [state stringByAppendingPathComponent:@"encoder-capabilities.plist"] : nil;
     char *arguments[] = {const_cast<char *>(executable), const_cast<char *>(mode),
         const_cast<char *>(cache.fileSystemRepresentation), NULL};

@@ -24,9 +24,8 @@ int main(int argc, char **argv) {
         if (argc == 2 && !strcmp(argv[1], "--capabilities")) return exportCapabilities(nil);
         if (argc == 2 && !strcmp(argv[1], "--audio")) return serveAudio();
         if (argc == 2 && !strcmp(argv[1], "--input")) return serveInput();
-        bool streamUSB = argc >= 2 && !strcmp(argv[1], "--stream-usb");
-        if (argc < 2 || argc > 3 || (!streamUSB && strcmp(argv[1], "--stream"))) {
-            fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --stream-usb | --audio | --input\n"); return 2;
+        if (argc < 2 || argc > 3 || strcmp(argv[1], "--stream")) {
+            fprintf(stderr, "Usage: mios-capture --version | --capabilities | --stream | --audio | --input\n"); return 2;
         }
         NSString *cache = argc == 3 ? [NSString stringWithUTF8String:argv[2]] : nil;
         if (writeAll(MIOS_CAPTURE_READY, sizeof MIOS_CAPTURE_READY - 1) || exportCapabilities(cache)) return 1;
@@ -34,8 +33,7 @@ int main(int argc, char **argv) {
         int initial = readInitialMode(&mode);
         if (initial) { fprintf(stderr, "Initial capture mode: %s (%d)\n", strerror(initial), initial); return 1; }
         MIOSCaptureSettings settings = {.height=(unsigned)mode.height, .fps=(unsigned)mode.fps,
-            .bitrate=(unsigned)mode.bitrate, .captureCap=streamUSB ? 1U : 2U,
-            .hevc=mode.codec == MIOS_CODEC_HEVC};
+            .bitrate=(unsigned)mode.bitrate, .hevc=mode.codec == MIOS_CODEC_HEVC};
         for (;;) {
             int result;
             @autoreleasepool {

@@ -380,12 +380,12 @@ void App::stream(Preferences prefs) {
                     TraceLoggingUInt64(counter(L"encoder_dropped"), "encoder_dropped"));
                 if (!performanceVisible.load()) return;
                 wchar_t details[768];
-                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\n%ls: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / %u\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
+                swprintf_s(details, L"Capture process memory: %.1f MiB\nCapture process CPU time: %.3f s\n\nEncoder-session frames submitted: %.0f\nEncoded and exported: %.0f\n%ls: %.0f\nSkipped capture updates (busy): %.0f\nIn flight: %.0f / 2\nSource-delivered callbacks: %.0f\nSkipped (credits / submission): %.0f / %.0f\nEncoder-reported dropped frames: %.0f\n\nFrame counters restart after a stream reconfiguration.\nCPU time excludes the system compositor and encoder service.",
                     values.GetNamedNumber(L"footprint_bytes") / 1048576.0,
                     (values.GetNamedNumber(L"user_cpu_ns") + values.GetNamedNumber(L"system_cpu_ns")) / 1e9,
                     values.GetNamedNumber(L"submitted"), values.GetNamedNumber(L"completed"),
-                    prefs.usb ? L"Capture credits returned" : L"Released by UDP sender", values.GetNamedNumber(L"acknowledged"),
-                    values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"), prefs.usb ? 1u : 2u,
+                    prefs.usb ? L"GPU-consumed by Windows" : L"Released by UDP sender", values.GetNamedNumber(L"acknowledged"),
+                    values.GetNamedNumber(L"capture_skipped_busy"), values.GetNamedNumber(L"inflight"),
                     values.GetNamedNumber(L"capture_callbacks"), values.GetNamedNumber(L"skipped_credits"),
                     values.GetNamedNumber(L"skipped_submitting"), values.GetNamedNumber(L"encoder_dropped"));
                 post(details, PerformanceMessage);
@@ -510,20 +510,9 @@ void App::stream(Preferences prefs) {
                 streaming = true;
                 PostMessageW(window, StreamStartedMessage, 0, 0);
                 uint64_t received = 0, decoded = 0, previousDecoded = 0, intervalStart = 0, frames = 0, bits = 0, encodeNS = 0, outputNS = 0, outputFrames = 0, outputBegin = 0;
-                uint64_t acknowledged = 0;
                 MIOSWireFrame pending[2]{};
                 bool announceFrame = true, gpuPending = false;
                 uint64_t announcedTransform = UINT64_MAX;
-                auto returnCredit = [&]() {
-                    // The USB producer can have one unacknowledged frame. Keep at most one
-                    // acknowledged frame awaiting GPU completion so the combined limit stays two.
-                    if (!prefs.usb || acknowledged == received || acknowledged > decoded || disconnect.load()) return;
-                    uint64_t ackBegin = diagnostics ? clockNS() : 0;
-                    stream.write(&acknowledged, sizeof acknowledged);
-                    TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(acknowledged, "sequence"),
-                        TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
-                    ++acknowledged;
-                };
                 auto finish = [&]() {
                     if (!gpuPending) return;
                     video.waitForGPU();
@@ -542,6 +531,12 @@ void App::stream(Preferences prefs) {
                         TraceLoggingWrite(trace, "VideoTiming", TraceLoggingLevel(5), TraceLoggingKeyword(AVTimingKeyword),
                             TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(source.arrival_ns, "source_ns"),
                             TraceLoggingUInt64(clockNS(), "gpu_completed_ns"), TraceLoggingUInt8(prefs.usb, "usb"));
+                    if (prefs.usb && !disconnect.load()) {
+                        uint64_t ackBegin = diagnostics ? clockNS() : 0;
+                        stream.write(&decoded, sizeof decoded);
+                        TraceLoggingWrite(trace, "FrameAcknowledged", TraceLoggingLevel(5), TraceLoggingUInt64(decoded, "sequence"),
+                            TraceLoggingUInt64(ackBegin, "begin_ns"), TraceLoggingUInt64(clockNS(), "end_ns"));
+                    }
                     if (diagnostics) {
                         uint64_t begin = 0, end = 0, frequency = 0;
                         auto state = video.gpuTiming(begin, end, frequency);
@@ -552,7 +547,6 @@ void App::stream(Preferences prefs) {
                             TraceLoggingUInt32(static_cast<unsigned>(state), "reason"));
                     }
                     ++decoded;
-                    returnCredit();
                     if (intervalStart && outputBegin) {
                         ++outputFrames;
                         outputNS += clockNS() - outputBegin;
@@ -643,7 +637,6 @@ void App::stream(Preferences prefs) {
                         TraceLoggingUInt64(waitBegin, "wait_begin_ns"), TraceLoggingUInt64(submitBegin, "submit_begin_ns"),
                         TraceLoggingUInt64(clockNS(), "submit_end_ns"), TraceLoggingUInt64(received - decoded, "pending"));
                     consume();
-                    returnCredit();
                     if (frame.encode_end_ns < frame.encode_start_ns) throw std::runtime_error("Invalid native encode timestamps");
                     if (!intervalStart) continue;
                     ++frames; bits += static_cast<uint64_t>(frame.bytes) * 8;
