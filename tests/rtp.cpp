@@ -214,7 +214,7 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             return AV_PIX_FMT_NONE;
         };
         check(avcodec_open2(decoder, implementation, nullptr) >= 0, "Open bundled software decoder");
-        RTPSender rtp(sender); RTPReceiver assembly(receiver, false);
+        RTPSender rtp(sender, true); RTPReceiver assembly(receiver, false, true);
         assembly.setStorage([&](unsigned size) {
             check(av_new_packet(packet, static_cast<int>(size)) == 0, "Allocate reference-counted RTP input");
             return packet->data;
@@ -222,7 +222,7 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
         std::array<RTPSender::Datagram, 16> datagrams;
         std::vector<unsigned char> payload, expected(width * height * 3 / 2), source(expected.size());
         std::vector<double> packetize, reassemble, decode;
-        uint64_t frames = 0, totalBytes = 0, totalPackets = 0, squareError = 0;
+        uint64_t frames = 0, totalBytes = 0, totalPackets = 0, squareError = 0, recovered = 0;
         using Clock = std::chrono::steady_clock;
         auto milliseconds = [](auto begin, auto end) { return std::chrono::duration<double, std::milli>(end - begin).count(); };
         for (;;) {
@@ -236,15 +236,22 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
             check(rtp.send(&header, sizeof header, payload.data(), header.bytes, codec,
                 static_cast<uint32_t>(header.presentation_ns / 100000 * 9), datagrams,
                 [&](const RTPSender::Datagram *data, const int *lengths, unsigned count) {
-                    check(previousBatch == datagrams.size() && count && count <= datagrams.size());
+                    check(count && count <= datagrams.size());
+                    check(previousBatch == datagrams.size() || (count == 1 && (data[0][1] & 127) == videoParityType));
                     for (unsigned i = 0; i < count; ++i)
                         packets.emplace_back(data[i].data(), data[i].data() + lengths[i]);
                     previousBatch = count;
                     return true;
                 }));
             auto packed = Clock::now();
-            if (frames % 2) for (size_t i = 0; i < packets.size(); i += 8)
-                std::reverse(packets.begin() + i, packets.begin() + std::min(i + 8, packets.size()));
+            const bool parity = (packets.back()[1] & 127) == videoParityType;
+            if (parity) {
+                packets.erase(packets.begin() + frames % (packets.size() - 1));
+                ++recovered;
+            }
+            const size_t originals = packets.size() - parity;
+            if (frames % 2) for (size_t i = 0; i < originals; i += 8)
+                std::reverse(packets.begin() + i, packets.begin() + std::min(i + 8, originals));
             auto receiveBegin = Clock::now();
             unsigned complete = 0;
             for (auto &bytes : packets) complete += assembly.receive(bytes.data(), static_cast<int>(bytes.size())) ? 1u : 0u;
@@ -283,6 +290,8 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
         check(avcodec_send_packet(decoder, nullptr) >= 0 && avcodec_receive_frame(decoder, image) == AVERROR_EOF);
         std::printf("scope=generated_software_media codec=%s frames=%llu packets=%llu encoded_bytes=%llu pixel_mismatches=0 missing_frames=0\n",
             codec == MIOS_CODEC_H264 ? "h264" : "hevc", static_cast<unsigned long long>(frames), static_cast<unsigned long long>(totalPackets), static_cast<unsigned long long>(totalBytes));
+        check(recovered > 0, "Generated motion fixture did not exercise parity recovery");
+        std::printf("single_packet_losses_recovered=%llu\n", static_cast<unsigned long long>(recovered));
         statistics("in_process_packetize_cpu", packetize); statistics("in_process_reassembly_cpu", reassemble); statistics("software_decode_cpu", decode);
         double samples = static_cast<double>(frames) * width * height * 1.5;
         std::printf("generated_clip_psnr_db=%.4f (software fixture encoding; not device quality)\n", squareError ? 10 * std::log10(255.0 * 255 * samples / static_cast<double>(squareError)) : INFINITY);
@@ -358,6 +367,61 @@ int main(int argc, char **argv) {
                     if (sequence == 3) check(pending.data() == firstStorage && !assembly.lost, "Reuse RTP storage after frame loss");
                     auto replay = packets.back(); check(!assembly.receive(replay.data(), static_cast<int>(replay.size())));
                 }
+            }
+        }
+        {
+            RTPSender protectedVideo(sender, true);
+            RTPReceiver assembly(receiver, false, true);
+            SecureRTP baselineSecurity(b, false);
+            RTPReceiver baseline(baselineSecurity, false);
+            std::vector<unsigned char> source(8301, 0x55);
+            std::memcpy(source.data(), "\0\0\0\1\x65", 5);
+            for (uint64_t seq = 0; seq < 5; ++seq) {
+                MIOSWireFrame frame{};
+                frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(source.size());
+                frame.sequence = seq; frame.codec = MIOS_CODEC_H264; frame.keyframe = seq == 3;
+                std::vector<std::vector<unsigned char>> packets;
+                const bool sent = protectedVideo.send(&frame, sizeof frame, source.data(), frame.bytes, frame.codec, 0, [&](const void *p, int n) {
+                    const auto *packet = static_cast<const unsigned char *>(p);
+                    packets.emplace_back(packet, packet + n);
+                    return seq != 0 || (packet[1] & 127) != videoParityType;
+                });
+                check(sent, "Failing to send optional parity must not fail the video send");
+                check(packets.size() == 10 && (packets.back()[1] & 127) == videoParityType);
+                auto receive = [&](size_t i, bool corrupt = false) {
+                    auto packet = packets[i];
+                    if (corrupt) packet.back() ^= 1;
+                    return assembly.receive(packet.data(), static_cast<int>(packet.size()));
+                };
+                const size_t parityIndex = packets.size() - 1;
+                unsigned delivered = 0;
+                for (size_t i = 0; i < parityIndex; ++i) {
+                    if ((seq == 1 || seq == 2) && i == 0) continue;
+                    if (seq == 3 && (i == 0 || i == 1)) continue;
+                    delivered += receive(i);
+                }
+                check(delivered == (seq == 0 || seq == 4 ? 1u : 0u), "Complete frames must never wait for parity");
+                if (seq == 1) {
+                    for (size_t i = 1; i < parityIndex; ++i) {
+                        auto packet = packets[i];
+                        check(!baseline.receive(packet.data(), static_cast<int>(packet.size())));
+                    }
+                    check(baseline.incompleteSequence() == seq,
+                        "Without repair the same one-fragment loss must remain incomplete");
+                    check(receive(parityIndex) && !receive(0) && !receive(parityIndex),
+                        "Parity must recover exactly one frame; late originals and repeated parity must not redeliver it");
+                }
+                if (seq == 2) {
+                    check(!receive(parityIndex, true) && assembly.incompleteSequence() == seq,
+                        "A failed SRTP check must not drive parity recovery");
+                    check(receive(0), "Ordinary late media still completes the frame");
+                }
+                if (seq == 3) check(!receive(parityIndex) && assembly.incompleteSequence() == seq,
+                    "Two missing fragments must remain incomplete");
+                if (seq == 4) check(assembly.lost && assembly.lostKeyframe && !receive(parityIndex),
+                    "Unrecoverable frames must still trigger the existing keyframe recovery");
+                if (seq != 3) check(!std::memcmp(assembly.data() + sizeof frame, source.data(), source.size()),
+                    "Parity must preserve exact access-unit bytes");
             }
         }
         recovery(rtp, receiver);

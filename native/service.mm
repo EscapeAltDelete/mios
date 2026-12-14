@@ -350,7 +350,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
         channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
     std::unique_ptr<SecureRTP> security;
     std::unique_ptr<RTPSender> sender;
-    if (dtls) { security = std::make_unique<SecureRTP>(dtls, true); sender = std::make_unique<RTPSender>(*security); }
+    if (dtls) { security = std::make_unique<SecureRTP>(dtls, true); sender = std::make_unique<RTPSender>(*security, channel == MIOS_VIDEO); }
     const auto sendBatch = dtls && channel == MIOS_VIDEO ?
         reinterpret_cast<SendUDPBatch>(dlsym(RTLD_DEFAULT, "sendmsg_x")) : nullptr;
     std::unique_ptr<VideoDatagrams> datagrams(sendBatch ? new VideoDatagrams : nullptr);

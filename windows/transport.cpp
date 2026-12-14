@@ -215,7 +215,8 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             }
             certificate = SSL_get1_peer_certificate(dtls); unsigned char actual[32]; valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(fingerprint, actual, 32) == 0;
             X509_free(certificate); require(valid, "Media identity does not match paired device");
-            security = std::make_unique<SecureRTP>(dtls, false); receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO);
+            security = std::make_unique<SecureRTP>(dtls, false);
+            receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO, channel == MIOS_VIDEO);
             require(WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_CLOSE) == 0, "Watch authenticated media failed");
         }
         OPENSSL_cleanse(credentials.data(), credentials.size()); responseTimeout = 0;

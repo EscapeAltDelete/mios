@@ -17,6 +17,8 @@ static inline void rtp16(unsigned char *p, unsigned v) { p[0] = static_cast<unsi
 static inline void rtp32(unsigned char *p, uint32_t v) { rtp16(p, v >> 16); rtp16(p + 2, v); }
 static inline unsigned rtp16(const unsigned char *p) { return static_cast<unsigned>(p[0]) << 8 | p[1]; }
 
+constexpr unsigned videoParityType = 99, videoParityMinParts = 8, videoParityMaxBytes = 1006;
+
 class SecureRTP {
     srtp_t session = nullptr;
 public:
@@ -49,9 +51,10 @@ class RTPSender {
     uint16_t sequence;
     uint32_t ssrc;
     std::vector<Fragment> fragments;
+    bool parity;
 public:
     using Datagram = std::array<unsigned char, 1400>;
-    explicit RTPSender(SecureRTP &context):security(context) {
+    explicit RTPSender(SecureRTP &context, bool videoParity=false):security(context),parity(videoParity) {
         if (RAND_bytes(reinterpret_cast<unsigned char *>(&sequence), sizeof sequence) != 1 ||
             RAND_bytes(reinterpret_cast<unsigned char *>(&ssrc), sizeof ssrc) != 1) throw std::runtime_error("Create RTP identity failed");
     }
@@ -127,6 +130,27 @@ public:
                 queued = 0;
             }
         }
+        if (parity && codec && metadataSize == sizeof(MIOSWireFrame) && fragments.size() >= videoParityMinParts) {
+            auto &packet = packets[0];
+            auto *repair = packet.data() + 24 + metadataSize;
+            std::memset(repair, 0, videoParityMaxBytes);
+            unsigned repairBytes = 0;
+            for (const auto &f : fragments) {
+                // XOR the exact byte ranges that the ordinary receiver reconstructs.
+                const unsigned span = f.size + (!f.prefix ? 4 : f.start ? 4 + f.nalHeader : 0);
+                repairBytes = std::max(repairBytes, span);
+                for (unsigned i = 0; i < span; ++i) repair[i] ^= data[f.offset + i];
+            }
+            packet[0] = 0x90; packet[1] = videoParityType;
+            rtp16(packet.data() + 2, sequence++); rtp32(packet.data() + 4, timestamp); rtp32(packet.data() + 8, ssrc);
+            rtp16(packet.data() + 12, 0x4d49); rtp16(packet.data() + 14, (metadataSize + 8) / 4);
+            std::memcpy(packet.data() + 16, metadata, metadataSize);
+            rtp32(packet.data() + 16 + metadataSize, 0);
+            rtp16(packet.data() + 20 + metadataSize, 0);
+            rtp16(packet.data() + 22 + metadataSize, static_cast<unsigned>(fragments.size()));
+            int length = static_cast<int>(24 + metadataSize + repairBytes);
+            if (security.protect(packet.data(), length)) (void)write(&packet, &length, 1);
+        }
         return true;
     }
 };
@@ -154,6 +178,7 @@ class RTPReceiver {
     uint64_t sourceSequence = 0;
     std::vector<bool> received;
     std::vector<std::pair<unsigned, unsigned>> ranges;
+    bool parity;
     std::function<unsigned char *(unsigned)> allocate;
     unsigned char *external = nullptr;
     unsigned frameBytes = 0;
@@ -167,7 +192,7 @@ public:
         return initialized && count < received.size() ? std::optional{sourceSequence} : std::nullopt;
     }
     bool lost = false, lostKeyframe = false;
-    explicit RTPReceiver(SecureRTP &context, bool audio):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)) {}
+    explicit RTPReceiver(SecureRTP &context, bool audio, bool videoParity=false):security(context),metadataSize(audio ? sizeof(MIOSWireAudioBlock) : sizeof(MIOSWireFrame)),parity(audio ? false : videoParity) {}
     void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }
     bool hasExternalStorage() const { return static_cast<bool>(allocate); }
     unsigned char *data() { return allocate ? external : frame.data(); }
@@ -177,10 +202,35 @@ public:
         bool audio = metadataSize == sizeof(MIOSWireAudioBlock);
         unsigned header = 24 + metadataSize;
         if (length <= static_cast<int>(header)) return false;
+        unsigned type = packet[1] & 127;
         uint64_t seq; uint32_t bytes, magic;
         std::memcpy(&magic, packet + 16, 4); std::memcpy(&bytes, packet + 20, 4); std::memcpy(&seq, packet + 24, 8);
         if (magic != (audio ? MIOS_AUDIO_BLOCK_MAGIC : MIOS_FRAME_MAGIC) || !bytes || bytes > (audio ? 4096 : MIOS_MAX_ACCESS_UNIT)) return false;
         unsigned parts = rtp16(packet + 22 + metadataSize), index = rtp16(packet + 20 + metadataSize);
+        if (type == videoParityType) {
+            const auto repairBytes = static_cast<unsigned>(length) - header;
+            if (!parity || audio || parts < videoParityMinParts || !initialized || seq != sourceSequence ||
+                parts != received.size() || count + 1 != parts || frameBytes != metadataSize + bytes ||
+                repairBytes > videoParityMaxBytes || std::memcmp(data(), packet + 16, metadataSize)) return false;
+            const auto missing = static_cast<unsigned>(std::find(received.begin(), received.end(), false) - received.begin());
+            const unsigned start = missing ? ranges[missing - 1].second : 0;
+            const unsigned end = missing + 1 == parts ? bytes : ranges[missing + 1].first;
+            if (end <= start || end - start > repairBytes) return false;
+            auto *repair = packet + header;
+            auto *output = data() + metadataSize;
+            unsigned at = 0;
+            for (unsigned i = 0; i < parts; ++i) {
+                if (i == missing) { at = end; continue; }
+                const auto [first, last] = ranges[i];
+                if (first != at || last <= first || last - first > repairBytes) return false;
+                for (unsigned j = 0; j < last - first; ++j) repair[j] ^= output[first + j];
+                at = last;
+            }
+            if (at != bytes) return false;
+            std::memcpy(output + start, repair, end - start);
+            received[missing] = true; ranges[missing] = {start, end}; ++count;
+            return true;
+        }
         if (!parts || index >= parts || parts > bytes) return false;
         if (!initialized || seq > sourceSequence) {
             if (initialized && keyframe && count != received.size()) lostKeyframe = true;
@@ -200,7 +250,6 @@ public:
         const auto *payload = packet + header; unsigned size = static_cast<unsigned>(length) - header;
         const auto *nal = payload;
         unsigned prefixSize = 0;
-        unsigned type = packet[1] & 127;
         if (!audio) {
             bool hevc = type == 98;
             if (!hevc && type != 96) return false;

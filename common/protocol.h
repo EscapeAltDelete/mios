@@ -5,7 +5,7 @@
 enum { MIOS_DATA = 1, MIOS_STATUS = 2, MIOS_EXIT = 3 };
 typedef struct { uint32_t type, size; } MIOSRecord;
 
-#define MIOS_CAPTURE_PROTOCOL 6u
+#define MIOS_CAPTURE_PROTOCOL 7u
 #define MIOS_CAPTURE_READY "CAPS1\n"
 #define MIOS_MAX_ENCODER_MODES 72u
 #define MIOS_FRAME_MAGIC UINT32_C(0x3530494d)
