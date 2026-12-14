@@ -53,8 +53,12 @@ class NativeWindowsUIContracts(unittest.TestCase):
         self.assertIn("app.controlSuppressed = true; app.stopControl(true);", SOURCE)
         self.assertIn("app->controlSuppressed = false;", SOURCE)
         stop = section(SOURCE, "void App::stopControl(", "void App::releaseInput(")
-        self.assertIn("ReleaseCapture()", stop)
+        self.assertIn("releaseInput(false)", stop)
         self.assertIn("input->stop(abort)", stop)
+        release = section(SOURCE, "void App::releaseInput(", "RECT App::touchRect(")
+        self.assertIn("touching = false; homePressed = false;", release)
+        self.assertIn("endGesture(false)", release)
+        self.assertIn("if (GetCapture() == videoWindow) ReleaseCapture();", release)
         self.assertIn("app->streaming.load() && !app->disconnect.load() && !app->controlSuppressed",
                       section(SOURCE, "case InputFinishedMessage:", "case AudioStatusMessage:"))
 
