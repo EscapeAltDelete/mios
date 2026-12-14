@@ -196,7 +196,7 @@ public:
     void setStorage(std::function<unsigned char *(unsigned)> storage) { allocate = std::move(storage); }
     bool hasExternalStorage() const { return static_cast<bool>(allocate); }
     unsigned char *data() { return allocate ? external : frame.data(); }
-    bool receive(unsigned char *packet, int length) {
+    bool receive(unsigned char *packet, int length, bool testLoss = false) {
         if (length > 1400 || length < 24 + static_cast<int>(metadataSize) || !security.unprotect(packet, length)) return false;
         if (packet[0] != 0x90 || rtp16(packet + 12) != 0x4d49 || rtp16(packet + 14) * 4 != metadataSize + 8) return false;
         bool audio = metadataSize == sizeof(MIOSWireAudioBlock);
@@ -207,6 +207,8 @@ public:
         std::memcpy(&magic, packet + 16, 4); std::memcpy(&bytes, packet + 20, 4); std::memcpy(&seq, packet + 24, 8);
         if (magic != (audio ? MIOS_AUDIO_BLOCK_MAGIC : MIOS_FRAME_MAGIC) || !bytes || bytes > (audio ? 4096 : MIOS_MAX_ACCESS_UNIT)) return false;
         unsigned parts = rtp16(packet + 22 + metadataSize), index = rtp16(packet + 20 + metadataSize);
+        if (testLoss && !audio && (type == 96 || type == 98) &&
+            seq && seq % 30 == 0 && index == 2 && parts >= videoParityMinParts) return false;
         if (type == videoParityType) {
             const auto repairBytes = static_cast<unsigned>(length) - header;
             if (!parity || audio || parts < videoParityMinParts || !initialized || seq != sourceSequence ||
