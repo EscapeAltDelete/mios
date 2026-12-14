@@ -1,6 +1,5 @@
-# mios 0.5.10
+# mios 0.5.11
 
-- Remove redundant Windows renderer state and status-message copies, and reuse the existing application directory reference.
-- Simplify native hardware encoder specifications and avoid scheduling output jobs for failed or cancelled frames. Existing encoder settings and keyframe cadence are unchanged.
+- Publish the current main-branch preview after removing temporary USB and Wi-Fi delivery experiments. No runtime behavior changes from 0.5.10.
 
 Update the Windows executable and RootHide package together. Existing pairing records are retained.
