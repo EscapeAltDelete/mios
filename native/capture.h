@@ -21,7 +21,7 @@ typedef struct {
 } MIOSControlState;
 
 typedef struct {
-    unsigned height, fps, bitrate;
+    unsigned height, fps, bitrate, captureCap;
     bool hevc, reconfigure;
     _Atomic(bool) diagnostics;
     uint64_t sequence;
