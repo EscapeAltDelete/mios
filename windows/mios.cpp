@@ -513,9 +513,7 @@ void App::stream(Preferences prefs) {
                 MIOSWireFrame pending[2]{};
                 bool announceFrame = true, gpuPending = false;
                 uint64_t announcedTransform = UINT64_MAX;
-                auto finish = [&]() {
-                    if (!gpuPending) return;
-                    video.waitForGPU();
+                auto finishCompleted = [&]() {
                     const auto &source = pending[decoded % 2];
                     if (announceFrame || announcedTransform != source.transform_flags) {
                         unsigned rotation = sourceRotation(source.transform_flags);
@@ -554,6 +552,11 @@ void App::stream(Preferences prefs) {
                     gpuPending = false;
                     stream.setCompletionDeadline(0);
                 };
+                auto finish = [&]() {
+                    if (!gpuPending) return;
+                    video.waitForGPU();
+                    finishCompleted();
+                };
                 auto consume = [&]() {
                     while (!gpuPending) {
                         uint64_t begin = intervalStart ? clockNS() : 0;
@@ -575,7 +578,7 @@ void App::stream(Preferences prefs) {
                         }
                         gpuPending = true; outputBegin = begin;
                         stream.setCompletionDeadline(video.completionDeadline());
-                        if (video.gpuComplete()) finish();
+                        if (video.gpuComplete()) finishCompleted();
                     }
                 };
                 auto finishReady = [&]() { while (gpuPending) { finish(); consume(); } };
@@ -618,7 +621,7 @@ void App::stream(Preferences prefs) {
                     }
                     uint64_t payloadRead = diagnostics ? clockNS() : 0;
                     uint64_t waitBegin = diagnostics ? clockNS() : 0;
-                    if (gpuPending && video.gpuComplete()) finish();
+                    if (gpuPending && video.gpuComplete()) finishCompleted();
                     if (received - decoded >= 2) finishReady();
                     uint64_t submitBegin = diagnostics ? clockNS() : 0;
                     if (received - decoded >= 2) throw std::runtime_error("Producer exceeded the consumer credit limit");
