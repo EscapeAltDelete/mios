@@ -49,14 +49,20 @@ struct FreeBuffer { void operator()(AVBufferRef *p) const { av_buffer_unref(&p);
 inline bool prepareCompressedPacket(AVPacket *packet, uint32_t size) {
     size_t required = static_cast<size_t>(size) + AV_INPUT_BUFFER_PADDING_SIZE;
     bool reused = packet->buf && av_buffer_is_writable(packet->buf) && packet->buf->size >= required;
+    uint32_t capacity = size;
     if (reused) {
         packet->data = packet->buf->data;
-        packet->size = static_cast<int>(size);
-        std::memset(packet->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     } else {
+        if (packet->buf && packet->buf->size < required) {
+            // Leave room for gradual growth without retaining more than one maximum access unit.
+            constexpr uint32_t maximum = MIOS_MAX_ACCESS_UNIT + sizeof(MIOSWireFrame);
+            capacity = std::max(size, std::min(maximum, size + size / 4));
+        }
         av_packet_unref(packet);
-        checkAV(av_new_packet(packet, static_cast<int>(size)), "Allocate compressed packet");
+        checkAV(av_new_packet(packet, static_cast<int>(capacity)), "Allocate compressed packet");
     }
+    packet->size = static_cast<int>(size);
+    if (reused || capacity != size) std::memset(packet->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     packet->flags = 0;
     return reused;
 }
@@ -215,12 +221,12 @@ public:
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
     }
     void configure(const MIOSWireFrame &frame) {
-        if (!validVideoLayout(frame)) throw std::runtime_error("Invalid hardware video layout");
         if (decoder && frame.codec == codec && frame.width == width && frame.height == height &&
             frame.visible_width == visibleWidth && frame.visible_height == visibleHeight && frame.nominal_fps == frameRate) {
             if (draining) { avcodec_flush_buffers(decoder.get()); draining = false; started = false; }
             return;
         }
+        if (!validVideoLayout(frame)) throw std::runtime_error("Invalid hardware video layout");
         if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
         av_frame_unref(displayed.get()); av_frame_unref(output.get());
         inputViews.clear(); inputTexture.Reset(); decoder.reset();

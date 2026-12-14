@@ -265,7 +265,7 @@ struct App {
     void listAudioDevices();
     void startControl();
     void stopControl(bool abort = false);
-    void releaseInput();
+    void releaseInput(bool notify = true);
     void endGesture(bool release = true);
     RECT touchRect(unsigned &rotation) const;
     bool touch(LONG, LONG, bool down, bool move = false);
@@ -688,16 +688,15 @@ void App::startControl() {
 }
 
 void App::stopControl(bool abort) {
-    controlRestart = false; touching = false; homePressed = false;
-    endGesture(false);
-    if (GetCapture() == videoWindow) ReleaseCapture();
+    controlRestart = false;
+    releaseInput(false);
     if (input) input->stop(abort);
 }
 
-void App::releaseInput() {
+void App::releaseInput(bool notify) {
     touching = false; homePressed = false;
     endGesture(false);
-    if (input) { MIOSWireInput packet{}; packet.type = MIOS_INPUT_RELEASE; input->send(packet); }
+    if (notify && input) { MIOSWireInput packet{}; packet.type = MIOS_INPUT_RELEASE; input->send(packet); }
     if (GetCapture() == videoWindow) ReleaseCapture();
 }
 
@@ -841,7 +840,7 @@ void App::audioStream(Preferences prefs) {
                     TraceLoggingUInt64(sessionNumber, "session"), TraceLoggingUInt64(clockNS(), "host_ns"),
                     TraceLoggingInt32(stream.datagramReceiveCapacity(), "udp_receive_bytes"),
                     TraceLoggingUInt32(output.bufferFrames, "endpoint_capacity_frames"),
-                    TraceLoggingUInt32(output.defaultPeriodFrames, "endpoint_period_frames"), TraceLoggingUInt8(prefs.usb, "usb"));
+                    TraceLoggingUInt32(output.defaultPeriodFrames(), "endpoint_period_frames"), TraceLoggingUInt8(prefs.usb, "usb"));
                 if (!prefs.usb) {
                     uint64_t probe[] = {MIOS_CONSUMER_CLOCK, clockNS()};
                     stream.write(probe, sizeof probe);
@@ -1071,8 +1070,10 @@ void App::apply() {
         { std::lock_guard lock(mutex); change = next.mode.wire(); }
         SetEvent(command.get());
     }
-    display.rotation = next.rotation; display.stretch = next.stretch;
-    SetEvent(redraw.get());
+    if (next.rotation != preferences.rotation || next.stretch != preferences.stretch) {
+        display.rotation = next.rotation; display.stretch = next.stretch;
+        SetEvent(redraw.get());
+    }
     preferences = next;
     if (!running) setStatus(L"Settings saved. Ready to connect.");
     else if (streamChanged) setStatus(L"Applying stream settings…");
@@ -1160,7 +1161,6 @@ void App::layout() {
     }
     if (!EndDeferWindowPos(layout)) throw std::runtime_error("Apply application layout failed");
     InvalidateRect(window, nullptr, TRUE);
-    SetEvent(redraw.get());
 }
 
 void App::theme() {
@@ -1299,12 +1299,15 @@ static LRESULT CALLBACK videoProc(HWND window, UINT message, WPARAM w, LPARAM l)
         }
         if (message == WM_KILLFOCUS || message == WM_CANCELMODE || (message == WM_CAPTURECHANGED && (app->touching || app->homePressed))) { app->releaseInput(); return 0; }
     } catch (const std::exception &error) { app->stopControl(); app->post(L"Control failed: " + widen(error.what()), InputStatusMessage); return 0; }
+    if (message == WM_SIZE) InvalidateRect(window, nullptr, FALSE);
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT && app) {
         PAINTSTRUCT paint;
         HDC dc = BeginPaint(window, &paint);
         if (!app->running) FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        EndPaint(window, &paint); SetEvent(app->redraw.get()); return 0;
+        EndPaint(window, &paint);
+        if (app->running && !IsRectEmpty(&paint.rcPaint)) SetEvent(app->redraw.get());
+        return 0;
     }
     return DefWindowProcW(window, message, w, l);
 }

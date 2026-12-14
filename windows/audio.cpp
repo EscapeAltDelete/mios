@@ -50,9 +50,6 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     wave.Samples.wValidBitsPerSample = 32;
     wave.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     wave.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    REFERENCE_TIME period = 0;
-    audioCheck(client->GetDevicePeriod(&period, nullptr), "Query native audio period");
-    defaultPeriodFrames = static_cast<unsigned>((period * 48000 + 9999999) / 10000000);
     audioCheck(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST |
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 0, 0, &wave.Format, &session), "Initialize event-driven playback");
     ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -61,6 +58,12 @@ AudioOutput::AudioOutput(const MIOSWireAudioFormat &format, const std::wstring &
     audioCheck(client->GetBufferSize(&bufferFrames), "Read native audio buffer capacity");
     audioCheck(client->GetService(IID_PPV_ARGS(&render)), "Open native audio render buffer");
     audioCheck(client->GetService(IID_PPV_ARGS(&volume)), "Open stream volume control");
+}
+
+unsigned AudioOutput::defaultPeriodFrames() const {
+    REFERENCE_TIME period = 0;
+    audioCheck(client->GetDevicePeriod(&period, nullptr), "Query native audio period");
+    return static_cast<unsigned>((period * 48000 + 9999999) / 10000000);
 }
 
 REFERENCE_TIME AudioOutput::streamLatency() const {

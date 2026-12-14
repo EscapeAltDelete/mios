@@ -7,6 +7,7 @@
 #import <sys/resource.h>
 #import <mach/mach.h>
 #import <sys/uio.h>
+#import <string.h>
 
 extern int writeAll(const void *, size_t);
 extern int writeVectors(struct iovec *, int);
@@ -56,15 +57,15 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     if (dimensions.width != wire->width || dimensions.height != wire->height) return EINVAL;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     CFDictionaryRef attachment = attachments && CFArrayGetCount(attachments) ? CFArrayGetValueAtIndex(attachments, 0) : NULL;
-    wire->keyframe = !attachment || !CFDictionaryContainsKey(attachment, kCMSampleAttachmentKey_NotSync) ||
-        CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync) == kCFBooleanFalse;
+    const void *notSync = attachment ? CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync) : NULL;
+    wire->keyframe = !notSync || notSync == kCFBooleanFalse;
     const size_t encodedLength = CMBlockBufferGetDataLength(data);
     size_t sets = 0, length = 0, total = encodedLength;
     const uint8_t *bytes = NULL;
     int headerLength = 0;
     if (parameterSet(format, 0, &bytes, &length, &sets, &headerLength) || headerLength != 4) return EINVAL;
     if (wire->keyframe) for (size_t i = 0; i < sets; ++i) {
-        if (parameterSet(format, i, &bytes, &length, NULL, NULL) || length > MIOS_MAX_ACCESS_UNIT) return EINVAL;
+        if ((i && parameterSet(format, i, &bytes, &length, NULL, NULL)) || length > MIOS_MAX_ACCESS_UNIT) return EINVAL;
         total += 4 + length;
     }
     if (!total || total > MIOS_MAX_ACCESS_UNIT) return EOVERFLOW;
@@ -78,21 +79,30 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
         if (!error) error = appendAccessUnitVector(vectors, &used, bytes, length);
     }
     size_t offset = 0;
+    size_t contiguous = 0;
+    char *pointer = NULL;
     while (!error && offset < encodedLength) {
         uint32_t nal;
-        if (encodedLength - offset < 4 || CMBlockBufferCopyDataBytes(data, offset, 4, &nal)) return EINVAL;
+        if (encodedLength - offset < sizeof nal) return EINVAL;
+        if (!contiguous && (CMBlockBufferGetDataPointer(data, offset, &contiguous, NULL, &pointer) || !pointer || !contiguous)) return EINVAL;
+        if (contiguous >= sizeof nal) {
+            memcpy(&nal, pointer, sizeof nal);
+            pointer += sizeof nal;
+            contiguous -= sizeof nal;
+        } else {
+            if (CMBlockBufferCopyDataBytes(data, offset, sizeof nal, &nal)) return EINVAL;
+            contiguous = 0;
+        }
         size_t remaining = CFSwapInt32BigToHost(nal);
-        offset += 4;
+        offset += sizeof nal;
         if (!remaining || remaining > encodedLength - offset) return EINVAL;
-        bool first = true;
+        error = appendAccessUnitVector(vectors, &used, start, sizeof start);
         while (!error && remaining) {
-            size_t contiguous = 0;
-            char *pointer = NULL;
-            if (CMBlockBufferGetDataPointer(data, offset, &contiguous, NULL, &pointer) || !pointer || !contiguous) return EINVAL;
+            if (!contiguous && (CMBlockBufferGetDataPointer(data, offset, &contiguous, NULL, &pointer) || !pointer || !contiguous)) return EINVAL;
             size_t count = MIN(contiguous, remaining);
-            if (first) error = appendAccessUnitVector(vectors, &used, start, sizeof start);
-            if (!error) error = appendAccessUnitVector(vectors, &used, pointer, count);
-            first = false;
+            error = appendAccessUnitVector(vectors, &used, pointer, count);
+            pointer += count;
+            contiguous -= count;
             offset += count;
             remaining -= count;
         }
@@ -116,7 +126,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame;
 - (void)drainOutput;
-- (int)reportResources;
+- (void)reportResources;
 - (void)applyBitrate:(unsigned)value;
 - (void)applyMode:(MIOSWireMode)mode;
 @end
@@ -155,11 +165,12 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             CVPixelBufferGetWidth(image) < 2 || CVPixelBufferGetHeight(image) < 2 ||
             CVPixelBufferGetPixelFormatType(image) != sourceFormat || IOSurfaceGetPixelFormat(surface) != sourceFormat) {
             error = kCMSampleBufferError_InvalidMediaFormat;
+            [condition signal]; [condition unlock];
             fprintf(stderr, "Unexpected encoder source: %zux%zu cv=0x%08x surface=0x%08x ready=%d pts_flags=%u epoch=%lld\n",
                 image ? CVPixelBufferGetWidth(image) : 0, image ? CVPixelBufferGetHeight(image) : 0,
                 image ? CVPixelBufferGetPixelFormatType(image) : 0, surface ? IOSurfaceGetPixelFormat(surface) : 0,
                 sample ? CMSampleBufferDataIsReady(sample) : 0, pts.flags, (long long)pts.epoch);
-            [condition signal]; [condition unlock]; return;
+            return;
         }
         if (inFlight == 2 || submitting) {
             if (inFlight == 2) ++skippedCredits; else ++skippedSubmitting;
@@ -211,9 +222,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)properties, frame, &information);
         uint64_t returned = settings->diagnostics ? nowNS() : 0;
         [condition lock];
+        uint64_t sequence = frame->wire.sequence;
         submitting = false;
-        if (returned) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
-            (unsigned long long)frame->wire.sequence, (unsigned long long)returned);
         if (status || (information & kVTEncodeInfo_FrameDropped)) {
             if ((information & kVTEncodeInfo_FrameDropped) && !frame->dropped) { frame->dropped = true; ++encoderDropped; }
             error = status ? status : kCMSampleBufferError_DataFailed;
@@ -222,6 +232,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         }
         [condition broadcast];
         [condition unlock];
+        if (returned) fprintf(stderr, "MIOS_SUBMIT {\"sequence\":%llu,\"return_ns\":%llu}\n",
+            (unsigned long long)sequence, (unsigned long long)returned);
     }
 }
 - (void)output:(CMSampleBufferRef)sample status:(OSStatus)status flags:(VTEncodeInfoFlags)flags frame:(MIOSEncodeFrame *)frame {
@@ -258,7 +270,6 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         [condition lock];
         if (exportError) {
             if (!error) error = exportError;
-            fprintf(stderr, "Access-unit export failed: %d\n", exportError);
         } else ++completed;
         uint64_t exportedSequence = frame->wire.sequence;
         uint32_t exportedBytes = frame->wire.bytes;
@@ -266,6 +277,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         inFlight = submitted - MIN(completed, acknowledged);
         [condition signal];
         [condition unlock];
+        if (exportError) fprintf(stderr, "Access-unit export failed: %d\n", exportError);
         if (exportBegin) fprintf(stderr, "MIOS_EXPORT {\"sequence\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,\"bytes\":%u}\n",
             (unsigned long long)exportedSequence,
             (unsigned long long)exportBegin, (unsigned long long)exportEnd, exportedBytes);
@@ -276,21 +288,26 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     (void)controller;
     [condition lock]; error = status ? status : kCMSampleBufferError_DataFailed; [condition signal]; [condition unlock];
 }
-- (int)reportResources {
+// Called with condition held; snapshot all counters before releasing it.
+- (void)reportResources {
+    uint64_t sampledAt = nowNS(), sent = submitted, exported = completed, acked = acknowledged;
+    uint64_t delivered = callbacks, noCredits = skippedCredits, busy = skippedSubmitting, dropped = encoderDropped;
+    unsigned pending = inFlight;
+    [condition unlock];
     task_vm_info_data_t memory;
     mach_msg_type_number_t size = TASK_VM_INFO_COUNT;
     kern_return_t status = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &size);
-    if (status) return status;
     struct rusage usage;
-    if (getrusage(RUSAGE_SELF, &usage)) return errno;
-    fprintf(stderr, "MIOS_RESOURCES {\"native_ns\":%llu,\"footprint_bytes\":%llu,\"user_cpu_ns\":%llu,\"system_cpu_ns\":%llu,\"submitted\":%llu,\"completed\":%llu,\"acknowledged\":%llu,\"capture_skipped_busy\":%llu,\"inflight\":%u,\"capture_callbacks\":%llu,\"skipped_credits\":%llu,\"skipped_submitting\":%llu,\"encoder_dropped\":%llu}\n",
-        (unsigned long long)nowNS(), (unsigned long long)memory.phys_footprint,
+    if (!status && getrusage(RUSAGE_SELF, &usage)) status = errno;
+    if (!status) fprintf(stderr, "MIOS_RESOURCES {\"native_ns\":%llu,\"footprint_bytes\":%llu,\"user_cpu_ns\":%llu,\"system_cpu_ns\":%llu,\"submitted\":%llu,\"completed\":%llu,\"acknowledged\":%llu,\"capture_skipped_busy\":%llu,\"inflight\":%u,\"capture_callbacks\":%llu,\"skipped_credits\":%llu,\"skipped_submitting\":%llu,\"encoder_dropped\":%llu}\n",
+        (unsigned long long)sampledAt, (unsigned long long)memory.phys_footprint,
         (unsigned long long)usage.ru_utime.tv_sec * 1000000000 + (unsigned long long)usage.ru_utime.tv_usec * 1000,
         (unsigned long long)usage.ru_stime.tv_sec * 1000000000 + (unsigned long long)usage.ru_stime.tv_usec * 1000,
-        (unsigned long long)submitted, (unsigned long long)completed, (unsigned long long)acknowledged,
-        (unsigned long long)(skippedCredits + skippedSubmitting), inFlight,
-        (unsigned long long)callbacks, (unsigned long long)skippedCredits, (unsigned long long)skippedSubmitting, (unsigned long long)encoderDropped);
-    return 0;
+        (unsigned long long)sent, (unsigned long long)exported, (unsigned long long)acked,
+        (unsigned long long)(noCredits + busy), pending,
+        (unsigned long long)delivered, (unsigned long long)noCredits, (unsigned long long)busy, (unsigned long long)dropped);
+    [condition lock];
+    if (status && !error) error = status;
 }
 // Control methods hold condition, releasing it only while a VT API call is active.
 - (void)applyBitrate:(unsigned)value {
@@ -393,8 +410,10 @@ int captureSession(MIOSCaptureSettings *settings) {
                     dispatch_source_cancel(weakInput); return;
                 }
                 control->used += (size_t)bytes;
+                uint64_t sequence = 0, ackTime = 0;
+                unsigned ackInFlight = 0;
                 if (control->used == size) {
-                    uint64_t sequence = CFSwapInt64LittleToHost(control->incoming.word);
+                    sequence = CFSwapInt64LittleToHost(control->incoming.word);
                     if (control->pending == MIOSReadMode) {
                         MIOSWireMode mode = {CFSwapInt64LittleToHost(control->incoming.mode.codec), CFSwapInt64LittleToHost(control->incoming.mode.height),
                             CFSwapInt64LittleToHost(control->incoming.mode.fps), CFSwapInt64LittleToHost(control->incoming.mode.bitrate)};
@@ -416,12 +435,11 @@ int captureSession(MIOSCaptureSettings *settings) {
                         receiver->stopping = true;
                         settings->reconfigure = false;
                     }
-                    else if (sequence == MIOS_CONSUMER_RESOURCES && !receiver->error) receiver->error = [receiver reportResources];
+                    else if (sequence == MIOS_CONSUMER_RESOURCES) { if (!receiver->error) [receiver reportResources]; }
                     else if (sequence < receiver->sequenceBase || sequence - receiver->sequenceBase != receiver->acknowledged ||
                              sequence - receiver->sequenceBase >= receiver->submitted) receiver->error = EPROTO;
                     else {
-                        if (settings->diagnostics) fprintf(stderr, "MIOS_ACK {\"sequence\":%llu,\"native_ns\":%llu,\"inflight\":%u}\n",
-                            (unsigned long long)sequence, (unsigned long long)nowNS(), receiver->inFlight);
+                        if (settings->diagnostics) { ackTime = nowNS(); ackInFlight = receiver->inFlight; }
                         ++receiver->acknowledged;
                         receiver->inFlight = receiver->submitted - MIN(receiver->completed, receiver->acknowledged);
                     }
@@ -431,6 +449,8 @@ int captureSession(MIOSCaptureSettings *settings) {
                 }
                 bool failed = receiver->error != 0;
                 [receiver->condition unlock];
+                if (ackTime) fprintf(stderr, "MIOS_ACK {\"sequence\":%llu,\"native_ns\":%llu,\"inflight\":%u}\n",
+                    (unsigned long long)sequence, (unsigned long long)ackTime, ackInFlight);
                 if (failed) { cancelOutput(); return; }
             }
         });

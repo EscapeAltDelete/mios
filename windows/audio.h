@@ -26,7 +26,8 @@ class AudioOutput {
     unsigned pendingFrames() const;
 public:
     uint64_t submittedFrames = 0, discontinuities = 0, emptyBufferObservations = 0;
-    unsigned defaultPeriodFrames = 0, bufferFrames = 0;
+    unsigned bufferFrames = 0;
+    unsigned defaultPeriodFrames() const;
     REFERENCE_TIME streamLatency() const;
     static std::vector<AudioDevice> devices();
     AudioOutput(const MIOSWireAudioFormat &, const std::wstring &device, const GUID &session);

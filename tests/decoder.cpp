@@ -216,8 +216,14 @@ int wmain(int argc, wchar_t **argv) {
                 throw std::runtime_error("Decoder-owned compressed storage was overwritten");
             for (unsigned i = 0; i < 64; ++i)
                 if (retained->data[i] != 0x5a) throw std::runtime_error("Retained decoder input was modified");
-            if (prepareCompressedPacket(packet.get(), 8192) || packet->buf->size < 8192 + AV_INPUT_BUFFER_PADDING_SIZE)
-                throw std::runtime_error("Compressed packet growth failed");
+            if (prepareCompressedPacket(packet.get(), 8192) || packet->buf->size < 9000 + AV_INPUT_BUFFER_PADDING_SIZE)
+                throw std::runtime_error("Compressed packet growth did not reserve space");
+            original = packet->buf->buffer;
+            std::memset(packet->data + 9000, 0x5a, AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!prepareCompressedPacket(packet.get(), 9000) || packet->buf->buffer != original || packet->size != 9000)
+                throw std::runtime_error("Moderate packet growth reallocated reserved compressed storage");
+            for (unsigned i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; ++i)
+                if (packet->data[9000 + i]) throw std::runtime_error("Growing packet did not clear decoder padding");
             std::puts("Compressed storage reuse, padding, shared ownership and growth passed");
             MIOSWireFrame frame{};
             frame.color_primaries = frame.ycbcr_matrix = 1;

@@ -256,6 +256,7 @@ int wmain(int argc, wchar_t **argv) {
             HRESULT sharedPeriodStatus = E_NOINTERFACE;
             uint64_t capturePackets = 0;
             REFERENCE_TIME capturePeriod = 0;
+            const auto defaultPeriodFrames = output.defaultPeriodFrames();
             std::vector<float> recording;
             float gain = gapLoopback ? gapLoopbackGain : loopbackGain;
             if (loopback) {
@@ -276,7 +277,7 @@ int wmain(int argc, wchar_t **argv) {
                 WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, loopbackRate, loopbackRate * 4, 4, 16, 0};
                 check(capture->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 0, 0, &pcm, nullptr), "Initialize process-only stereo loopback");
-                capturePeriod = static_cast<REFERENCE_TIME>(output.defaultPeriodFrames) * 10000000 / 48000;
+                capturePeriod = static_cast<REFERENCE_TIME>(defaultPeriodFrames) * 10000000 / 48000;
                 captured.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
                 if (!captured.get()) throw std::runtime_error("Create loopback event failed");
                 check(capture->SetEventHandle(captured.get()), "Set loopback event");
@@ -433,7 +434,7 @@ int wmain(int argc, wchar_t **argv) {
             std::ofstream report(argv[2]);
             report << "{\"blocks\":" << blocks << ",\"submitted_frames\":" << output.submittedFrames
                 << ",\"discontinuities\":" << output.discontinuities << ",\"empty_buffer_observations\":" << output.emptyBufferObservations
-                << ",\"device_default_period_frames\":" << output.defaultPeriodFrames << ",\"buffer_capacity_frames\":" << output.bufferFrames
+                << ",\"device_default_period_frames\":" << defaultPeriodFrames << ",\"buffer_capacity_frames\":" << output.bufferFrames
                 << ",\"reported_stream_latency_100ns\":" << output.streamLatency();
             if (loopback) report << ",\"volume_mute_native_readback_verified\":true,\"loopback_sample_rate\":" << loopbackRate
                 << ",\"loopback_frames\":" << recording.size() / 2 << ",\"loopback_discontinuities\":" << captureDiscontinuities

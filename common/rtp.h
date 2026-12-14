@@ -199,7 +199,8 @@ public:
         unsigned offset = static_cast<unsigned>(packet[16 + metadataSize]) << 24 | static_cast<unsigned>(packet[17 + metadataSize]) << 16 |
             static_cast<unsigned>(packet[18 + metadataSize]) << 8 | packet[19 + metadataSize];
         const auto *payload = packet + header; unsigned size = static_cast<unsigned>(length) - header;
-        std::array<unsigned char, 6> prefix{}; unsigned prefixSize = 0;
+        const auto *nal = payload;
+        unsigned prefixSize = 0;
         unsigned type = packet[1] & 127;
         if (!audio) {
             bool hevc = type == 98;
@@ -208,19 +209,22 @@ public:
             unsigned nalHeader = hevc ? 2 : 1;
             if (fu) {
                 if (size <= nalHeader + 1) return false;
-                if (payload[nalHeader] & 128) {
-                    prefix[3] = 1;
-                    prefix[4] = hevc ? (payload[0] & 0x81) | ((payload[2] & 63) << 1) : (payload[0] & 0xe0) | (payload[1] & 31);
-                    if (hevc) prefix[5] = payload[1];
-                    prefixSize = 4 + nalHeader;
-                }
+                if (payload[nalHeader] & 128) prefixSize = 4 + nalHeader;
                 payload += nalHeader + 1; size -= nalHeader + 1;
-            } else { prefix[3] = 1; prefixSize = 4; }
+            } else prefixSize = 4;
         } else if (type != 97) return false;
         if (offset > bytes || prefixSize + size > bytes - offset) return false;
         if (audio && index == 0) firstPacket = static_cast<uint16_t>(rtp16(packet + 2));
-        std::memcpy(data() + metadataSize + offset, prefix.data(), prefixSize);
-        std::memcpy(data() + metadataSize + offset + prefixSize, payload, size);
+        auto *destination = data() + metadataSize + offset;
+        if (prefixSize) {
+            destination[0] = destination[1] = destination[2] = 0; destination[3] = 1;
+            if (prefixSize == 5) destination[4] = (nal[0] & 0xe0) | (nal[1] & 31);
+            if (prefixSize == 6) {
+                destination[4] = (nal[0] & 0x81) | ((nal[2] & 63) << 1);
+                destination[5] = nal[1];
+            }
+        }
+        std::memcpy(destination + prefixSize, payload, size);
         received[index] = true; ranges[index] = {offset, offset + prefixSize + size}; ++count;
         if (count != parts) return false;
         unsigned end = 0;
