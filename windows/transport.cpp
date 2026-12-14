@@ -216,9 +216,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             certificate = SSL_get1_peer_certificate(dtls); unsigned char actual[32]; valid = miosFingerprint(certificate, actual) && CRYPTO_memcmp(fingerprint, actual, 32) == 0;
             X509_free(certificate); require(valid, "Media identity does not match paired device");
             security = std::make_unique<SecureRTP>(dtls, false);
-            wchar_t fixture[2]{};
-            parityTestLoss = channel == MIOS_VIDEO && GetEnvironmentVariableW(L"MIOS_PARITY_FIXTURE", fixture, 2) == 1;
-            receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO, channel == MIOS_VIDEO && (!parityTestLoss || fixture[0] != L'0'));
+            receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO, channel == MIOS_VIDEO);
             require(WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_CLOSE) == 0, "Watch authenticated media failed");
         }
         OPENSSL_cleanse(credentials.data(), credentials.size()); responseTimeout = 0;
@@ -250,7 +248,7 @@ bool Transport::next() {
             std::array<unsigned char, 1500> packet;
             int length = recv(datagram, reinterpret_cast<char *>(packet.data()), static_cast<int>(packet.size()), 0);
             if (length > 0) {
-                if (receiver->receive(packet.data(), length, parityTestLoss)) {
+                if (receiver->receive(packet.data(), length)) {
                     if (channel == MIOS_VIDEO) {
                         require(receiver->hasExternalStorage(), "Wi-Fi video arrived before packet storage was configured");
                         MIOSWireFrame frame; std::memcpy(&frame, receiver->data(), sizeof frame);
@@ -260,8 +258,7 @@ bool Transport::next() {
                         if (TraceLoggingProviderEnabled(trace, 5, 0))
                             TraceLoggingWrite(trace, "VideoAccessUnit", TraceLoggingLevel(5), TraceLoggingUInt64(frame.sequence, "source_sequence"),
                                 TraceLoggingUInt32(frame.bytes, "bytes"), TraceLoggingUInt32(frame.keyframe, "keyframe"),
-                                TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"),
-                                TraceLoggingUInt8((packet[1] & 127) == videoParityType, "repaired"));
+                                TraceLoggingUInt8(needKeyframe, "recovery_required"), TraceLoggingUInt64(clockNS(), "client_ns"));
                         if (needKeyframe && !frame.keyframe) {
                             uint64_t now = GetTickCount64();
                             if (keyframeRetry.due(now, receiver->lostKeyframe || sequenceGap)) requestKeyframe(now);

@@ -39,7 +39,6 @@ class Transport {
     SSL *session = nullptr, *dtls = nullptr;
     std::unique_ptr<SecureRTP> security;
     std::unique_ptr<RTPReceiver> receiver;
-    bool parityTestLoss = false;
     Handle ready, udpReady;
     HANDLE stop, activity = nullptr, completion = nullptr;
     std::function<void()> onActivity, onCompletion;
