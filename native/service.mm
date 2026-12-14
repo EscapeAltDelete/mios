@@ -375,35 +375,40 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 unsigned char bytes[16384]; int count = SSL_read(tls, bytes, sizeof bytes);
                 if (count > 0) {
                     requests.insert(requests.end(), bytes, bytes + count);
-                    while (requests.size() >= sizeof(MIOSRecord)) {
-                        MIOSRecord request; std::memcpy(&request, requests.data(), sizeof request);
+                    size_t consumed = 0;
+                    while (requests.size() - consumed >= sizeof(MIOSRecord)) {
+                        MIOSRecord request; std::memcpy(&request, requests.data() + consumed, sizeof request);
                         require(request.size <= 16384 && (request.type == MIOS_DATA || (request.type == 4 && !request.size)), "Invalid client service record");
-                        if (requests.size() < sizeof request + request.size) break;
+                        if (requests.size() - consumed < sizeof request + request.size) break;
                         if (request.type == 4) finishInput = true;
                         else {
                             require(!finishInput, "Input after service shutdown");
-                            auto begin = requests.begin() + sizeof request;
+                            const auto *begin = requests.data() + consumed + sizeof request;
                             if (dtls && channel == MIOS_VIDEO) workerControl.insert(workerControl.end(), begin, begin + request.size);
                             else {
                                 // The existing audio clock request also opts in to relay diagnostics.
                                 if (dtls && channel == MIOS_AUDIO && request.size == 2 * sizeof(uint64_t)) {
-                                    uint64_t value; std::memcpy(&value, requests.data() + sizeof request, sizeof value);
+                                    uint64_t value; std::memcpy(&value, begin, sizeof value);
                                     if (value == MIOS_CONSUMER_CLOCK) relayDiagnostics = true;
                                 }
                                 incoming.insert(incoming.end(), begin, begin + request.size);
                             }
                         }
-                        requests.erase(requests.begin(), requests.begin() + sizeof request + request.size);
+                        consumed += sizeof request + request.size;
                     }
+                    if (consumed) requests.erase(requests.begin(), requests.begin() + consumed);
                     if (dtls && channel == MIOS_VIDEO) {
-                        while (workerControl.size() >= 8) {
-                            uint64_t value; std::memcpy(&value, workerControl.data(), 8);
+                        consumed = 0;
+                        while (workerControl.size() - consumed >= sizeof(uint64_t)) {
+                            uint64_t value; std::memcpy(&value, workerControl.data() + consumed, sizeof value);
                             size_t length = value == MIOS_CONSUMER_MODE ? 40 : value == MIOS_CONSUMER_CLOCK ? 16 : 8;
-                            if (workerControl.size() < length) break;
+                            if (workerControl.size() - consumed < length) break;
                             if (value == MIOS_CONSUMER_DIAGNOSTICS) relayDiagnostics = true;
-                            if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), workerControl.begin(), workerControl.begin() + length);
-                            workerControl.erase(workerControl.begin(), workerControl.begin() + length);
+                            auto begin = workerControl.begin() + consumed;
+                            if (value > UINT64_MAX - 16) incoming.insert(incoming.end(), begin, begin + length);
+                            consumed += length;
                         }
+                        if (consumed) workerControl.erase(workerControl.begin(), workerControl.begin() + consumed);
                     }
                 } else if (SSL_get_error(tls, count) != SSL_ERROR_WANT_READ && SSL_get_error(tls, count) != SSL_ERROR_WANT_WRITE) { networkOpen = false; break; }
             }

@@ -191,11 +191,10 @@ public:
             else frame.resize(frameBytes);
             std::memcpy(data(), packet + 16, metadataSize);
             uint32_t key = 0;
-            if (!audio) std::memcpy(&key, data() + offsetof(MIOSWireFrame, keyframe), sizeof key);
+            if (!audio) std::memcpy(&key, packet + 16 + offsetof(MIOSWireFrame, keyframe), sizeof key);
             keyframe = key != 0;
-        }
-        if (seq != sourceSequence || parts != received.size() || frameBytes != metadataSize + bytes ||
-            received[index] || std::memcmp(data(), packet + 16, metadataSize)) return false;
+        } else if (seq != sourceSequence || parts != received.size() || frameBytes != metadataSize + bytes ||
+                   received[index] || std::memcmp(data(), packet + 16, metadataSize)) return false;
         unsigned offset = static_cast<unsigned>(packet[16 + metadataSize]) << 24 | static_cast<unsigned>(packet[17 + metadataSize]) << 16 |
             static_cast<unsigned>(packet[18 + metadataSize]) << 8 | packet[19 + metadataSize];
         const auto *payload = packet + header; unsigned size = static_cast<unsigned>(length) - header;
