@@ -30,13 +30,19 @@ Keep host-side research, diagnostics, measurements, results, temporary tools and
 
 ## Builds and tests
 
-All compilation, automated validation, packaging and release generation run through GitHub Actions with pinned actions and toolchains. Automated tests run exclusively on GitHub-hosted runners. They use generated media, loopback networking and temporary test identities; they must not connect to personal devices, use self-hosted runners or receive device credentials.
+All compilation, automated regression tests, software validation, packaging and release generation run exclusively on GitHub-hosted Actions runners with pinned actions and toolchains. Do not build locally or use self-hosted runners.
 
-Every individual test, benchmark or diagnostic invocation must finish within 20 seconds INCLUDING setup and cleanup. Enforce an external deadline with cleanup time reserved and terminate owned processes on timeout. Never split an endurance test into segments to evade the limit. Compilation, dependency builds and packaging may take longer.
+Physical hardware testing is explicitly permitted when real-world measurements are required. Use the user's authorized Windows computer and iOS devices to test GitHub-built artifacts, measure performance, investigate latency, verify hardware acceleration and validate actual USB and Wi-Fi behavior. Automated local hardware diagnostics and benchmarks are permitted. They supplement hosted CI rather than replace it.
 
-Exercise real shared protocol/codec code with reproducible software fixtures. Measure latency stages separately and report sample count, median, p95, p99 and worst case where meaningful. CI software timings are not device capture latency, hardware GPU performance, network-path latency or physical display scanout. Do not claim long-term stability from short tests or improvements without comparative evidence. Separate correctness gates from noisy hosted-runner performance observations.
+Keep device credentials, physical measurements and diagnostic results local. Never grant GitHub runners access to personal devices or upload personal device evidence. Remove temporary instrumentation and device artifacts after testing.
 
-Keep generated reports and media out of Git commits. CI may produce temporary outputs and concise software-only summaries; no device evidence is uploaded. Required behavioral tests, security checks and legitimate error handling must survive repository cleanup.
+Every individual test, benchmark or diagnostic invocation must finish within 20 seconds, including setup and cleanup, unless the user explicitly authorizes a longer test. Enforce external deadlines and terminate owned processes on timeout. Compilation, dependency builds and packaging may take longer.
+
+Every test must serve a specific purpose. Stop as soon as sufficient evidence exists to accept or reject a change. Do not repeat equivalent tests or continue collecting data without reason. Prioritize implementing verified improvements.
+
+Exercise real shared protocol and codec code with reproducible software fixtures. Report sample count, median, p95, p99 and worst case where meaningful. Distinguish hosted software measurements from physical hardware performance. Do not claim improvements or stability without supporting evidence.
+
+Keep generated reports and media out of Git commits. Required behavioral tests, security checks and legitimate error handling must survive repository cleanup.
 
 ## Distribution
 
