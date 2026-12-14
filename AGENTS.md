@@ -20,6 +20,8 @@ USB uses direct USBMux with authenticated TLS. Wi-Fi media uses independent DTLS
 
 Remote control and audio default on after authorization and fail independently. Input must release touches, keys and Home on cancellation, focus loss or disconnect. Right-click uses native HID consumer Home down/up, not a text-navigation key or keyboard shortcut. Keep emergency control disable available. Do not advertise unverified capabilities or compatibility with unavailable future platform interfaces.
 
+Prefer GitHub Copilot subagents operating under the separate Student allowance for independent research, codebase exploration, straightforward implementation, test preparation and review when delegation reduces Codex usage. Run independent tasks in parallel when useful. Require concise, evidence-based results and avoid duplicated work. The main agent retains responsibility for architectural decisions, correctness, integration and final verification. Do not delegate trivial tasks when coordination costs exceed the savings.
+
 ## GitHub, privacy and storage
 
 Work only on main. Use the EscapeAltDelete GitHub account and escapealtdelete with the account noreply address for Git author/committer. Commit and push each coherent change and verify the remote SHA. Preserve published tags and binary assets; do not rewrite history for cosmetic cleanup.
