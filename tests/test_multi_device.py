@@ -33,19 +33,22 @@ class MultiDeviceContracts(unittest.TestCase):
     def test_only_current_peer_records_are_accepted(self):
         self.assertNotIn('stringByAppendingPathComponent:@"peer"', SERVICE)
         self.assertNotIn('L"paired-device.bin"', TRANSPORT)
-        self.assertIn("return record.length == 32 && CRYPTO_memcmp(record.bytes, peer, 32) == 0;", SERVICE)
-        self.assertIn('require(authorized, "Computer is not paired")', SERVICE)
+        self.assertIn("read(record.fd, bytes, sizeof bytes) == 32 && CRYPTO_memcmp(bytes, peer, 32) == 0", SERVICE)
+        self.assertIn('require(trustedPeer(record, peer), "Computer is not paired")', SERVICE)
 
     def test_enrollment_requires_both_approvals_and_preserves_sessions(self):
         self.assertIn("if (windowsConfirmed && ipadApproved && !terminateService)", SERVICE)
-        enrollment = SERVICE.split("if (request[1] == MIOS_PAIR)", 1)[1].split("require(authorized,", 1)[0]
+        enrollment = SERVICE.split("if (request[1] == MIOS_PAIR)", 1)[1].split("else if (request[1] == MIOS_REVOKE)", 1)[0]
         self.assertNotIn("SIGHUP", enrollment)
         self.assertIn('require(confirmation == 1, "Pairing was not approved on the device")', TRANSPORT)
 
     def test_revocation_only_removes_matching_computer(self):
         self.assertIn("NSString *record = pairedPeerPath(state, peer);", SERVICE)
-        self.assertIn("unlink(record.fileSystemRepresentation)", SERVICE)
-        self.assertIn("tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);", SERVICE)
+        revoke = SERVICE.split("else if (request[1] == MIOS_REVOKE)", 1)[1].split("} else {", 1)[0]
+        self.assertIn("PeerRecord::revoke(record.fileSystemRepresentation)", revoke)
+        self.assertLess(revoke.index("kill(parent, SIGHUP)"), revoke.index("tlsWrite(tls, &result, 1)"))
+        self.assertIn("for (pid_t pid : clients) kill(pid, SIGHUP)", SERVICE)
+        self.assertIn("if (!record.linked())", SERVICE)
 
     def test_pc_pins_the_actual_cert_per_target(self):
         self.assertIn("static std::wstring pairedDeviceName(", TRANSPORT)

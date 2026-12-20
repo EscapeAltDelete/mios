@@ -3,6 +3,7 @@
 #include "../common/tls.h"
 #include "../common/rtp.h"
 #include "relay.h"
+#include "peer.h"
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/file.h>
@@ -134,9 +135,9 @@ static NSString *pairedPeerPath(NSString *directory, const unsigned char peer[32
         stringByAppendingPathComponent:[NSString stringWithUTF8String:name]];
 }
 
-static bool trustedPeer(NSString *directory, const unsigned char peer[32]) {
-    NSData *record = [NSData dataWithContentsOfFile:pairedPeerPath(directory, peer)];
-    return record.length == 32 && CRYPTO_memcmp(record.bytes, peer, 32) == 0;
+static bool trustedPeer(const PeerRecord &record, const unsigned char peer[32]) {
+    unsigned char bytes[33];
+    return read(record.fd, bytes, sizeof bytes) == 32 && CRYPTO_memcmp(bytes, peer, 32) == 0;
 }
 
 static unsigned char approvePair(SSL *tls, NSString *directory, const unsigned char peer[32]) {
@@ -263,7 +264,12 @@ static SSL *datagramSession(SSL *control, SSL_CTX *context, int &socket, const u
     timeval timeout{5, 0}; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     unsigned char first[1500]; sockaddr_in source{}; length = sizeof source;
     nonblocking(socket);
-    require(waitSocket(socket, POLLIN, 5000), "DTLS peer did not arrive");
+    const auto arrival = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(arrival - std::chrono::steady_clock::now()).count();
+        require(remaining > 0, "DTLS peer did not arrive");
+        if (waitSocket(socket, POLLIN, static_cast<int>(remaining))) break;
+    }
     ssize_t count = recvfrom(socket, first, sizeof first, MSG_PEEK, reinterpret_cast<sockaddr *>(&source), &length);
     require(count > 0 && source.sin_addr.s_addr == address.sin_addr.s_addr, "DTLS peer did not match authenticated connection");
     require(connect(socket, reinterpret_cast<sockaddr *>(&source), sizeof source) == 0, "Connect DTLS peer");
@@ -320,7 +326,7 @@ struct VideoDatagrams {
     }
 };
 
-static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls, NSString *state) {
+static void bridge(SSL *tls, int network, const char *executable, unsigned channel, int udp, SSL *dtls, NSString *state, const PeerRecord &record) {
     int pipes[3][2];
     for (auto &p : pipes) require(pipe(p) == 0, "Create isolated native worker pipe");
     posix_spawn_file_actions_t actions;
@@ -360,6 +366,10 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     };
     try {
         while (!terminateService && (outputOpen || errorsOpen || sent < outgoing.size)) {
+            if (reloadClients) {
+                reloadClients = 0;
+                if (!record.linked()) { networkOpen = false; break; }
+            }
             pollfd fds[] = {{network, static_cast<short>((incoming.size() == written ? POLLIN : 0) | (sent < outgoing.size ? POLLOUT : 0)), 0},
                 {input, static_cast<short>(written < incoming.size() ? POLLOUT : 0), 0},
                 {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0},
@@ -370,6 +380,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
             if (fds[4].revents) {
                 unsigned char signals[32]; while (read(signalRead, signals, sizeof signals) > 0) {}
                 if (terminateService) { networkOpen = false; break; }
+                if (reloadClients) continue;
             }
             if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) || (SSL_pending(tls) && incoming.size() == written)) {
                 unsigned char bytes[16384]; int count = SSL_read(tls, bytes, sizeof bytes);
@@ -536,22 +547,29 @@ static void connection(int socket, SSL_CTX *context, SSL_CTX *datagram, NSString
         bool valid = miosFingerprint(certificate, peer); X509_free(certificate); require(valid, "Missing client identity");
         uint32_t request[3]; tlsRead(tls, request, sizeof request);
         require(request[0] == MIOS_SERVICE_MAGIC && request[1] >= MIOS_VIDEO && request[1] <= MIOS_REVOKE && request[2] <= 1, "Unsupported native service request");
-        bool authorized = trustedPeer(state, peer);
         if (request[1] == MIOS_PAIR) {
             timeout.tv_sec = 50; setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
             unsigned char result = approvePair(tls, state, peer);
             tlsWrite(tls, &result, 1);
-        } else {
-            require(authorized, "Computer is not paired");
-            if (request[1] == MIOS_REVOKE) {
-                NSString *record = pairedPeerPath(state, peer);
-                if (unlink(record.fileSystemRepresentation) != 0)
-                    require(errno == ENOENT, "Revoke paired computer");
-                unsigned char result = 1; tlsWrite(tls, &result, 1); kill(getppid(), SIGHUP);
-            } else {
-                if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }
-                bridge(tls, socket, executable, request[1], udp, dtls, state);
+        } else if (request[1] == MIOS_REVOKE) {
+            // Only the authenticated certificate's own record can be removed. A lost
+            // acknowledgement must allow the same client to finish revocation.
+            NSString *record = pairedPeerPath(state, peer);
+            PeerRecord current(record.fileSystemRepresentation);
+            if (current.fd < 0) require(errno == ENOENT, "Read pairing to revoke");
+            else {
+                require(trustedPeer(current, peer), "Invalid pairing record");
+                require(PeerRecord::revoke(record.fileSystemRepresentation), "Revoke paired computer");
+                pid_t parent = getppid();
+                require(parent > 1 && kill(parent, SIGHUP) == 0, "Notify active sessions");
             }
+            unsigned char result = 1; tlsWrite(tls, &result, 1);
+        } else {
+            PeerRecord record(pairedPeerPath(state, peer).fileSystemRepresentation);
+            require(trustedPeer(record, peer), "Computer is not paired");
+            if (request[2]) { require(request[1] != MIOS_INPUT, "Input requires its ordered channel"); dtls = datagramSession(tls, datagram, udp, peer); }
+            require(record.linked(), "Computer pairing revoked");
+            bridge(tls, socket, executable, request[1], udp, dtls, state, record);
         }
     } catch (const std::exception &) { /* No private peer data or credentials enter persistent logs. */ }
     SSL_free(dtls); SSL_free(tls); if (udp >= 0) close(udp); close(socket);
@@ -613,7 +631,7 @@ extern "C" int serveDaemon(const char *directory, const char *executable) {
             require(prepareSignals(), "Prepare native service lifecycle events");
             puts("mios service ready"); fflush(stdout);
             while (!terminateService) {
-                if (reloadClients) { for (pid_t pid : clients) kill(pid, SIGTERM); reloadClients = 0; }
+                if (reloadClients) { reloadClients = 0; for (pid_t pid : clients) kill(pid, SIGHUP); }
                 if (reapClients) { reapClients = 0; int status; pid_t pid; while ((pid = waitpid(-1, &status, WNOHANG)) > 0) clients.erase(pid); }
                 pollfd ready[] = {{listener, POLLIN, 0}, {signalRead, POLLIN, 0}}; int result = poll(ready, 2, -1);
                 if (result < 0 && errno == EINTR) continue;

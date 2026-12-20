@@ -1,4 +1,6 @@
 #include "../native/relay.h"
+#include "../native/peer.h"
+#include <cstdlib>
 #include <cassert>
 #include <cerrno>
 #include <csignal>
@@ -6,6 +8,19 @@
 #include <vector>
 
 int main() {
+    char first[] = "peer-one-XXXXXX", second[] = "peer-two-XXXXXX";
+    int a = mkstemp(first), b = mkstemp(second);
+    assert(a >= 0 && b >= 0);
+    close(a); close(b);
+    PeerRecord original(first), independent(second);
+    assert(original.linked() && independent.linked());
+    assert(PeerRecord::revoke(first) && PeerRecord::revoke(first));
+    assert(!original.linked() && independent.linked());
+    int replacement = open(first, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(replacement >= 0);
+    close(replacement);
+    assert(PeerRecord(first).linked() && !original.linked());
+    assert(PeerRecord::revoke(first) && PeerRecord::revoke(second));
     int pipeEnds[2];
     assert(pipe(pipeEnds) == 0);
     ServiceRecord record;

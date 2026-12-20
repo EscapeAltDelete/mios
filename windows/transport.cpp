@@ -181,7 +181,11 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
         require(pin.size() == 32 && CRYPTO_memcmp(pin.data(), fingerprint, 32) == 0, "Saved device fingerprint mismatch; refusing the connection.");
         bool udp = !usb && (requested == MIOS_VIDEO || requested == MIOS_AUDIO);
         uint32_t request[] = {MIOS_SERVICE_MAGIC, requested, udp ? 1u : 0u}; rawWrite(request, sizeof request);
-        if (requested == MIOS_REVOKE) { unsigned char result = 0; rawRead(&result, 1); require(result == 1, "Revoke device pairing failed"); ended = true; return; }
+        if (requested == MIOS_REVOKE) {
+            responseTimeout = 8000;
+            unsigned char result = 0; rawRead(&result, 1);
+            require(result == 1, "Revoke device pairing failed"); ended = true; return;
+        }
         if (udp) {
             responseTimeout = 8000;
             uint32_t port = 0; rawRead(&port, sizeof port); require(port > 0 && port <= 65535, "Invalid authenticated DTLS port");
