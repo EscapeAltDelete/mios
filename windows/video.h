@@ -114,7 +114,7 @@ class Video {
     ComPtr<ID3D11VideoProcessorOutputView> destination;
     ComPtr<ID3D11Texture2D> inputTexture;
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> inputViews;
-    Microsoft::WRL::Wrappers::Event completed, presentationReady;
+    Microsoft::WRL::Wrappers::Event completed;
     uint64_t fenceValue = 0, fenceDeadline = 0;
     UINT width = 0, height = 0, visibleWidth = 0, visibleHeight = 0, frameRate = 0, outputWidth = 0, outputHeight = 0;
     UINT configuredRotation = UINT_MAX;
@@ -219,8 +219,6 @@ public:
         ComPtr<IDXGISwapChain2> latency;
         check(swap.As(&latency), "Get swap chain latency control");
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
-        presentationReady.Attach(latency->GetFrameLatencyWaitableObject());
-        if (!presentationReady.IsValid()) throw std::runtime_error("Get presentation readiness event failed");
     }
     void configure(const MIOSWireFrame &frame) {
         if (decoder && frame.codec == codec && frame.width == width && frame.height == height &&
@@ -349,10 +347,6 @@ public:
         if (!GetClientRect(window, &client)) throw std::runtime_error("Read output window dimensions failed");
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
         if (!w || !h) return;
-        HANDLE waits[] = {stop, presentationReady.Get()};
-        DWORD ready = WaitForMultipleObjects(2, waits, FALSE, 5000);
-        if (ready == WAIT_OBJECT_0) throw std::runtime_error("Connection cancelled");
-        if (ready != WAIT_OBJECT_0 + 1) throw std::runtime_error("Presentation readiness failed or timed out");
         if (!processor || w != outputWidth || h != outputHeight) resize(w, h);
         if (inputTexture.Get() != texture) {
             D3D11_TEXTURE2D_DESC layout;
