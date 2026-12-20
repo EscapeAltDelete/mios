@@ -35,6 +35,44 @@ static inline CVMetalTextureCacheRef pyroCache(EmberwaveContext *context) {
     return cache;
 }
 
+typedef struct {
+    VTPixelTransferSessionRef transfer;
+    CVPixelBufferRef output;
+} MIOSPyroScale;
+
+static inline void pyroScaleRelease(MIOSPyroScale *scale) {
+    if (scale->transfer) {
+        VTPixelTransferSessionInvalidate(scale->transfer);
+        CFRelease(scale->transfer);
+    }
+    if (scale->output) CVPixelBufferRelease(scale->output);
+    *scale = (MIOSPyroScale){0};
+}
+
+// Display writeback can deliver compositor dimensions even when a different
+// size was requested. The synchronous encoder finishes before the next reuse.
+static inline OSStatus pyroSource(MIOSPyroScale *scale, CVPixelBufferRef *image, unsigned width, unsigned height) {
+    if (CVPixelBufferGetPlaneCount(*image) != 2) return kCVReturnInvalidPixelFormat;
+    CGRect full = CGRectMake(0, 0, CVPixelBufferGetWidth(*image), CVPixelBufferGetHeight(*image));
+    CGRect clean = CVImageBufferGetCleanRect(*image);
+    if (width == full.size.width && height == full.size.height && CGRectEqualToRect(clean, full)) return noErr;
+    if (!scale->transfer) {
+        NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{},
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
+        OSStatus status = CVPixelBufferCreate(NULL, width, height, MIOS_SOURCE_FORMAT,
+            (__bridge CFDictionaryRef)attributes, &scale->output);
+        if (!status) status = VTPixelTransferSessionCreate(NULL, &scale->transfer);
+        if (!status) status = VTSessionSetProperty(scale->transfer, kVTPixelTransferPropertyKey_ScalingMode,
+            kVTScalingMode_CropSourceToCleanAperture);
+        if (status) { pyroScaleRelease(scale); return status; }
+        fprintf(stderr, "MIOS_INFO PyroWave capture %.0fx%.0f clean %.0fx%.0f to %ux%u\n",
+            full.size.width, full.size.height, clean.size.width, clean.size.height, width, height);
+    }
+    OSStatus status = VTPixelTransferSessionTransferImage(scale->transfer, *image, scale->output);
+    if (!status) *image = scale->output;
+    return status;
+}
+
 static inline int pyroEncode(EmberwaveEncoder *encoder, CVMetalTextureCacheRef cache, CVPixelBufferRef image,
     uint8_t *buffer, size_t budget, MIOSWireFrame *wire) {
     if (CVPixelBufferGetWidth(image) != wire->width || CVPixelBufferGetHeight(image) != wire->height ||

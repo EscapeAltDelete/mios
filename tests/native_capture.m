@@ -62,6 +62,7 @@ int main(int argc, char **argv) {
         CVPixelBufferRef image = NULL;
         assert(!CVPixelBufferCreate(NULL, width, height, MIOS_SOURCE_FORMAT, (__bridge CFDictionaryRef)attributes, &image));
         uint8_t bytes[width * height / 8];
+        MIOSPyroScale scale = {0};
         for (unsigned seq = 0; seq < 2; ++seq) {
             assert(!CVPixelBufferLockBaseAddress(image, 0));
             for (unsigned y = 0; y < height; ++y) {
@@ -70,6 +71,11 @@ int main(int argc, char **argv) {
             }
             memset(CVPixelBufferGetBaseAddressOfPlane(image, 1), 128, CVPixelBufferGetBytesPerRowOfPlane(image, 1) * (height / 2));
             assert(!CVPixelBufferUnlockBaseAddress(image, 0));
+            CVPixelBufferRef source = image;
+            assert(!pyroSource(&scale, &source, width, height) && source == image);
+            assert(!pyroSource(&scale, &source, width / 2, height / 2));
+            assert(source == scale.output && CVPixelBufferGetWidth(source) == width / 2 &&
+                CVPixelBufferGetHeight(source) == height / 2 && CVPixelBufferGetIOSurface(source));
             MIOSWireFrame wire = {.magic=MIOS_FRAME_MAGIC, .sequence=seq, .codec=MIOS_CODEC_PYROWAVE,
                 .width=width, .height=height, .visible_width=width, .visible_height=height, .nominal_fps=60,
                 .color_primaries=1, .transfer_function=13, .ycbcr_matrix=1};
@@ -78,6 +84,7 @@ int main(int argc, char **argv) {
             assert(fwrite(&wire, sizeof wire, 1, fixture) == 1 && fwrite(bytes, wire.bytes, 1, fixture) == 1);
         }
         assert(!fclose(fixture));
+        pyroScaleRelease(&scale);
         CVPixelBufferRelease(image);
         CFRelease(cache);
         emberwave_encoder_destroy(wave);

@@ -119,6 +119,7 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     EmberwaveContext *gpu;
     EmberwaveEncoder *pyro;
     CVMetalTextureCacheRef textureCache;
+    MIOSPyroScale scale;
     NSMutableData *compressed[2];
     size_t budget;
     MIOSEncodeFrame frames[2];
@@ -152,6 +153,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     return self;
 }
 - (void)dealloc {
+    pyroScaleRelease(&scale);
     if (textureCache) CFRelease(textureCache);
     if (pyro) emberwave_encoder_destroy(pyro);
     if (gpu) emberwave_context_destroy(gpu);
@@ -234,7 +236,8 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         if (!status && pyro) {
             NSMutableData *buffer = compressed[(submission - 1) % 2];
             if (buffer.length < budget) buffer.length = budget;
-            status = pyroEncode(pyro, textureCache, image, buffer.mutableBytes, budget, &frame->wire);
+            status = pyroSource(&scale, &image, outputWidth, outputHeight);
+            if (!status) status = pyroEncode(pyro, textureCache, image, buffer.mutableBytes, budget, &frame->wire);
             if (!status) [self output:NULL status:noErr flags:0 submission:submission];
         } else if (!status) {
             status = VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)properties, (void *)(uintptr_t)submission, &information);
