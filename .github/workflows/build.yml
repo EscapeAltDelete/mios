@@ -105,6 +105,10 @@ jobs:
                   if result:
                       raise subprocess.CalledProcessError(result, [executable, case])
           PY
+      - name: Test encoder drop ordering, slot reuse and acknowledgments
+        run: |
+          xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -Wl,-dead_strip -framework Foundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox tests/native_capture.m native/io.m -o "$HOME/Downloads/mios/build/mios-capture-test"
+          python3 -c 'import os, subprocess; subprocess.run([os.path.expanduser("~/Downloads/mios/build/mios-capture-test")], timeout=15, check=True)'
       - name: Test native relay records, partial reads and assembly
         run: |
           xcrun --sdk macosx clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/native_relay.cpp -o "$HOME/Downloads/mios/build/mios-relay-test"
