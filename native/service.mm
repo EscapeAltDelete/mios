@@ -365,6 +365,13 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     auto command = [&](uint64_t value) {
         auto *p = reinterpret_cast<unsigned char *>(&value); incoming.insert(incoming.end(), p, p + sizeof value);
     };
+    auto flushInput = [&] {
+        ssize_t count = write(input, incoming.data() + written, incoming.size() - written);
+        if (count > 0) {
+            written += static_cast<size_t>(count);
+            if (written == incoming.size()) { incoming.clear(); written = 0; }
+        } else require(count < 0 && (errno == EINTR || errno == EAGAIN), "Write native worker command");
+    };
     try {
         while (!terminateService && (outputOpen || errorsOpen || sent < outgoing.size)) {
             if (reloadClients) {
@@ -446,11 +453,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                     tlsReady.writeEvent = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
                 }
             }
-            if (fds[1].revents & (POLLOUT | POLLERR)) {
-                ssize_t count = write(input, incoming.data() + written, incoming.size() - written);
-                if (count > 0) { written += static_cast<size_t>(count); if (written == incoming.size()) { incoming.clear(); written = 0; } }
-                else require(errno == EINTR || errno == EAGAIN, "Write native worker command");
-            }
+            if (written < incoming.size() && (fds[1].revents & (POLLOUT | POLLERR))) flushInput();
             if (finishInput && incoming.empty() && input >= 0) { close(input); input = -1; }
             for (unsigned index = 2; index < 4 && sent == outgoing.size; ++index) {
                 bool &open = index == 2 ? outputOpen : errorsOpen;
@@ -487,6 +490,9 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         if (channel == MIOS_VIDEO) {
                             MIOSWireFrame frame; std::memcpy(&frame, frameData, sizeof frame); codec = frame.codec;
                             timestamp = static_cast<uint32_t>(frame.presentation_ns / 100000 * 9);
+                            // MediaPipe owns the entire compressed frame now. Return
+                            // the capture credit before the Wi-Fi send burst.
+                            if (input >= 0) { command(seq); flushInput(); }
                         } else {
                             MIOSWireAudioBlock block; std::memcpy(&block, frameData, sizeof block); timestamp = static_cast<uint32_t>(block.sample_position);
                         }
@@ -511,8 +517,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         }
                         if (channel == MIOS_VIDEO) {
                             uint64_t sendEnd = relayDiagnostics ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                            command(seq);
-                            if (!delivered) command(MIOS_CONSUMER_KEYFRAME);
+                            if (!delivered && input >= 0) command(MIOS_CONSUMER_KEYFRAME);
                             // Relay lines must not split an in-progress worker status line.
                             if (relayDiagnostics && !statusLineOpen) {
                                 char timing[relayTimingLineSize];

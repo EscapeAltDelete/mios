@@ -36,7 +36,9 @@ static NSDictionary *encoderProperties(unsigned width, unsigned height, NSNumber
     NSDictionary *base = @{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:fps,
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:fps,
+        // Keep periodic refreshes five seconds apart at nominal rate. Loss
+        // recovery and mode changes can still force an immediate keyframe.
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(MIN(5ULL * fps.unsignedIntValue, (uint64_t)INT32_MAX)),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:bitrate,
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)(hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)};
     unsigned codedWidth = MIOSCodedDimension(width), codedHeight = MIOSCodedDimension(height);
