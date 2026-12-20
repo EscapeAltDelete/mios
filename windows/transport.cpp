@@ -73,9 +73,27 @@ void Transport::cleanup() {
 }
 Transport::~Transport() { cleanup(); }
 
+long Transport::socketEvents(bool reading) {
+    WSANETWORKEVENTS events{};
+    require(WSAEnumNetworkEvents(socket, ready.get(), &events) == 0, "Read native socket readiness failed");
+    const long mask = events.lNetworkEvents;
+    // Enumeration resets readiness for both directions. Video has a concurrent
+    // command writer, so pass any consumed notification to the other waiter.
+    if (mask && readWake.get()) {
+        if (!reading) SetEvent(readWake.get());
+        else {
+            std::lock_guard lock(tlsMutex);
+            if (mask & (FD_CLOSE | FD_WRITE | (writerWantsRead ? FD_READ : 0))) SetEvent(writeWake.get());
+        }
+    }
+    return mask;
+}
+
 void Transport::waitReady(bool output, uint64_t deadline) {
     for (;;) {
-        HANDLE waits[4] = {ready.get(), stop}; DWORD count = 2;
+        HANDLE waits[5] = {ready.get(), stop}; DWORD count = 2;
+        HANDLE wake = output ? readWake.get() : writeWake.get();
+        if (wake) waits[count++] = wake;
         DWORD a = MAXDWORD, c = MAXDWORD;
         if (output && activity) { a = count; waits[count++] = activity; }
         if (output && completion) { c = count; waits[count++] = completion; }
@@ -83,8 +101,9 @@ void Transport::waitReady(bool output, uint64_t deadline) {
         if (output && completion && completionDeadline && (!end || completionDeadline < end)) end = completionDeadline;
         DWORD timeout = end ? static_cast<DWORD>(end > now ? std::min(end - now, uint64_t(MAXDWORD - 1)) : 0) : INFINITE;
         DWORD event = WaitForMultipleObjects(count, waits, FALSE, timeout);
-        if (event == WAIT_OBJECT_0) { WSANETWORKEVENTS events{}; require(WSAEnumNetworkEvents(socket, ready.get(), &events) == 0, "Read native socket readiness failed"); return; }
+        if (event == WAIT_OBJECT_0) { socketEvents(output); return; }
         if (event == WAIT_OBJECT_0 + 1) throw std::runtime_error("Connection cancelled");
+        if (wake && event == WAIT_OBJECT_0 + 2) return;
         if (event == WAIT_OBJECT_0 + a) { onActivity(); return; }
         else if (event == WAIT_OBJECT_0 + c) { onCompletion(); return; }
         else if (event == WAIT_TIMEOUT) {
@@ -103,7 +122,13 @@ int Transport::transfer(void *data, int size, bool writing) {
         if (requested != configured) { configured = requested; deadline = configured ? GetTickCount64() + configured : 0; }
         if (deadline && GetTickCount64() >= deadline) throw std::runtime_error("Device response timed out");
         int count, error;
-        { std::lock_guard lock(tlsMutex); ERR_clear_error(); count = writing ? SSL_write(session, data, size) : SSL_read(session, data, size); error = count > 0 ? 0 : SSL_get_error(session, count); }
+        {
+            std::lock_guard lock(tlsMutex);
+            ERR_clear_error();
+            count = writing ? SSL_write(session, data, size) : SSL_read(session, data, size);
+            error = count > 0 ? 0 : SSL_get_error(session, count);
+            if (writing) writerWantsRead = error == SSL_ERROR_WANT_READ;
+        }
         if (count > 0) return count;
         if (error == SSL_ERROR_ZERO_RETURN) return 0;
         require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Native TLS connection closed or authentication failed");
@@ -175,6 +200,7 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             context = std::exchange(connected.context, nullptr); datagramContext = std::exchange(connected.datagramContext, nullptr);
             session = std::exchange(connected.session, nullptr); dtls = std::exchange(connected.dtls, nullptr);
             ready = std::move(connected.ready); udpReady = std::move(connected.udpReady);
+            readWake = std::move(connected.readWake); writeWake = std::move(connected.writeWake);
             security = std::move(connected.security); receiver = std::move(connected.receiver); responseTimeout = 0;
             return;
         }
@@ -222,6 +248,11 @@ Transport::Transport(const Connection &connection, bool usb, unsigned requested,
             security = std::make_unique<SecureRTP>(dtls, false);
             receiver = std::make_unique<RTPReceiver>(*security, channel == MIOS_AUDIO, channel == MIOS_VIDEO);
             require(WSAEventSelect(datagram, udpReady.get(), FD_READ | FD_CLOSE) == 0, "Watch authenticated media failed");
+        }
+        if (requested == MIOS_VIDEO) {
+            readWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            writeWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            require(readWake.get() && writeWake.get(), "Create video socket notifications failed");
         }
         OPENSSL_cleanse(credentials.data(), credentials.size()); responseTimeout = 0;
     } catch (...) { cleanup(); throw; }
@@ -302,7 +333,8 @@ bool Transport::next() {
             bool buffered;
             { std::lock_guard lock(tlsMutex); buffered = SSL_pending(session) != 0; }
             if (!buffered) {
-                HANDLE waits[5] = {stop, ready.get(), udpReady.get()}; DWORD count = 3, a = MAXDWORD, c = MAXDWORD;
+                HANDLE waits[6] = {stop, ready.get(), udpReady.get()}; DWORD count = 3, a = MAXDWORD, c = MAXDWORD;
+                if (readWake.get()) waits[count++] = readWake.get();
                 if (activity) { a = count; waits[count++] = activity; }
                 if (completion) { c = count; waits[count++] = completion; }
                 DWORD timeout = responseTimeout ? responseTimeout : INFINITE;
@@ -327,10 +359,20 @@ bool Transport::next() {
                     else if (responseTimeout && timeout == responseTimeout) throw std::runtime_error("Device response timed out");
                     continue;
                 }
-                require(event == WAIT_OBJECT_0 + 1 || event == WAIT_OBJECT_0 + 2, "Wait for authenticated media failed");
-                WSANETWORKEVENTS events{};
-                require(WSAEnumNetworkEvents(event == WAIT_OBJECT_0 + 1 ? socket : datagram, event == WAIT_OBJECT_0 + 1 ? ready.get() : udpReady.get(), &events) == 0, "Read media readiness failed");
-                if (event == WAIT_OBJECT_0 + 2 || !(events.lNetworkEvents & (FD_READ | FD_CLOSE))) continue;
+                if (event == WAIT_OBJECT_0 + 2) {
+                    WSANETWORKEVENTS events{};
+                    require(WSAEnumNetworkEvents(datagram, udpReady.get(), &events) == 0, "Read media readiness failed");
+                    continue;
+                }
+                if (event == WAIT_OBJECT_0 + 1) {
+                    if (!(socketEvents(true) & (FD_READ | FD_CLOSE))) continue;
+                } else require(readWake.get() && event == WAIT_OBJECT_0 + 3, "Wait for authenticated media failed");
+                // A forwarded wake can be stale or refer only to write capacity.
+                std::lock_guard lock(tlsMutex);
+                unsigned char byte;
+                ERR_clear_error();
+                int result = SSL_peek(session, &byte, 1);
+                if (result <= 0 && SSL_get_error(session, result) == SSL_ERROR_WANT_READ) continue;
             }
         }
         MIOSRecord record{}; rawRead(&record, sizeof record);

@@ -50,7 +50,24 @@ struct TransportRecoveryFixture {
         Transport stream(stop.get());
         stream.session = local.release();
         stream.ready.reset(WSACreateEvent()); stream.udpReady.reset(WSACreateEvent());
-        stream.datagram = std::exchange(destination, INVALID_SOCKET);
+        stream.readWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        stream.writeWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        check(stream.readWake.get() && stream.writeWake.get());
+        // Force each waiter to consume the other direction's notification.
+        stream.socket = std::exchange(destination, INVALID_SOCKET);
+        check(WSAEventSelect(stream.socket, stream.ready.get(), FD_READ) == 0);
+        for (bool reader : {false, true}) {
+            stream.writerWantsRead = reader;
+            check(send(source, "x", 1, 0) == 1);
+            check(WaitForSingleObject(stream.ready.get(), 500) == WAIT_OBJECT_0);
+            check((stream.socketEvents(reader) & FD_READ) != 0);
+            check(WaitForSingleObject(reader ? stream.writeWake.get() : stream.readWake.get(), 0) == WAIT_OBJECT_0);
+            char byte;
+            check(recv(stream.socket, &byte, 1, 0) == 1 && byte == 'x');
+        }
+        stream.writerWantsRead = false;
+        stream.datagram = std::exchange(stream.socket, INVALID_SOCKET);
+        stream.ready.reset(WSACreateEvent());
         check(stream.ready.get() && stream.udpReady.get() &&
             WSAEventSelect(stream.datagram, stream.udpReady.get(), FD_READ | FD_CLOSE) == 0);
         stream.security = std::make_unique<SecureRTP>(datagramTLS, false);

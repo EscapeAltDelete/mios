@@ -39,11 +39,12 @@ class Transport {
     SSL *session = nullptr, *dtls = nullptr;
     std::unique_ptr<SecureRTP> security;
     std::unique_ptr<RTPReceiver> receiver;
-    Handle ready, udpReady;
+    Handle ready, udpReady, readWake, writeWake;
     HANDLE stop, activity = nullptr, completion = nullptr;
     std::function<void()> onActivity, onCompletion;
     std::function<void(const std::string &)> status;
     std::mutex tlsMutex, writes;
+    bool writerWantsRead = false;
     std::array<unsigned char, sizeof(MIOSRecord) + 16384> writeRecord;
     DWORD responseTimeout = 0, exitCode = 0;
     uint64_t completionDeadline = 0, delivered = 0, lastVideo = UINT64_MAX;
@@ -57,6 +58,7 @@ class Transport {
     DWORD recordRemaining = 0;
     std::string statusLine;
     void waitReady(bool output, uint64_t deadline);
+    long socketEvents(bool reading);
     int transfer(void *, int, bool);
     void rawRead(void *, unsigned);
     void rawWrite(const void *, unsigned);

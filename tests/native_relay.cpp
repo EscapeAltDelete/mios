@@ -8,6 +8,13 @@
 #include <vector>
 
 int main() {
+    RelayReadiness tls;
+    assert(tls.events(true, true) == (POLLIN | POLLOUT));
+    tls.readEvent = POLLOUT;
+    assert(tls.events(true, false) == POLLOUT);
+    tls.readEvent = POLLIN;
+    tls.writeEvent = POLLIN;
+    assert(tls.events(false, true) == POLLIN && tls.events(true, true) == POLLIN);
     char first[] = "peer-one-XXXXXX", second[] = "peer-two-XXXXXX";
     int a = mkstemp(first), b = mkstemp(second);
     assert(a >= 0 && b >= 0);

@@ -6,6 +6,18 @@
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <poll.h>
+
+struct RelayReadiness {
+    short readEvent = POLLIN, writeEvent = POLLOUT;
+
+    short events(bool canRead, bool canWrite) const {
+        // A TLS operation waiting on the opposite direction owns that event.
+        if (canWrite && writeEvent == POLLIN) return POLLIN;
+        if (canRead && readEvent == POLLOUT) return POLLOUT;
+        return (canRead ? POLLIN : 0) | (canWrite ? POLLOUT : 0);
+    }
+};
 
 constexpr size_t workerReadSize = 16384;
 constexpr size_t relayTimingLineSize = 192;

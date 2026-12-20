@@ -352,6 +352,7 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
     size_t sent = 0, written = 0;
     bool outputOpen = true, errorsOpen = true, networkOpen = true;
     bool finishInput = false, relayDiagnostics = false, statusLineOpen = false;
+    RelayReadiness tlsReady;
     unsigned formatRemaining = channel == MIOS_VIDEO ? sizeof MIOS_CAPTURE_READY - 1 + sizeof(MIOSWireCapabilities) :
         channel == MIOS_AUDIO ? sizeof(MIOSWireAudioFormat) : 0;
     std::unique_ptr<SecureRTP> security;
@@ -370,11 +371,13 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 reloadClients = 0;
                 if (!record.linked()) { networkOpen = false; break; }
             }
-            pollfd fds[] = {{network, static_cast<short>((incoming.size() == written ? POLLIN : 0) | (sent < outgoing.size ? POLLOUT : 0)), 0},
+            bool canRead = incoming.size() == written && tlsReady.writeEvent != POLLIN;
+            bool buffered = canRead && tlsReady.readEvent == POLLIN && SSL_pending(tls);
+            pollfd fds[] = {{network, tlsReady.events(canRead, sent < outgoing.size), 0},
                 {input, static_cast<short>(written < incoming.size() ? POLLOUT : 0), 0},
                 {outputOpen ? output : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0},
                 {errorsOpen ? errors : -1, static_cast<short>(sent == outgoing.size ? POLLIN : 0), 0}, {signalRead, POLLIN, 0}};
-            int ready = SSL_pending(tls) && incoming.size() == written ? 1 : poll(fds, 5, -1);
+            int ready = poll(fds, 5, buffered ? 0 : -1);
             if (ready < 0 && errno == EINTR) { if (terminateService) { networkOpen = false; break; } continue; }
             require(ready >= 0, "Wait for native service I/O");
             if (fds[4].revents) {
@@ -382,9 +385,12 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                 if (terminateService) { networkOpen = false; break; }
                 if (reloadClients) continue;
             }
-            if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) || (SSL_pending(tls) && incoming.size() == written)) {
-                unsigned char bytes[16384]; int count = SSL_read(tls, bytes, sizeof bytes);
+            if (buffered || (canRead && (fds[0].revents & (tlsReady.readEvent | POLLHUP | POLLERR)))) {
+                unsigned char bytes[16384];
+                ERR_clear_error();
+                int count = SSL_read(tls, bytes, sizeof bytes);
                 if (count > 0) {
+                    tlsReady.readEvent = POLLIN;
                     requests.insert(requests.end(), bytes, bytes + count);
                     size_t consumed = 0;
                     while (requests.size() - consumed >= sizeof(MIOSRecord)) {
@@ -421,12 +427,24 @@ static void bridge(SSL *tls, int network, const char *executable, unsigned chann
                         }
                         if (consumed) workerControl.erase(workerControl.begin(), workerControl.begin() + consumed);
                     }
-                } else if (SSL_get_error(tls, count) != SSL_ERROR_WANT_READ && SSL_get_error(tls, count) != SSL_ERROR_WANT_WRITE) { networkOpen = false; break; }
+                } else {
+                    int error = SSL_get_error(tls, count);
+                    if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) { networkOpen = false; break; }
+                    tlsReady.readEvent = error == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN;
+                }
             }
-            if (sent < outgoing.size) {
+            if (sent < outgoing.size && tlsReady.readEvent != POLLOUT &&
+                (fds[0].revents & (tlsReady.writeEvent | POLLHUP | POLLERR))) {
+                ERR_clear_error();
                 int count = SSL_write(tls, outgoing.bytes.data() + sent, static_cast<int>(outgoing.size - sent));
-                if (count > 0) sent += static_cast<size_t>(count);
-                else require(SSL_get_error(tls, count) == SSL_ERROR_WANT_READ || SSL_get_error(tls, count) == SSL_ERROR_WANT_WRITE, "Write native service record");
+                if (count > 0) {
+                    sent += static_cast<size_t>(count);
+                    tlsReady.writeEvent = POLLOUT;
+                } else {
+                    int error = SSL_get_error(tls, count);
+                    require(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE, "Write native service record");
+                    tlsReady.writeEvent = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+                }
             }
             if (fds[1].revents & (POLLOUT | POLLERR)) {
                 ssize_t count = write(input, incoming.data() + written, incoming.size() - written);
