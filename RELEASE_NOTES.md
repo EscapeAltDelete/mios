@@ -1,8 +1,7 @@
-# mios 0.5.14
+# mios 0.5.15
 
-- Wi-Fi video can use a repair packet that arrives before the last surviving fragment of the current frame.
-- Capture continues after an isolated encoder frame drop and requests a keyframe.
-- Interrupted pairing revocations can be retried. Revoking one computer leaves other paired computers connected.
-- Fix missed Windows socket notifications and TLS retries when the connection is busy.
+- Choose **Settings → Video → Codec → PyroWave** after connecting, then click **Apply**. H.264 and HEVC remain available. PyroWave requires Metal encoding and a compatible Direct3D 12 GPU with Direct3D 11 texture sharing.
+- PyroWave encodes each frame independently over USB or Wi-Fi. It needs substantially more bandwidth. Start with the lower bitrate and reduce resolution if frames drop.
+- H.264 and HEVC now space periodic keyframes five seconds apart at the selected frame rate. Wi-Fi capture can resume as soon as the relay owns a complete frame.
 
-Update the Windows executable and RootHide package together. Existing pairing records are retained.
+Update both components together. Existing pairings are retained. PyroWave can run below the selected frame rate when GPU time or link bandwidth is limited.
