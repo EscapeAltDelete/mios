@@ -77,7 +77,7 @@ jobs:
               xcodebuild -version
               xcrun --sdk iphoneos --show-sdk-build-version
               printf '%s\n' "${capture_flags[@]}" "${capture_frameworks[@]}"
-              shasum -a 256 native/capabilities.m native/capture.m native/capture.h native/display.h native/capture.entitlements common/protocol.h
+              shasum -a 256 native/capabilities.m native/capture.m native/capture.h native/pyrowave.h native/display.h native/capture.entitlements common/protocol.h
             } | shasum -a 256 | cut -d ' ' -f1
           )
           xcrun --sdk iphoneos clang "${capture_flags[@]}" -DMIOS_COMMIT="\"$GITHUB_SHA\"" -DMIOS_ENCODER_FINGERPRINT="\"$encoder_fingerprint\"" "${capture_frameworks[@]}" native/app.m native/io.m native/capabilities.m native/capture.m native/audio.m native/input.m "$HOME/Downloads/mios/build/service.o" -L"$security/lib" -lsrtp2 -lssl -lcrypto -lc++ -o "$HOME/Downloads/mios/build/mios-capture"

@@ -187,9 +187,20 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 
 static void pyroRoundTrip() {
     constexpr unsigned w = 320, h = 192;
-    EmberwaveContextOptions options{sizeof options, EMBERWAVE_BACKEND_DX12, EMBERWAVE_CONTEXT_SOFTWARE};
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> immediate;
+    ComPtr<ID3D11DeviceContext4> consumer;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create WARP factory");
+    check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "Find WARP adapter");
+    DXGI_ADAPTER_DESC desc{};
+    check(adapter->GetDesc(&desc), "Identify WARP adapter");
+    check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &immediate), "Create WARP consumer");
+    check(immediate.As(&consumer), "Get WARP fence context");
     EmberwaveContext *gpu = nullptr;
-    checkPyro(emberwave_context_create(&options, &gpu));
+    checkPyro(emberwave_context_create_d3d12(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart, &gpu));
     std::unique_ptr<EmberwaveContext, decltype(&emberwave_context_destroy)> context(gpu, emberwave_context_destroy);
     EmberwaveEncoder *encoder = nullptr;
     EmberwaveSignalling color{sizeof color, EMBERWAVE_MATRIX_BT709, EMBERWAVE_RANGE_LIMITED,
@@ -197,8 +208,14 @@ static void pyroRoundTrip() {
     checkPyro(emberwave_encoder_create(gpu, w, h, EMBERWAVE_CHROMA_420, &color, &encoder));
     std::unique_ptr<EmberwaveEncoder, decltype(&emberwave_encoder_destroy)> source(encoder, emberwave_encoder_destroy);
     PyroWave wave;
-    checkPyro(emberwave_decoder_create(gpu, w, h, EMBERWAVE_CHROMA_420, &wave.decoder));
-    std::vector<uint8_t> rgb(w*h*4, 255), frame(w*h/8), decoded(w*h*3);
+    wave.open(gpu, device.Get(), w, h);
+    D3D11_TEXTURE2D_DESC layout{};
+    wave.texture->GetDesc(&layout);
+    layout.Usage = D3D11_USAGE_STAGING; layout.BindFlags = layout.MiscFlags = 0;
+    layout.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    check(device->CreateTexture2D(&layout, nullptr, &staging), "Create PyroWave readback");
+    std::vector<uint8_t> rgb(w*h*4, 255), frame(w*h/8);
     for (unsigned phase : {0u, 120u}) {
         for (unsigned i = 0; i < w*h; ++i)
             for (unsigned c = 0; c < 3; ++c) rgb[i*4+c] = static_cast<uint8_t>(phase + (i % w)*100/w + 12);
@@ -207,12 +224,18 @@ static void pyroRoundTrip() {
             frame.data(), frame.size(), &bytes));
         if (!bytes || bytes > frame.size() || !wave.submit(frame.data(), bytes) || wave.submit(frame.data(), bytes))
             throw std::runtime_error("PyroWave frame budget or submission order");
-        checkPyro(emberwave_decoder_decode_rgb(wave.decoder, nullptr, {decoded.data(), w*3, decoded.size()}));
-        wave.pending = false;
+        wave.decode(consumer.Get());
+        immediate->CopyResource(staging.Get(), wave.texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        check(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Read PyroWave GPU output");
         unsigned error = 0;
-        for (unsigned i = 0; i < w*h; ++i)
-            for (unsigned c = 0; c < 3; ++c) error += std::abs(int(decoded[i*3+c]) - rgb[i*4+c]);
-        if (error > decoded.size()*3) throw std::runtime_error("PyroWave gradient reconstruction failed");
+        for (unsigned y = 0; y < h; ++y) {
+            auto row = static_cast<uint8_t *>(mapped.pData) + y * mapped.RowPitch;
+            for (unsigned x = 0; x < w; ++x)
+                for (unsigned c = 0; c < 3; ++c) error += std::abs(int(row[4*x+2-c]) - rgb[(y*w+x)*4+c]);
+        }
+        immediate->Unmap(staging.Get(), 0);
+        if (error > w*h*3*3) throw std::runtime_error("PyroWave gradient reconstruction failed");
     }
     std::puts("PyroWave: two independent DX12 WARP frames reconstructed within 3 levels mean absolute error");
 }

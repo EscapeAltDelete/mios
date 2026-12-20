@@ -36,5 +36,44 @@ int main(void) {
         failed->submitted = failed->inFlight = 1;
         [failed output:NULL status:kVTInvalidSessionErr flags:kVTEncodeInfo_FrameDropped submission:1];
         assert(failed->error == kVTInvalidSessionErr && !failed->encoderDropped);
+
+        MIOSCaptureSettings settings = {.codec=MIOS_CODEC_H264, .height=720, .fps=60, .bitrate=20000000};
+        MIOSNativeDisplay display = {1280, 720, 60};
+        MIOSVideoEncoder *switcher = [MIOSVideoEncoder new];
+        switcher->settings = &settings;
+        switcher->display = &display;
+        switcher->codec = settings.codec;
+        [switcher applyMode:(MIOSWireMode){MIOS_CODEC_PYROWAVE, 720, 60, 56000000}];
+        assert(settings.reconfigure && switcher->stopping && settings.codec == MIOS_CODEC_PYROWAVE);
+        assert(pyroBudget(settings.bitrate, settings.fps) == 116666 && !pyroBudget(UINT32_MAX, 1));
+        [switcher applyMode:(MIOSWireMode){MIOS_CODEC_HEVC, 720, 60, 40000000}];
+        assert(settings.codec == MIOS_CODEC_HEVC && settings.bitrate == 40000000);
+        if (!MTLCreateSystemDefaultDevice()) {
+            puts("Metal unavailable on hosted runner; skipped NV12 GPU encode");
+            return 0;
+        }
+        EmberwaveContext *gpu = pyroContext();
+        assert(gpu);
+        CVMetalTextureCacheRef cache = pyroCache(gpu);
+        EmberwaveEncoder *wave = pyroEncoder(gpu, 320, 192);
+        assert(cache && wave);
+        NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{},
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
+        CVPixelBufferRef image = NULL;
+        assert(!CVPixelBufferCreate(NULL, 320, 192, MIOS_SOURCE_FORMAT, (__bridge CFDictionaryRef)attributes, &image));
+        assert(!CVPixelBufferLockBaseAddress(image, 0));
+        for (unsigned plane = 0; plane < 2; ++plane)
+            memset(CVPixelBufferGetBaseAddressOfPlane(image, plane), 128,
+                CVPixelBufferGetBytesPerRowOfPlane(image, plane) * CVPixelBufferGetHeightOfPlane(image, plane));
+        assert(!CVPixelBufferUnlockBaseAddress(image, 0));
+        uint8_t bytes[320 * 192 / 8];
+        MIOSWireFrame wire = {.width=320, .height=192};
+        assert(!pyroEncode(wave, cache, image, bytes, sizeof bytes, &wire));
+        assert(wire.keyframe && wire.bytes && wire.bytes <= sizeof bytes);
+        CVPixelBufferRelease(image);
+        CFRelease(cache);
+        emberwave_encoder_destroy(wave);
+        emberwave_context_destroy(gpu);
+        puts("Metal NV12 PyroWave encode passed");
     }
 }

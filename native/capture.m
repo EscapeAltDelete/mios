@@ -422,9 +422,8 @@ int captureSession(MIOSCaptureSettings *settings) {
         receiver->pyro = pyroEncoder(receiver->gpu, receiver->visibleWidth, height);
         receiver->budget = pyroBudget(bitrate, fps);
         if (!receiver->pyro || !receiver->budget) return 1;
-        id<MTLDevice> device = (__bridge id<MTLDevice>)emberwave_context_metal_device(receiver->gpu);
-        NSDictionary *usage = @{(__bridge NSString *)kCVMetalTextureUsage:@(MTLTextureUsageShaderRead)};
-        if (CVMetalTextureCacheCreate(NULL, NULL, device, (__bridge CFDictionaryRef)usage, &receiver->textureCache)) return 1;
+        receiver->textureCache = pyroCache(receiver->gpu);
+        if (!receiver->textureCache) return 1;
         for (unsigned i = 0; i < 2; ++i) receiver->compressed[i] = [NSMutableData dataWithLength:receiver->budget];
     } else if (!createHardwareEncoder(receiver->visibleWidth, height, mode, encoded, (__bridge void *)receiver, &receiver->session)) return 1;
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];

@@ -162,7 +162,8 @@ int exportCapabilities(NSString *cachePath) {
         } }
     }
     EmberwaveContext *context = pyroContext();
-    if (context) {
+    CVMetalTextureCacheRef cache = context ? pyroCache(context) : NULL;
+    if (cache) {
         for (NSNumber *height in heights) {
             unsigned h = height.unsignedIntValue, w = MIOSScaledWidth(display->width, display->height, h);
             if (w < 2 || ((w | h) & 1)) continue;
@@ -180,8 +181,9 @@ int exportCapabilities(NSString *cachePath) {
                 }
             }
         }
-        emberwave_context_destroy(context);
+        CFRelease(cache);
     } else complete = false;
+    if (context) emberwave_context_destroy(context);
     // A failed probe can reflect temporary hardware contention rather than a missing mode.
     if (cacheKey && complete && result.count &&
         ![@{@"key":cacheKey, @"response":[NSData dataWithBytes:&result length:sizeof result]}

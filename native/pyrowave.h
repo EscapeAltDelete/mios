@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
 #include <emberwave.h>
+#include <errno.h>
 #include "capture.h"
 
 static inline EmberwaveContext *pyroContext(void) {
@@ -21,8 +22,17 @@ static inline EmberwaveEncoder *pyroEncoder(EmberwaveContext *context, unsigned 
 }
 
 static inline size_t pyroBudget(uint64_t bitrate, unsigned fps) {
+    if (!fps) return 0;
     uint64_t bytes = bitrate / fps / 8;
     return bytes && bytes <= 65535u * 1000u ? bytes : 0;
+}
+
+static inline CVMetalTextureCacheRef pyroCache(EmberwaveContext *context) {
+    id<MTLDevice> device = (__bridge id<MTLDevice>)emberwave_context_metal_device(context);
+    NSDictionary *usage = @{(__bridge NSString *)kCVMetalTextureUsage:@(MTLTextureUsageShaderRead)};
+    CVMetalTextureCacheRef cache = NULL;
+    if (!device || CVMetalTextureCacheCreate(NULL, NULL, device, (__bridge CFDictionaryRef)usage, &cache)) return NULL;
+    return cache;
 }
 
 static inline int pyroEncode(EmberwaveEncoder *encoder, CVMetalTextureCacheRef cache, CVPixelBufferRef image,

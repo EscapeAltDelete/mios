@@ -134,6 +134,19 @@ class Video {
     std::unique_ptr<AVPacket, FreePacket> packet{av_packet_alloc()};
     uint64_t displayedTransform = 0;
 
+    ComPtr<ID3D11VideoProcessorEnumerator> processorFormats(UINT w, UINT h) {
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+        content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        content.InputFrameRate = {frameRate, 1};
+        content.InputWidth = width; content.InputHeight = height;
+        content.OutputFrameRate = {frameRate, 1};
+        content.OutputWidth = w; content.OutputHeight = h;
+        content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        ComPtr<ID3D11VideoProcessorEnumerator> formats;
+        check(video->CreateVideoProcessorEnumerator(&content, &formats), "Create native video processor enumerator");
+        return formats;
+    }
+
     void resize(UINT w, UINT h) {
         destination.Reset(); inputViews.clear(); inputTexture.Reset();
         processor.Reset(); enumerator.Reset();
@@ -142,14 +155,7 @@ class Video {
             check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "Resize GPU output");
             outputWidth = w; outputHeight = h;
         }
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
-        content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        content.InputFrameRate = {frameRate, 1};
-        content.InputWidth = width; content.InputHeight = height;
-        content.OutputFrameRate = {frameRate, 1};
-        content.OutputWidth = w; content.OutputHeight = h;
-        content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-        check(video->CreateVideoProcessorEnumerator(&content, &enumerator), "Create native video processor enumerator");
+        enumerator = processorFormats(w, h);
         D3D11_VIDEO_PROCESSOR_CAPS capabilities;
         check(enumerator->GetVideoProcessorCaps(&capabilities), "Inspect hardware rotation capability");
         if (!(capabilities.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION)) throw std::runtime_error("GPU video processor does not support native rotation");
@@ -178,6 +184,7 @@ public:
     uint64_t presentationCalls = 0;
     uint64_t inputViewCreations = 0, outputViewCreations = 0, packetAllocations = 0, packetReuses = 0, gpuQueryCreations = 0;
     ID3D11Texture2D *decodedTexture(UINT &slice) const {
+        if (wave) { slice = 0; return wave->texture.Get(); }
         slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(displayed->data[1]));
         return reinterpret_cast<ID3D11Texture2D *>(displayed->data[0]);
     }
@@ -250,6 +257,10 @@ public:
             }
             auto next = std::make_unique<PyroWave>();
             next->open(waveContext.get(), device.Get(), width, height);
+            auto probe = processorFormats(width, height);
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
+            view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            check(video->CreateVideoProcessorInputView(next->texture.Get(), probe.Get(), &view, nullptr), "Check PyroWave shared texture support");
             wave = std::move(next);
             draining = started = false;
             return;
