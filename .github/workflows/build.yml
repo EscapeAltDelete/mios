@@ -114,7 +114,7 @@ jobs:
       - name: Test encoder drop ordering, slot reuse and acknowledgments
         run: |
           xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc -Wl,-dead_strip -framework Foundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -framework Metal -framework QuartzCore -framework CoreGraphics -liconv -lobjc -I"$EMBER_MAC/Headers/Emberwave" tests/native_capture.m native/io.m "$EMBER_MAC/libemberwave_ffi.a" -o "$HOME/Downloads/mios/build/mios-capture-test"
-          python3 -c 'import os, subprocess; subprocess.run([os.path.expanduser("~/Downloads/mios/build/mios-capture-test")], timeout=15, check=True)'
+          python3 -c 'import os, subprocess; subprocess.run([os.path.expanduser("~/Downloads/mios/build/mios-capture-test"), os.path.expanduser("~/Downloads/mios/build/pyrowave.mios")], timeout=15, check=True)'
       - name: Test native relay records, partial reads and assembly
         run: |
           xcrun --sdk macosx clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/native_relay.cpp -o "$HOME/Downloads/mios/build/mios-relay-test"
@@ -129,6 +129,7 @@ jobs:
           path: |
             ~/Downloads/mios/build/mios-roothide.deb
             ~/Downloads/mios/build/capture.sha256
+            ~/Downloads/mios/build/pyrowave.mios
             ~/Downloads/mios/build/version.txt
           compression-level: 1
           retention-days: 1
@@ -320,7 +321,7 @@ jobs:
       - name: Test audio, colour and mode contracts without devices
         shell: pwsh
         run: |
-          foreach ($name in @('mios-decoder-test', 'mios-audio-test', 'mios-transport-test')) {
+          foreach ($name in @('mios-transport-test', 'mios-decoder-test', 'mios-audio-test')) {
             ./tests/run.ps1 -File (Join-Path $env:MIOS_BUILD "$name.exe") -Arguments '--self-test' -Name "$name-contract" -Timeout 10000
           }
       - name: Test generated motion media through real SRTP and bundled software decoders

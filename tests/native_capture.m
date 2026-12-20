@@ -1,7 +1,7 @@
 #import "../native/capture.m"
 #include <assert.h>
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
         MIOSVideoEncoder *encoder = [MIOSVideoEncoder new];
         encoder->sequenceBase = 41;
@@ -48,28 +48,36 @@ int main(void) {
         assert(pyroBudget(settings.bitrate, settings.fps) == 116666 && !pyroBudget(UINT32_MAX, 1));
         [switcher applyMode:(MIOSWireMode){MIOS_CODEC_HEVC, 720, 60, 40000000}];
         assert(settings.codec == MIOS_CODEC_HEVC && settings.bitrate == 40000000);
-        if (!MTLCreateSystemDefaultDevice()) {
-            puts("Metal unavailable on hosted runner; skipped NV12 GPU encode");
-            return 0;
-        }
+        assert(argc == 2);
+        FILE *fixture = fopen(argv[1], "wb");
+        assert(fixture);
         EmberwaveContext *gpu = pyroContext();
         assert(gpu);
         CVMetalTextureCacheRef cache = pyroCache(gpu);
-        EmberwaveEncoder *wave = pyroEncoder(gpu, 320, 192);
+        enum { width = 644, height = 384 };
+        EmberwaveEncoder *wave = pyroEncoder(gpu, width, height);
         assert(cache && wave);
         NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{},
             (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES};
         CVPixelBufferRef image = NULL;
-        assert(!CVPixelBufferCreate(NULL, 320, 192, MIOS_SOURCE_FORMAT, (__bridge CFDictionaryRef)attributes, &image));
-        assert(!CVPixelBufferLockBaseAddress(image, 0));
-        for (unsigned plane = 0; plane < 2; ++plane)
-            memset(CVPixelBufferGetBaseAddressOfPlane(image, plane), 128,
-                CVPixelBufferGetBytesPerRowOfPlane(image, plane) * CVPixelBufferGetHeightOfPlane(image, plane));
-        assert(!CVPixelBufferUnlockBaseAddress(image, 0));
-        uint8_t bytes[320 * 192 / 8];
-        MIOSWireFrame wire = {.width=320, .height=192};
-        assert(!pyroEncode(wave, cache, image, bytes, sizeof bytes, &wire));
-        assert(wire.keyframe && wire.bytes && wire.bytes <= sizeof bytes);
+        assert(!CVPixelBufferCreate(NULL, width, height, MIOS_SOURCE_FORMAT, (__bridge CFDictionaryRef)attributes, &image));
+        uint8_t bytes[width * height / 8];
+        for (unsigned seq = 0; seq < 2; ++seq) {
+            assert(!CVPixelBufferLockBaseAddress(image, 0));
+            for (unsigned y = 0; y < height; ++y) {
+                uint8_t *row = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image, 0) + y * CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+                for (unsigned x = 0; x < width; ++x) row[x] = 24 + seq * 100 + x * 96 / width + (y % 8);
+            }
+            memset(CVPixelBufferGetBaseAddressOfPlane(image, 1), 128, CVPixelBufferGetBytesPerRowOfPlane(image, 1) * (height / 2));
+            assert(!CVPixelBufferUnlockBaseAddress(image, 0));
+            MIOSWireFrame wire = {.magic=MIOS_FRAME_MAGIC, .sequence=seq, .codec=MIOS_CODEC_PYROWAVE,
+                .width=width, .height=height, .visible_width=width, .visible_height=height, .nominal_fps=60,
+                .color_primaries=1, .transfer_function=13, .ycbcr_matrix=1};
+            assert(!pyroEncode(wave, cache, image, bytes, sizeof bytes, &wire));
+            assert(wire.keyframe && wire.bytes && wire.bytes <= sizeof bytes);
+            assert(fwrite(&wire, sizeof wire, 1, fixture) == 1 && fwrite(bytes, wire.bytes, 1, fixture) == 1);
+        }
+        assert(!fclose(fixture));
         CVPixelBufferRelease(image);
         CFRelease(cache);
         emberwave_encoder_destroy(wave);

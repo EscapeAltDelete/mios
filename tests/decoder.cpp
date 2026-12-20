@@ -1,6 +1,7 @@
 #define MIOS_VIDEO_DIAGNOSTICS
 #include "../windows/video.h"
 #include <deque>
+#include <fstream>
 #include <bcrypt.h>
 struct Viewer {
     HWND window = nullptr;
@@ -186,7 +187,7 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
 }
 
 static void pyroRoundTrip() {
-    constexpr unsigned w = 320, h = 192;
+    constexpr unsigned w = 644, h = 384;
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<ID3D11Device> device;
@@ -202,11 +203,7 @@ static void pyroRoundTrip() {
     EmberwaveContext *gpu = nullptr;
     checkPyro(emberwave_context_create_d3d12(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart, &gpu));
     std::unique_ptr<EmberwaveContext, decltype(&emberwave_context_destroy)> context(gpu, emberwave_context_destroy);
-    EmberwaveEncoder *encoder = nullptr;
-    EmberwaveSignalling color{sizeof color, EMBERWAVE_MATRIX_BT709, EMBERWAVE_RANGE_LIMITED,
-        EMBERWAVE_SITING_LEFT, EMBERWAVE_PRIMARIES_SRGB, EMBERWAVE_TRANSFER_SRGB};
-    checkPyro(emberwave_encoder_create(gpu, w, h, EMBERWAVE_CHROMA_420, &color, &encoder));
-    std::unique_ptr<EmberwaveEncoder, decltype(&emberwave_encoder_destroy)> source(encoder, emberwave_encoder_destroy);
+    std::ifstream input("native-runtime/recovered.mios", std::ios::binary);
     PyroWave wave;
     wave.open(gpu, device.Get(), w, h);
     D3D11_TEXTURE2D_DESC layout{};
@@ -215,14 +212,12 @@ static void pyroRoundTrip() {
     layout.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> staging;
     check(device->CreateTexture2D(&layout, nullptr, &staging), "Create PyroWave readback");
-    std::vector<uint8_t> rgb(w*h*4, 255), frame(w*h/8);
-    for (unsigned phase : {0u, 120u}) {
-        for (unsigned i = 0; i < w*h; ++i)
-            for (unsigned c = 0; c < 3; ++c) rgb[i*4+c] = static_cast<uint8_t>(phase + (i % w)*100/w + 12);
-        size_t bytes = 0;
-        checkPyro(emberwave_encoder_encode_rgb(encoder, {rgb.data(), w*4, rgb.size()}, EMBERWAVE_TEXTURE_RGBA8,
-            frame.data(), frame.size(), &bytes));
-        if (!bytes || bytes > frame.size() || !wave.submit(frame.data(), bytes) || wave.submit(frame.data(), bytes))
+    std::vector<uint8_t> frame(w*h/8);
+    for (unsigned seq = 0; seq < 2; ++seq) {
+        MIOSWireFrame wire{};
+        if (!input.read(reinterpret_cast<char *>(&wire), sizeof wire) || wire.sequence != seq || wire.width != w || wire.height != h ||
+            !wire.bytes || wire.bytes > frame.size() || !input.read(reinterpret_cast<char *>(frame.data()), wire.bytes) ||
+            !wave.submit(frame.data(), wire.bytes) || wave.submit(frame.data(), wire.bytes))
             throw std::runtime_error("PyroWave frame budget or submission order");
         wave.decode(consumer.Get());
         immediate->CopyResource(staging.Get(), wave.texture.Get());
@@ -231,8 +226,10 @@ static void pyroRoundTrip() {
         unsigned error = 0;
         for (unsigned y = 0; y < h; ++y) {
             auto row = static_cast<uint8_t *>(mapped.pData) + y * mapped.RowPitch;
-            for (unsigned x = 0; x < w; ++x)
-                for (unsigned c = 0; c < 3; ++c) error += std::abs(int(row[4*x+2-c]) - rgb[(y*w+x)*4+c]);
+            for (unsigned x = 0; x < w; ++x) {
+                int expected = static_cast<int>(((8 + seq * 100 + x * 96 / w + y % 8) * 255 + 109) / 219);
+                for (unsigned c = 0; c < 3; ++c) error += std::abs(int(row[4*x+c]) - expected);
+            }
         }
         immediate->Unmap(staging.Get(), 0);
         if (error > w*h*3*3) throw std::runtime_error("PyroWave gradient reconstruction failed");

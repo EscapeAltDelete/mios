@@ -318,6 +318,34 @@ static void media(SecureRTP &sender, SecureRTP &receiver, const std::filesystem:
     std::printf("software_test_process_private_bytes=%llu peak_working_set_bytes=%llu\n", static_cast<unsigned long long>(memory.PrivateUsage), static_cast<unsigned long long>(memory.PeakWorkingSetSize));
 }
 
+static void pyroTransport(SecureRTP &sender, SecureRTP &receiver) {
+    std::ifstream input("native-runtime/pyrowave.mios", std::ios::binary);
+    std::ofstream output("native-runtime/recovered.mios", std::ios::binary);
+    RTPSender packets(sender, true);
+    RTPReceiver assembly(receiver, false, true);
+    for (unsigned seq = 0; seq < 2; ++seq) {
+        MIOSWireFrame frame{};
+        check(static_cast<bool>(input.read(reinterpret_cast<char *>(&frame), sizeof frame)));
+        check(frame.codec == MIOS_CODEC_PYROWAVE && frame.sequence == seq && frame.keyframe && frame.bytes <= MIOS_MAX_ACCESS_UNIT);
+        std::vector<unsigned char> bytes(frame.bytes);
+        check(static_cast<bool>(input.read(reinterpret_cast<char *>(bytes.data()), frame.bytes)));
+        unsigned index = 0, delivered = 0;
+        check(packets.send(&frame, sizeof frame, bytes.data(), frame.bytes, frame.codec, 0, [&](const void *p, int length) {
+            const auto *data = static_cast<const unsigned char *>(p);
+            if (index++ == seq) return true;
+            std::vector<unsigned char> copy(data, data + length);
+            delivered += assembly.receive(copy.data(), length);
+            return true;
+        }));
+        check(delivered == 1 && !std::memcmp(assembly.data(), &frame, sizeof frame) &&
+            !std::memcmp(assembly.data() + sizeof frame, bytes.data(), frame.bytes), "PyroWave FEC reconstruction failed");
+        check(static_cast<bool>(output.write(reinterpret_cast<const char *>(assembly.data()), sizeof frame + frame.bytes)));
+    }
+    output.close();
+    check(output.good());
+    std::puts("PyroWave: recovered both Metal frames byte-for-byte after one SRTP fragment loss each");
+}
+
 int main(int argc, char **argv) {
     SSL_CTX *server = nullptr, *client = nullptr;
     SSL *a = nullptr, *b = nullptr;
@@ -348,6 +376,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && !std::strcmp(argv[1], "--media")) media(sender, receiver, argv[2]);
         else {
         check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test")));
+        pyroTransport(sender, receiver);
         RTPSender rtp(sender);
         for (unsigned codec : {MIOS_CODEC_H264, MIOS_CODEC_HEVC, MIOS_CODEC_PYROWAVE}) {
             RTPReceiver assembly(receiver, false);
