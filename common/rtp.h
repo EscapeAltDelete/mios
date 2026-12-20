@@ -179,6 +179,8 @@ class RTPReceiver {
     std::vector<bool> received;
     std::vector<std::pair<unsigned, unsigned>> ranges;
     bool parity;
+    std::array<unsigned char, videoParityMaxBytes> earlyRepair;
+    unsigned earlyBytes = 0;
     std::function<unsigned char *(unsigned)> allocate;
     unsigned char *external = nullptr;
     unsigned frameBytes = 0;
@@ -207,16 +209,11 @@ public:
         std::memcpy(&magic, packet + 16, 4); std::memcpy(&bytes, packet + 20, 4); std::memcpy(&seq, packet + 24, 8);
         if (magic != (audio ? MIOS_AUDIO_BLOCK_MAGIC : MIOS_FRAME_MAGIC) || !bytes || bytes > (audio ? 4096 : MIOS_MAX_ACCESS_UNIT)) return false;
         unsigned parts = rtp16(packet + 22 + metadataSize), index = rtp16(packet + 20 + metadataSize);
-        if (type == videoParityType) {
-            const auto repairBytes = static_cast<unsigned>(length) - header;
-            if (!parity || audio || parts < videoParityMinParts || !initialized || seq != sourceSequence ||
-                parts != received.size() || count + 1 != parts || frameBytes != metadataSize + bytes ||
-                repairBytes > videoParityMaxBytes || std::memcmp(data(), packet + 16, metadataSize)) return false;
+        auto recover = [&](unsigned char *repair, unsigned repairBytes) {
             const auto missing = static_cast<unsigned>(std::find(received.begin(), received.end(), false) - received.begin());
             const unsigned start = missing ? ranges[missing - 1].second : 0;
             const unsigned end = missing + 1 == parts ? bytes : ranges[missing + 1].first;
             if (end <= start || end - start > repairBytes) return false;
-            auto *repair = packet + header;
             auto *output = data() + metadataSize;
             unsigned at = 0;
             for (unsigned i = 0; i < parts; ++i) {
@@ -230,12 +227,22 @@ public:
             std::memcpy(output + start, repair, end - start);
             received[missing] = true; ranges[missing] = {start, end}; ++count;
             return true;
+        };
+        if (type == videoParityType) {
+            const auto repairBytes = static_cast<unsigned>(length) - header;
+            if (!parity || parts < videoParityMinParts || !initialized || seq != sourceSequence ||
+                parts != received.size() || count >= parts || frameBytes != metadataSize + bytes ||
+                repairBytes > videoParityMaxBytes || std::memcmp(data(), packet + 16, metadataSize)) return false;
+            if (count + 1 == parts) return recover(packet + header, repairBytes);
+            std::memcpy(earlyRepair.data(), packet + header, repairBytes);
+            earlyBytes = repairBytes;
+            return false;
         }
         if (!parts || index >= parts || parts > bytes) return false;
         if (!initialized || seq > sourceSequence) {
             if (initialized && keyframe && count != received.size()) lostKeyframe = true;
             if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
-            sourceSequence = seq; initialized = true; count = 0;
+            sourceSequence = seq; initialized = true; count = earlyBytes = 0;
             received.assign(parts, false); ranges.resize(parts); frameBytes = metadataSize + bytes;
             if (allocate) external = allocate(frameBytes);
             else frame.resize(frameBytes);
@@ -274,7 +281,8 @@ public:
         }
         std::memcpy(destination + prefixSize, payload, size);
         received[index] = true; ranges[index] = {offset, offset + prefixSize + size}; ++count;
-        if (count != parts) return false;
+        if (count != parts)
+            return earlyBytes && count + 1 == parts && recover(earlyRepair.data(), std::exchange(earlyBytes, 0u));
         unsigned end = 0;
         for (const auto &range : ranges) { if (range.first != end || range.second <= end) { lost = true; return false; } end = range.second; }
         if (end != bytes) { lost = true; return false; }

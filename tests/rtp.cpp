@@ -376,7 +376,7 @@ int main(int argc, char **argv) {
             RTPReceiver baseline(baselineSecurity, false);
             std::vector<unsigned char> source(8301, 0x55);
             std::memcpy(source.data(), "\0\0\0\1\x65", 5);
-            for (uint64_t seq = 0; seq < 5; ++seq) {
+            for (uint64_t seq = 0; seq < 6; ++seq) {
                 MIOSWireFrame frame{};
                 frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(source.size());
                 frame.sequence = seq; frame.codec = MIOS_CODEC_H264; frame.keyframe = seq == 3;
@@ -394,10 +394,19 @@ int main(int argc, char **argv) {
                     return assembly.receive(packet.data(), static_cast<int>(packet.size()));
                 };
                 const size_t parityIndex = packets.size() - 1;
+                if (seq == 5) {
+                    check(!receive(0) && !receive(parityIndex));
+                    for (size_t i = 2; i < parityIndex; ++i)
+                        check(receive(i) == (i + 1 == parityIndex), "Early parity must recover on the last surviving fragment");
+                    check(!receive(1) && !receive(parityIndex) && !assembly.incompleteSequence());
+                    check(!std::memcmp(assembly.data() + sizeof frame, source.data(), source.size()));
+                    continue;
+                }
                 unsigned delivered = 0;
                 for (size_t i = 0; i < parityIndex; ++i) {
                     if ((seq == 1 || seq == 2) && i == 0) continue;
                     if (seq == 3 && (i == 0 || i == 1)) continue;
+                    if (seq == 4 && i + 1 == parityIndex) check(!delivered, "Previous parity must expire on frame change");
                     delivered += receive(i);
                 }
                 check(delivered == (seq == 0 || seq == 4 ? 1u : 0u), "Complete frames must never wait for parity");
