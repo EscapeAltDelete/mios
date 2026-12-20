@@ -33,6 +33,8 @@ static void check(HRESULT status, const char *operation) {
     }
 }
 
+#include "pyrowave.h"
+
 static void checkAV(int status, const char *operation) {
     if (status < 0) {
         char text[AV_ERROR_MAX_STRING_SIZE];
@@ -80,7 +82,8 @@ inline bool validVideoLayout(const MIOSWireFrame &frame) {
         frame.height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && frame.visible_width && frame.visible_height &&
         frame.visible_width <= frame.width && frame.visible_height <= frame.height &&
         frame.nominal_fps && frame.nominal_fps <= INT32_MAX &&
-        (frame.codec == MIOS_CODEC_H264 || frame.codec == MIOS_CODEC_HEVC);
+        (frame.codec == MIOS_CODEC_H264 || frame.codec == MIOS_CODEC_HEVC ||
+         (frame.codec == MIOS_CODEC_PYROWAVE && !((frame.width | frame.height) & 1)));
 }
 
 inline constexpr auto nativeSourceColour = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
@@ -108,6 +111,9 @@ class Video {
     bool gpuTimingPending = false;
     std::unique_ptr<AVBufferRef, FreeBuffer> hardware;
     std::unique_ptr<AVCodecContext, FreeCodec> decoder;
+    std::unique_ptr<EmberwaveContext, decltype(&emberwave_context_destroy)> waveContext{nullptr, emberwave_context_destroy};
+    std::unique_ptr<PyroWave> wave;
+    LUID adapterId{};
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     ComPtr<ID3D11VideoProcessor> processor;
@@ -158,7 +164,7 @@ class Video {
 #endif
         videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
         videoContext->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, nativeSourceColour);
+        videoContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, wave ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : nativeSourceColour);
         videoContext->VideoProcessorSetOutputColorSpace1(processor.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         D3D11_VIDEO_COLOR black{};
         black.RGBA.A = 1;
@@ -205,6 +211,9 @@ public:
         ComPtr<IDXGIFactory2> factory;
         check(device.As(&dxgi), "Get DXGI device");
         check(dxgi->GetAdapter(&adapter), "Get GPU adapter");
+        DXGI_ADAPTER_DESC adapterDesc{};
+        check(adapter->GetDesc(&adapterDesc), "Identify GPU adapter");
+        adapterId = adapterDesc.AdapterLuid;
         check(adapter->GetParent(IID_PPV_ARGS(&factory)), "Get swap chain factory");
         DXGI_SWAP_CHAIN_DESC1 description{};
         description.Width = 1; description.Height = 1;
@@ -221,18 +230,31 @@ public:
         check(latency->SetMaximumFrameLatency(1), "Bound GPU presentation queue");
     }
     void configure(const MIOSWireFrame &frame) {
-        if (decoder && frame.codec == codec && frame.width == width && frame.height == height &&
+        if ((decoder || wave) && frame.codec == codec && frame.width == width && frame.height == height &&
             frame.visible_width == visibleWidth && frame.visible_height == visibleHeight && frame.nominal_fps == frameRate) {
-            if (draining) { avcodec_flush_buffers(decoder.get()); draining = false; started = false; }
+            if (draining) { if (decoder) avcodec_flush_buffers(decoder.get()); draining = false; started = false; }
             return;
         }
         if (!validVideoLayout(frame)) throw std::runtime_error("Invalid hardware video layout");
-        if (decoder && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
+        if ((decoder || wave) && !draining) throw std::runtime_error("Coded stream changed without a consumption boundary");
         av_frame_unref(displayed.get()); av_frame_unref(output.get());
-        inputViews.clear(); inputTexture.Reset(); decoder.reset();
-        if (width != frame.width || height != frame.height || frameRate != frame.nominal_fps) { processor.Reset(); enumerator.Reset(); }
+        inputViews.clear(); inputTexture.Reset(); decoder.reset(); wave.reset();
+        if (codec != frame.codec || width != frame.width || height != frame.height || frameRate != frame.nominal_fps) { processor.Reset(); enumerator.Reset(); }
         if (visibleWidth != frame.visible_width || visibleHeight != frame.visible_height) configuredRotation = UINT_MAX;
         width = frame.width; height = frame.height; visibleWidth = frame.visible_width; visibleHeight = frame.visible_height; frameRate = frame.nominal_fps; codec = frame.codec;
+        if (codec == MIOS_CODEC_PYROWAVE) {
+            if (!waveContext) {
+                EmberwaveContext *gpu = nullptr;
+                checkPyro(emberwave_context_create_d3d12(adapterId.LowPart, adapterId.HighPart, &gpu));
+                waveContext.reset(gpu);
+            }
+            auto next = std::make_unique<PyroWave>();
+            next->open(waveContext.get(), device.Get(), width, height);
+            wave = std::move(next);
+            draining = started = false;
+            return;
+        }
+        waveContext.reset();
         D3D11_VIDEO_DECODER_DESC description{};
         description.Guid = codec == MIOS_CODEC_HEVC ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
         description.SampleWidth = width; description.SampleHeight = height; description.OutputFormat = DXGI_FORMAT_NV12;
@@ -276,6 +298,13 @@ public:
         packet->size = static_cast<int>(bytes);
     }
     bool submit(const MIOSWireFrame &frame) {
+        if (wave) {
+            if (!frame.keyframe || packet->size != static_cast<int>(frame.bytes)) throw std::runtime_error("Invalid PyroWave access unit");
+            sourceColourSpace(frame);
+            if (!wave->submit(packet->data, frame.bytes)) return false;
+            started = true;
+            return true;
+        }
         packet->pts = packet->dts = frame.presentation_ns;
         if (frame.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
         int status = avcodec_send_packet(decoder.get(), packet.get());
@@ -288,6 +317,15 @@ public:
         if (!started) return false;
         gpuTimingPending = false;
         if (measure) { timing = {}; timing.receiveBegin = clockNS(); }
+        if (wave) {
+            if (!wave->pending) return false;
+            if (!expected || !gpuComplete()) throw std::runtime_error("PyroWave output still in use");
+            wave->decode(fenceContext.Get());
+            if (measure) timing.receiveEnd = clockNS();
+            displayedTransform = expected->transform_flags;
+            render(nullptr, displayedTransform, true);
+            return true;
+        }
         int status = avcodec_receive_frame(decoder.get(), output.get());
         if (measure) timing.receiveEnd = clockNS();
         if (status == AVERROR(EAGAIN) || (status == AVERROR_EOF && draining)) return false;
@@ -305,7 +343,7 @@ public:
         render(displayed.get(), displayedTransform, true);
         return true;
     }
-    void redraw() { if (displayed->buf[0]) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
+    void redraw() { if (displayed->buf[0] || (wave && wave->value)) { waitForGPU(); render(displayed.get(), displayedTransform); waitForGPU(); } }
     HANDLE completionEvent() const { return completed.Get(); }
     HRESULT presentationStatistics(DXGI_FRAME_STATISTICS &statistics) const { return swap->GetFrameStatistics(&statistics); }
     uint64_t completionDeadline() const { return fenceDeadline; }
@@ -341,8 +379,8 @@ public:
     }
     void render(AVFrame *frame, uint64_t transform, bool frameTiming = false) {
         if (measure && frameTiming) timing.renderBegin = clockNS();
-        auto *texture = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
-        UINT subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
+        auto *texture = wave ? wave->texture.Get() : reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
+        UINT subresource = wave ? 0 : static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
         RECT client;
         if (!GetClientRect(window, &client)) throw std::runtime_error("Read output window dimensions failed");
         UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
@@ -351,9 +389,9 @@ public:
         if (inputTexture.Get() != texture) {
             D3D11_TEXTURE2D_DESC layout;
             texture->GetDesc(&layout);
-            if (!(layout.BindFlags & D3D11_BIND_DECODER) || layout.CPUAccessFlags || layout.Usage != D3D11_USAGE_DEFAULT)
+            if (!(layout.BindFlags & (wave ? D3D11_BIND_RENDER_TARGET : D3D11_BIND_DECODER)) || layout.CPUAccessFlags || layout.Usage != D3D11_USAGE_DEFAULT)
                 throw std::runtime_error("Decoder output is not a native GPU decode target: bind flags " + std::to_string(layout.BindFlags));
-            if (layout.Format != DXGI_FORMAT_NV12 || layout.Width < width || layout.Height < height || layout.MipLevels != 1)
+            if (layout.Format != (wave ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_NV12) || layout.Width < width || layout.Height < height || layout.MipLevels != 1)
                 throw std::runtime_error("Unexpected native decoded texture layout");
             inputViews.clear(); inputViews.resize(layout.ArraySize); inputTexture = texture;
         }
@@ -415,6 +453,7 @@ public:
         if (!gpuComplete()) check(fence->SetEventOnCompletion(fenceValue, completed.Get()), "Await decoded texture release fence");
     }
     void drain() {
+        if (wave) { draining = true; return; }
         if (!decoder || draining) return;
         if (started) checkAV(avcodec_send_packet(decoder.get(), nullptr), "Drain hardware decoder");
         draining = true;

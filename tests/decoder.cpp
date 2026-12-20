@@ -185,6 +185,38 @@ static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l
     return DefWindowProcW(window, message, w, l);
 }
 
+static void pyroRoundTrip() {
+    constexpr unsigned w = 320, h = 192;
+    EmberwaveContextOptions options{sizeof options, EMBERWAVE_BACKEND_DX12, EMBERWAVE_CONTEXT_SOFTWARE};
+    EmberwaveContext *gpu = nullptr;
+    checkPyro(emberwave_context_create(&options, &gpu));
+    std::unique_ptr<EmberwaveContext, decltype(&emberwave_context_destroy)> context(gpu, emberwave_context_destroy);
+    EmberwaveEncoder *encoder = nullptr;
+    EmberwaveSignalling color{sizeof color, EMBERWAVE_MATRIX_BT709, EMBERWAVE_RANGE_LIMITED,
+        EMBERWAVE_SITING_LEFT, EMBERWAVE_PRIMARIES_SRGB, EMBERWAVE_TRANSFER_SRGB};
+    checkPyro(emberwave_encoder_create(gpu, w, h, EMBERWAVE_CHROMA_420, &color, &encoder));
+    std::unique_ptr<EmberwaveEncoder, decltype(&emberwave_encoder_destroy)> source(encoder, emberwave_encoder_destroy);
+    PyroWave wave;
+    checkPyro(emberwave_decoder_create(gpu, w, h, EMBERWAVE_CHROMA_420, &wave.decoder));
+    std::vector<uint8_t> rgb(w*h*4, 255), frame(w*h/8), decoded(w*h*3);
+    for (unsigned phase : {0u, 120u}) {
+        for (unsigned i = 0; i < w*h; ++i)
+            for (unsigned c = 0; c < 3; ++c) rgb[i*4+c] = static_cast<uint8_t>(phase + (i % w)*100/w + 12);
+        size_t bytes = 0;
+        checkPyro(emberwave_encoder_encode_rgb(encoder, {rgb.data(), w*4, rgb.size()}, EMBERWAVE_TEXTURE_RGBA8,
+            frame.data(), frame.size(), &bytes));
+        if (!bytes || bytes > frame.size() || !wave.submit(frame.data(), bytes) || wave.submit(frame.data(), bytes))
+            throw std::runtime_error("PyroWave frame budget or submission order");
+        checkPyro(emberwave_decoder_decode_rgb(wave.decoder, nullptr, {decoded.data(), w*3, decoded.size()}));
+        wave.pending = false;
+        unsigned error = 0;
+        for (unsigned i = 0; i < w*h; ++i)
+            for (unsigned c = 0; c < 3; ++c) error += std::abs(int(decoded[i*3+c]) - rgb[i*4+c]);
+        if (error > decoded.size()*3) throw std::runtime_error("PyroWave gradient reconstruction failed");
+    }
+    std::puts("PyroWave: two independent DX12 WARP frames reconstructed within 3 levels mean absolute error");
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc == 2 && std::wcscmp(argv[1], L"--self-test") == 0) {
         try {
@@ -244,7 +276,7 @@ int wmain(int argc, wchar_t **argv) {
                 if (!rejected) throw std::runtime_error("Unsupported colour metadata was accepted");
             }
             std::puts("Colour contract: 2 supported profiles and 4 unsupported profiles passed");
-            for (uint64_t codec : {uint64_t{MIOS_CODEC_H264}, uint64_t{MIOS_CODEC_HEVC}})
+            for (uint64_t codec : {uint64_t{MIOS_CODEC_H264}, uint64_t{MIOS_CODEC_HEVC}, uint64_t{MIOS_CODEC_PYROWAVE}})
                 for (uint64_t height : {2048u, 1280u, 768u})
                     for (uint64_t fps : {30u, 60u})
                         for (uint64_t bitrate : {10000000u, 20000000u, 40000000u})
@@ -258,7 +290,8 @@ int wmain(int argc, wchar_t **argv) {
             };
             for (const auto &mode : invalidModes)
                 if (MIOSModeIsValid(mode)) throw std::runtime_error("An invalid capture mode was accepted");
-            std::puts("Mode contract: 36 supported modes and 8 invalid requests passed");
+            std::puts("Mode contract: 54 supported modes and 8 invalid requests passed");
+            pyroRoundTrip();
             for (auto mode : {MIOSWireMode{MIOS_CODEC_H264, 701, 120, 80000000}, MIOSWireMode{MIOS_CODEC_HEVC, 4320, 240, 300000000}})
                 if (!MIOSModeIsValid(mode)) throw std::runtime_error("A device-independent mode was rejected");
             if (MIOSScaledWidth(1536, 2048, 1280) != 960 || MIOSScaledWidth(321, 701, 701) != 321 ||

@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
         int initial = readInitialMode(&mode);
         if (initial) { fprintf(stderr, "Initial capture mode: %s (%d)\n", strerror(initial), initial); return 1; }
         MIOSCaptureSettings settings = {.height=(unsigned)mode.height, .fps=(unsigned)mode.fps,
-            .bitrate=(unsigned)mode.bitrate, .hevc=mode.codec == MIOS_CODEC_HEVC};
+            .bitrate=(unsigned)mode.bitrate, .codec=(unsigned)mode.codec};
         for (;;) {
             int result;
             @autoreleasepool {

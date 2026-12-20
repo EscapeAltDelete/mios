@@ -1,5 +1,6 @@
 #import "display.h"
 #import "capture.h"
+#import "pyrowave.h"
 #import <mach/mach_time.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -115,6 +116,11 @@ static int exportAccessUnit(CMSampleBufferRef sample, MIOSWireFrame *wire) {
     NSCondition *condition;
     dispatch_queue_t outputQueue;
     VTCompressionSessionRef session;
+    EmberwaveContext *gpu;
+    EmberwaveEncoder *pyro;
+    CVMetalTextureCacheRef textureCache;
+    NSMutableData *compressed[2];
+    size_t budget;
     MIOSEncodeFrame frames[2];
     unsigned outputWidth, outputHeight, visibleWidth, visibleHeight, inFlight, expectedFPS;
     const MIOSNativeDisplay *display;
@@ -146,6 +152,9 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     return self;
 }
 - (void)dealloc {
+    if (textureCache) CFRelease(textureCache);
+    if (pyro) emberwave_encoder_destroy(pyro);
+    if (gpu) emberwave_context_destroy(gpu);
     if (session) { VTCompressionSessionInvalidate(session); CFRelease(session); }
     for (unsigned i = 0; i < 2; ++i) {
         if (frames[i].source) CFRelease(frames[i].source);
@@ -208,11 +217,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             frame->wire.color_primaries = 1;
             frame->wire.transfer_function = srgb ? 13 : 1;
             frame->wire.ycbcr_matrix = 1;
-            if (frame->wire.sequence == sequenceBase) {
+            if (session && frame->wire.sequence == sequenceBase) {
                 colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
                 if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, transfer);
                 if (!colorStatus) colorStatus = VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
-            } else if (frame->wire.transfer_function != frames[(submitted - 2) % 2].wire.transfer_function) {
+            } else if (submitted > 1 && frame->wire.transfer_function != frames[(submitted - 2) % 2].wire.transfer_function) {
                 fprintf(stderr, "Display transfer function changed inside the encoded stream\n");
                 colorStatus = kCMSampleBufferError_InvalidMediaFormat;
             }
@@ -221,7 +230,15 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         VTEncodeInfoFlags information = 0;
         NSDictionary *properties = keyframeRequested ? @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES} : nil;
         uint64_t submission = submitted;
-        OSStatus status = colorStatus ? colorStatus : VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)properties, (void *)(uintptr_t)submission, &information);
+        OSStatus status = colorStatus;
+        if (!status && pyro) {
+            NSMutableData *buffer = compressed[(submission - 1) % 2];
+            if (buffer.length < budget) buffer.length = budget;
+            status = pyroEncode(pyro, textureCache, image, buffer.mutableBytes, budget, &frame->wire);
+            if (!status) [self output:NULL status:noErr flags:0 submission:submission];
+        } else if (!status) {
+            status = VTCompressionSessionEncodeFrame(session, image, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)properties, (void *)(uintptr_t)submission, &information);
+        }
         uint64_t returned = settings->diagnostics ? nowNS() : 0;
         if (!status && (information & kVTEncodeInfo_FrameDropped))
             [self output:NULL status:noErr flags:information submission:submission];
@@ -252,11 +269,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     if (!status && (flags & kVTEncodeInfo_FrameDropped)) {
         frame->dropped = true;
         forceKeyframe = true;
-    } else if (status || !sample) {
+    } else if (status || (!sample && !pyro)) {
         error = status ? status : kCMSampleBufferError_DataFailed;
         --inFlight;
         [condition signal];
-    } else frame->encoded = (CMSampleBufferRef)CFRetain(sample);
+    } else if (sample) frame->encoded = (CMSampleBufferRef)CFRetain(sample);
     bool ready = !error;
     [condition unlock];
     if (source) CFRelease(source);
@@ -274,7 +291,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
             [condition unlock];
             continue;
         }
-        if (!frame->encoded) { [condition unlock]; return; }
+        if (!frame->finished) { [condition unlock]; return; }
         // Only exported samples occupy wire sequence numbers and require ACKs.
         frame->wire.sequence = sequenceBase + completed;
         exporting = true;
@@ -282,9 +299,13 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         frame->encoded = NULL;
         [condition unlock];
         uint64_t exportBegin = settings->diagnostics ? nowNS() : 0;
-        int exportError = exportAccessUnit(sample, &frame->wire);
+        int exportError;
+        if (pyro) {
+            struct iovec vectors[] = {{&frame->wire, sizeof frame->wire}, {compressed[retired % 2].mutableBytes, frame->wire.bytes}};
+            exportError = writeVectors(vectors, 2);
+        } else exportError = exportAccessUnit(sample, &frame->wire);
         uint64_t exportEnd = exportBegin ? nowNS() : 0;
-        CFRelease(sample);
+        if (sample) CFRelease(sample);
         [condition lock];
         exporting = false;
         if (exportError) {
@@ -344,7 +365,11 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
         submitting = true;
         [condition unlock];
         NSNumber *number = @(value);
-        OSStatus changed = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)number);
+        OSStatus changed = 0;
+        if (pyro) {
+            budget = pyroBudget(value, expectedFPS);
+            if (!budget) changed = EINVAL;
+        } else changed = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)number);
         [condition lock];
         submitting = false;
         if (changed && !error) error = changed;
@@ -364,7 +389,7 @@ static void encoded(void *reference, void *source, OSStatus status, VTEncodeInfo
     settings->height = (unsigned)mode.height;
     settings->fps = (unsigned)mode.fps;
     settings->bitrate = (unsigned)mode.bitrate;
-    settings->hevc = mode.codec == kCMVideoCodecType_HEVC;
+    settings->codec = (unsigned)mode.codec;
     settings->reconfigure = true;
     stopping = true;
 }
@@ -390,9 +415,18 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (receiver->visibleWidth < 2) { fprintf(stderr, "Requested output width is too small\n"); return 1; }
     receiver->outputWidth = MIOSCodedDimension(receiver->visibleWidth);
     receiver->outputHeight = MIOSCodedDimension(height);
-    receiver->codec = settings->hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+    receiver->codec = settings->codec;
     const MIOSWireMode mode = {receiver->codec, height, fps, bitrate};
-    if (!createHardwareEncoder(receiver->visibleWidth, height, mode, encoded, (__bridge void *)receiver, &receiver->session)) return 1;
+    if (mode.codec == MIOS_CODEC_PYROWAVE) {
+        receiver->gpu = pyroContext();
+        receiver->pyro = pyroEncoder(receiver->gpu, receiver->visibleWidth, height);
+        receiver->budget = pyroBudget(bitrate, fps);
+        if (!receiver->pyro || !receiver->budget) return 1;
+        id<MTLDevice> device = (__bridge id<MTLDevice>)emberwave_context_metal_device(receiver->gpu);
+        NSDictionary *usage = @{(__bridge NSString *)kCVMetalTextureUsage:@(MTLTextureUsageShaderRead)};
+        if (CVMetalTextureCacheCreate(NULL, NULL, device, (__bridge CFDictionaryRef)usage, &receiver->textureCache)) return 1;
+        for (unsigned i = 0; i < 2; ++i) receiver->compressed[i] = [NSMutableData dataWithLength:receiver->budget];
+    } else if (!createHardwareEncoder(receiver->visibleWidth, height, mode, encoded, (__bridge void *)receiver, &receiver->session)) return 1;
     FigScreenCaptureConfiguration *configuration = [NSClassFromString(@"FigScreenCaptureConfiguration") new];
     configuration.size = receiver->visibleWidth == receiver->outputWidth && height == receiver->outputHeight ?
         (CGSize){receiver->visibleWidth, height} : (CGSize){display->width, display->height};
@@ -508,7 +542,7 @@ int captureSession(MIOSCaptureSettings *settings) {
     if (failed) cancelOutput();
     controller.delegate = nil;
     [controller stopCapture];
-    OSStatus status = VTCompressionSessionCompleteFrames(receiver->session, kCMTimeInvalid);
+    OSStatus status = receiver->session ? VTCompressionSessionCompleteFrames(receiver->session, kCMTimeInvalid) : noErr;
     if (status) cancelOutput();
     dispatch_sync(receiver->outputQueue, ^{});
     [receiver->condition lock];

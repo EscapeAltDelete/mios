@@ -44,6 +44,15 @@ enum { CodecField = 205, SizeField,
 enum { VolumeField = 215, MuteField, AudioDeviceField, AudioStatusField, SettingsTab };
 enum { PerformanceStatus = 230, PerformanceStream, PerformanceCapture };
 
+const wchar_t *codecName(uint32_t codec) {
+    switch (codec) {
+        case MIOS_CODEC_H264: return L"H.264";
+        case MIOS_CODEC_HEVC: return L"HEVC";
+        case MIOS_CODEC_PYROWAVE: return L"PyroWave";
+        default: throw std::runtime_error("Unknown video codec");
+    }
+}
+
 struct Mode {
     uint32_t codec;
     unsigned width, height, fps, bitrate;
@@ -649,7 +658,7 @@ void App::stream(Preferences prefs) {
                         else wcscpy_s(outputDuration, L"pending");
                         const bool rotated = sourceRotation(frame.transform_flags) % 2 != 0;
                         swprintf_s(stats, L"%s  ·  %s %u × %u\n%.1f decoded fps  ·  %.1f Mbps\nEncode %.1f ms  ·  Output/render/ACK %s",
-                            prefs.usb ? L"USB" : L"Wi-Fi", frame.codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC",
+                            prefs.usb ? L"USB" : L"Wi-Fi", codecName(frame.codec),
                             rotated ? frame.visible_height : frame.visible_width, rotated ? frame.visible_width : frame.visible_height,
                             (decoded - previousDecoded) * 1e9 / elapsed, bits * 1e3 / elapsed,
                             encodeNS / (frames * 1e6), outputDuration);
@@ -1038,7 +1047,7 @@ void App::fillModes(bool preserveSelection) {
     std::set<uint32_t> codecs; std::set<uint64_t> sizes; std::set<unsigned> rates, bitrates;
     for (const auto &mode : modes) codecs.insert(mode.codec);
     if (!modes.empty() && !codecs.contains(static_cast<uint32_t>(current[0]))) current[0] = modes.front().codec;
-    for (auto codec : codecs) addChoice(field(CodecField), codec == MIOS_CODEC_H264 ? L"H.264" : L"HEVC", codec);
+    for (auto codec : codecs) addChoice(field(CodecField), codecName(codec), codec);
     for (const auto &mode : modes) if (mode.codec == current[0]) sizes.insert(mode.dimensions());
     if (!sizes.empty() && !sizes.contains(static_cast<uint64_t>(current[1]))) current[1] = static_cast<LPARAM>(*sizes.rbegin());
     for (auto size : sizes) addChoice(field(SizeField), std::to_wstring(size >> 32) + L" × " + std::to_wstring(size & UINT32_MAX), static_cast<LPARAM>(size));
@@ -1048,7 +1057,8 @@ void App::fillModes(bool preserveSelection) {
     for (auto fps : rates) addChoice(field(FPSField), std::to_wstring(fps) + L" fps", fps);
     for (const auto &mode : modes)
         if (mode.codec == current[0] && mode.dimensions() == static_cast<uint64_t>(current[1]) && mode.fps == current[2]) bitrates.insert(mode.bitrate);
-    if (!bitrates.empty() && !bitrates.contains(static_cast<unsigned>(current[3]))) current[3] = *bitrates.rbegin();
+    if (!bitrates.empty() && !bitrates.contains(static_cast<unsigned>(current[3])))
+        current[3] = current[0] == MIOS_CODEC_PYROWAVE ? *bitrates.begin() : *bitrates.rbegin();
     for (auto bitrate : bitrates) addChoice(field(BitrateField), std::to_wstring(bitrate / 1000000) + L" Mbps", bitrate);
     for (int i = 0; i < 4; ++i) selectChoice(field(CodecField + i), current[i]);
     for (int id : {CodecField, SizeField, FPSField, BitrateField}) EnableWindow(field(id), !modes.empty());

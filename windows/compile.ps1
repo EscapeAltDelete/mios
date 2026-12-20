@@ -4,7 +4,7 @@ $sources = @('windows/mios.cpp', 'windows/transport.cpp', 'windows/usb.cpp', 'wi
 $inputs = @('windows/compile.ps1', 'windows/ffmpeg.ps1', 'windows/ffmpeg.sh') + @(
     Get-ChildItem windows, common, tests -File -Recurse -Filter '*.h' | ForEach-Object { [IO.Path]::GetRelativePath($PWD.Path, $_.FullName) }
 )
-$compiler = (Get-Item (Get-Command cl.exe).Source).VersionInfo.FileVersion
+$compiler = (Get-Item (Get-Command cl.exe).Source).VersionInfo.FileVersion + (Get-FileHash "$env:MIOS_EMBER/include/emberwave.h").Hash
 $shared = (@($compiler) + @($inputs | Sort-Object | ForEach-Object { $_ + ':' + (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })) -join "`n"
 $manifest = Join-Path $env:MIOS_BUILD 'objects.json'
 $previous = if (Test-Path -LiteralPath $manifest) { Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable } else { @{} }
@@ -26,7 +26,7 @@ foreach ($source in $sources) {
 }
 Write-Host "Windows objects: $($sources.Count - $missing.Count) verified, $($missing.Count) to compile"
 if ($missing.Count) {
-    & cl.exe /nologo /c /MP /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX "/external:I$env:MIOS_FFMPEG/include" "/external:I$env:MIOS_SECURITY/include" /external:W0 $missing "/Fo$env:MIOS_BUILD\"
+    & cl.exe /nologo /c /MP /std:c++20 /EHsc /utf-8 /W4 /WX /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX "/external:I$env:MIOS_FFMPEG/include" "/external:I$env:MIOS_SECURITY/include" "/external:I$env:MIOS_EMBER/include" /external:W0 $missing "/Fo$env:MIOS_BUILD\"
     if ($LASTEXITCODE) { throw 'Windows source compilation failed' }
     foreach ($source in $missing) {
         $name = [IO.Path]::GetFileNameWithoutExtension($source)

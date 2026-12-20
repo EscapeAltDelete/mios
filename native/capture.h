@@ -22,7 +22,8 @@ typedef struct {
 
 typedef struct {
     unsigned height, fps, bitrate;
-    bool hevc, reconfigure;
+    unsigned codec;
+    bool reconfigure;
     _Atomic(bool) diagnostics;
     uint64_t sequence;
     // Parser state belongs to the connection, including bytes split across sessions.

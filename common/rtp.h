@@ -18,6 +18,7 @@ static inline void rtp32(unsigned char *p, uint32_t v) { rtp16(p, v >> 16); rtp1
 static inline unsigned rtp16(const unsigned char *p) { return static_cast<unsigned>(p[0]) << 8 | p[1]; }
 
 constexpr unsigned videoParityType = 99, videoParityMinParts = 8, videoParityMaxBytes = 1006;
+constexpr unsigned pyroWaveType = 100;
 
 class SecureRTP {
     srtp_t session = nullptr;
@@ -69,7 +70,8 @@ public:
               unsigned codec, uint32_t timestamp, std::array<Datagram, N> &packets, Write write) {
         static_assert(N > 0);
         fragments.clear();
-        if (!codec) {
+        const bool opaque = !codec || codec == MIOS_CODEC_PYROWAVE;
+        if (opaque) {
             for (unsigned at = 0; at < size; at += 1000) fragments.push_back({at, std::min(1000u, size - at), 0, 0, false, false});
         } else {
             unsigned at = 0;
@@ -99,7 +101,8 @@ public:
             const auto &f = fragments[index];
             // Every transmitted byte is populated below; zeroing the unused tail wastes work per packet.
             auto &packet = packets[queued];
-            packet[0] = 0x90; packet[1] = static_cast<unsigned char>((codec == MIOS_CODEC_HEVC ? 98 : codec ? 96 : 97) | (index + 1 == fragments.size() ? 128 : 0));
+            const unsigned type = opaque ? (codec ? pyroWaveType : 97) : (codec == MIOS_CODEC_HEVC ? 98 : 96);
+            packet[0] = 0x90; packet[1] = static_cast<unsigned char>(type | (index + 1 == fragments.size() ? 128 : 0));
             rtp16(packet.data() + 2, sequence++); rtp32(packet.data() + 4, timestamp); rtp32(packet.data() + 8, ssrc);
             rtp16(packet.data() + 12, 0x4d49); rtp16(packet.data() + 14, (metadataSize + 8) / 4);
             std::memcpy(packet.data() + 16, metadata, metadataSize);
@@ -108,7 +111,7 @@ public:
             rtp16(packet.data() + 22 + metadataSize, static_cast<unsigned>(fragments.size()));
             auto *payload = packet.data() + 24 + metadataSize;
             unsigned bytes = f.size;
-            if (!codec) std::memcpy(payload, data + f.offset, bytes);
+            if (opaque) std::memcpy(payload, data + f.offset, bytes);
             else if (!f.prefix) std::memcpy(payload, data + f.offset + 4, bytes);
             else {
                 const auto *nal = data + f.prefix;
@@ -137,7 +140,7 @@ public:
             unsigned repairBytes = 0;
             for (const auto &f : fragments) {
                 // XOR the exact byte ranges that the ordinary receiver reconstructs.
-                const unsigned span = f.size + (!f.prefix ? 4 : f.start ? 4 + f.nalHeader : 0);
+                const unsigned span = f.size + (opaque ? 0 : !f.prefix ? 4 : f.start ? 4 + f.nalHeader : 0);
                 repairBytes = std::max(repairBytes, span);
                 for (unsigned i = 0; i < span; ++i) repair[i] ^= data[f.offset + i];
             }
@@ -239,6 +242,11 @@ public:
             return false;
         }
         if (!parts || index >= parts || parts > bytes) return false;
+        if (!audio) {
+            uint32_t codec;
+            std::memcpy(&codec, packet + 16 + offsetof(MIOSWireFrame, codec), sizeof codec);
+            if ((type == pyroWaveType) != (codec == MIOS_CODEC_PYROWAVE)) return false;
+        }
         if (!initialized || seq > sourceSequence) {
             if (initialized && keyframe && count != received.size()) lostKeyframe = true;
             if (initialized && (count != received.size() || seq != sourceSequence + 1)) lost = true;
@@ -257,7 +265,7 @@ public:
         const auto *payload = packet + header; unsigned size = static_cast<unsigned>(length) - header;
         const auto *nal = payload;
         unsigned prefixSize = 0;
-        if (!audio) {
+        if (!audio && type != pyroWaveType) {
             bool hevc = type == 98;
             if (!hevc && type != 96) return false;
             bool fu = hevc ? ((payload[0] >> 1) & 63) == 49 : (payload[0] & 31) == 28;
@@ -267,7 +275,7 @@ public:
                 if (payload[nalHeader] & 128) prefixSize = 4 + nalHeader;
                 payload += nalHeader + 1; size -= nalHeader + 1;
             } else prefixSize = 4;
-        } else if (type != 97) return false;
+        } else if (audio && type != 97) return false;
         if (offset > bytes || prefixSize + size > bytes - offset) return false;
         if (audio && index == 0) firstPacket = static_cast<uint16_t>(rtp16(packet + 2));
         auto *destination = data() + metadataSize + offset;

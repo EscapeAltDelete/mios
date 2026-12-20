@@ -5,6 +5,7 @@
 #import <UIKit/UIScreen.h>
 #import "capture.h"
 #import "display.h"
+#import "pyrowave.h"
 
 #ifndef MIOS_ENCODER_FINGERPRINT
 #error The encoder capability cache must identify its build inputs.
@@ -160,6 +161,27 @@ int exportCapabilities(NSString *cachePath) {
             }
         } }
     }
+    EmberwaveContext *context = pyroContext();
+    if (context) {
+        for (NSNumber *height in heights) {
+            unsigned h = height.unsignedIntValue, w = MIOSScaledWidth(display->width, display->height, h);
+            if (w < 2 || ((w | h) & 1)) continue;
+            EmberwaveEncoder *encoder = pyroEncoder(context, w, h);
+            if (!encoder) { complete = false; continue; }
+            emberwave_encoder_destroy(encoder);
+            for (NSNumber *fps in rates) {
+                uint64_t pixels = (uint64_t)w * h * fps.unsignedIntValue;
+                if (pixels > UINT32_MAX) continue;
+                for (unsigned bits = 1; bits <= 2; ++bits) {
+                    uint64_t rate = (pixels * bits + 999999) / 1000000 * 1000000;
+                    if (rate > UINT32_MAX || !pyroBudget(rate, fps.unsignedIntValue)) continue;
+                    if (result.count < MIOS_MAX_ENCODER_MODES)
+                        result.modes[result.count++] = (MIOSWireMode){MIOS_CODEC_PYROWAVE, h, fps.unsignedIntValue, rate};
+                }
+            }
+        }
+        emberwave_context_destroy(context);
+    } else complete = false;
     // A failed probe can reflect temporary hardware contention rather than a missing mode.
     if (cacheKey && complete && result.count &&
         ![@{@"key":cacheKey, @"response":[NSData dataWithBytes:&result length:sizeof result]}

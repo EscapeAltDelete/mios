@@ -349,7 +349,7 @@ int main(int argc, char **argv) {
         else {
         check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test")));
         RTPSender rtp(sender);
-        for (unsigned codec : {MIOS_CODEC_H264, MIOS_CODEC_HEVC}) {
+        for (unsigned codec : {MIOS_CODEC_H264, MIOS_CODEC_HEVC, MIOS_CODEC_PYROWAVE}) {
             RTPReceiver assembly(receiver, false);
             std::vector<unsigned char> pending;
             const unsigned char *firstStorage = nullptr;
@@ -396,7 +396,8 @@ int main(int argc, char **argv) {
             for (uint64_t seq = 0; seq < 6; ++seq) {
                 MIOSWireFrame frame{};
                 frame.magic = MIOS_FRAME_MAGIC; frame.bytes = static_cast<uint32_t>(source.size());
-                frame.sequence = seq; frame.codec = MIOS_CODEC_H264; frame.keyframe = seq == 3;
+                frame.sequence = seq; frame.codec = seq == 5 ? MIOS_CODEC_PYROWAVE : MIOS_CODEC_H264; frame.keyframe = seq == 3 || seq == 5;
+                if (seq == 5) source[0] = 0xfa;
                 std::vector<std::vector<unsigned char>> packets;
                 const bool sent = protectedVideo.send(&frame, sizeof frame, source.data(), frame.bytes, frame.codec, 0, [&](const void *p, int n) {
                     const auto *packet = static_cast<const unsigned char *>(p);
